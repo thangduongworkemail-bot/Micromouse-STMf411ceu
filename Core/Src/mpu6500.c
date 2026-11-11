@@ -11,6 +11,7 @@
   */
 #include "mpu6500.h"
 #include "pid.h"            // điều khiển động cơ trong MPU6500_Test
+#include "collision.h"      // phát hiện va chạm: Collision_Update mỗi mẫu IMU (Lift_Update)
 #include <math.h>           // atan2f, sqrtf, fabsf
 #include <stdio.h>          // snprintf
 
@@ -37,6 +38,9 @@ volatile uint8_t imu_still = 0;           // 1: xe đứng yên -> giữ yaw, of
 static float still_time = 0.0f;           // Thời gian (s) điều kiện đứng yên đã thỏa liên tục
 static float gz_avg = 0.0f, gz_dev = 0.0f;  // Trung bình trượt Gz và độ dao động của Gz (độ/s), xem Process_Data
 static float gyro_z_cal = 0.0f;           // Offset Gz lúc hiệu chỉnh khởi động (gyro_z_offset thì tự chỉnh dần)
+// 1: offset gyro 3 trục đo lúc xe nằm yên thật (hiệu chỉnh khởi động OK, hoặc vừa đặt xuống). 0: hiệu chỉnh khởi động
+// hỏng (xe bị xê dịch) -> offset là trung bình lúc đang động, có thể lệch vài độ/s (xem Lift_Update bước 2)
+static uint8_t gyro_offsets_ok = 0;
 uint8_t mpu_whoami = 0;                   // Thanh ghi WHO_AM_I: 0x70 MPU6500, 0x71 lõi MPU9250
 static volatile uint32_t imu_i2c_errors = 0;   // Lỗi bus I2C khi đọc DMA (HAL_I2C_ErrorCallback)
 static volatile uint32_t imu_read_fail  = 0;   // Lệnh đọc DMA bị HAL từ chối (bus đang bận/kẹt)
@@ -52,15 +56,6 @@ static float   lift_acc_avg = 1.0f;      // |a| trung bình trượt ~0.1s (g), 
 static float   lift_ref[3] = { 0.0f, 0.0f, 1.0f };  // Hướng "lên" (vector đơn vị, hệ trục chip) lúc nằm trên sàn
 static float   lift_e1[3] = { 1.0f, 0.0f, 0.0f };   // 2 trục nằm ngang vuông góc với lift_ref (Lift_SetBasis)
 static float   lift_e2[3] = { 0.0f, 1.0f, 0.0f };
-// Va chạm: trung vị 3 mẫu từng kênh (ax, ay, az theo g; Gz độ/s) + lịch sử đã lọc để lấy mẫu cách CRASH_LAG_SAMPLES
-#define CRASH_CH              4
-#define CRASH_HIST            (CRASH_LAG_SAMPLES + 1)
-static float   crash_raw[3][CRASH_CH];   // 3 mẫu thô gần nhất (vòng)
-static float   crash_hist[CRASH_HIST][CRASH_CH];   // Đã lọc trung vị (vòng)
-static uint8_t crash_i = 0, crash_h = 0; // Vị trí ghi tiếp theo của 2 vòng
-static uint8_t crash_n = 0;              // Số mẫu đã có (tới 2 + CRASH_HIST thì đủ để tính)
-static uint8_t crash_spike_count = 0;    // Số mẫu liên tiếp vượt ngưỡng va chạm
-static float   crash_jerk_peak = 0.0f, crash_gzjerk_peak = 0.0f;   // Lớn nhất từ lần in trước (print_mpu6500)
 static float   lift_ref_g  = 1.0f;       // |gia tốc| lúc nằm yên (g; chip này đọc ~1.19 vì offset accel)
 static uint8_t lift_ref_ok = 0;          // 0: chưa có hướng gốc (lấy ở mẫu đầu tiên sau MPU6500_Setup)
 static float   lift_af[3];               // Gia tốc lọc thông thấp (g) để tính nghiêng
@@ -68,6 +63,7 @@ static float   lift_cond_t = 0.0f;       // Thời gian điều kiện "bị nh�
 static float   lift_shock_t = 0.0f;      // Còn bao lâu bỏ vận tốc đứng sau cú xóc (s)
 // Cửa sổ nằm yên lúc chờ đặt xuống: cộng dồn gyro thô (offset mới) + gia tốc (hướng gốc mới)
 static float    place_t, place_g[3], place_gz2, place_gz_half, place_a[3];
+static float    place_gxy2[2];           // Tổng bình phương gyro thô X, Y (offset cũ không tin được: kiểm nhiễu 2 trục này)
 static uint32_t place_n, place_n_half;
 static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_gy, float rate_gz, float dt);
 
@@ -205,6 +201,7 @@ HAL_StatusTypeDef MPU6500_Setup(void)
     if (status != HAL_OK) return status;
 
     status = MPU6500_Calibrate();
+    gyro_offsets_ok = (status == HAL_OK);
     yaw_angle  = 0.0f;
     still_time = 0.0f;
     gz_avg     = 0.0f;
@@ -218,8 +215,7 @@ HAL_StatusTypeDef MPU6500_Setup(void)
     lift_vz_ms   = 0.0f;
     place_t      = 0.0f;
     place_n      = 0;
-    crash_n      = 0;
-    crash_spike_count = 0;
+    Collision_Init();
     robot_lifted = (status != HAL_OK);
     imu_state    = robot_lifted ? IMU_STATE_PICKED_UP : IMU_STATE_NORMAL;
     HAL_GPIO_WritePin(LED_RUN_PORT, LED_RUN_PIN, robot_lifted ? LED_RUN_OFF : LED_RUN_ON);
@@ -326,6 +322,7 @@ static void Lift_ResetWindow(void)
     place_g[0] = place_g[1] = place_g[2] = 0.0f;
     place_a[0] = place_a[1] = place_a[2] = 0.0f;
     place_gz2 = place_gz_half = 0.0f;
+    place_gxy2[0] = place_gxy2[1] = 0.0f;
 }
 // Hướng "lên" lift_ref vừa đổi: dựng 2 trục nằm ngang e1 (trục x chip chiếu xuống mặt phẳng ngang), e2 = lên x e1
 static void Lift_SetBasis(void)
@@ -346,56 +343,15 @@ static void Lift_SetBasis(void)
     lift_e2[1] = u[2] * lift_e1[0] - u[0] * lift_e1[2];
     lift_e2[2] = u[0] * lift_e1[1] - u[1] * lift_e1[0];
 }
-static float Median3(float a, float b, float c)
-{
-    return fmaxf(fminf(a, b), fminf(fmaxf(a, b), c));
-}
 // KHÓA AN TOÀN (bị nhấc / va chạm): khóa động cơ, hủy chuyển động, tắt LED PB15, chờ nằm yên (Lift_Update bước 2)
 static void Lift_Lock(uint8_t state)
 {
     robot_lifted = 1;
     imu_state    = state;
     lift_cond_t  = 0.0f;
-    crash_spike_count = 0;
     Lift_ResetWindow();
     HAL_GPIO_WritePin(LED_RUN_PORT, LED_RUN_PIN, LED_RUN_OFF);
     Motion_OnLifted();                    // pid.c: hủy chuyển động, tắt PID, phanh 2 bánh
-}
-// VA CHẠM (xem CRASH_ ở mpu6500.h), mỗi mẫu IMU. a: gia tốc (g), gz: tốc độ quay trục Z chip đã trừ offset (độ/s)
-static void Crash_Update(const float a[3], float gz)
-{
-    const float in[CRASH_CH] = { a[0], a[1], a[2], gz };
-    float *now = crash_hist[crash_h];
-    const float *old;
-    float d[3], planar, gzj;
-    // 1. Trung vị 3 mẫu từng kênh: 1 mẫu I2C hỏng bị loại hẳn
-    for (int k = 0; k < CRASH_CH; k++) crash_raw[crash_i][k] = in[k];
-    crash_i = (uint8_t)((crash_i + 1U) % 3U);
-    for (int k = 0; k < CRASH_CH; k++) now[k] = Median3(crash_raw[0][k], crash_raw[1][k], crash_raw[2][k]);
-    // 2. Mẫu cũ nhất trong vòng lịch sử = cách CRASH_LAG_SAMPLES mẫu
-    crash_h = (uint8_t)((crash_h + 1U) % CRASH_HIST);
-    old = crash_hist[crash_h];
-    if (crash_n < 2U + CRASH_HIST) {      // Chưa đủ 3 mẫu thô + đầy vòng lịch sử (sau MPU6500_Setup)
-        crash_n++;
-        return;
-    }
-    // 3. Độ giật trong mặt phẳng ngang + độ giật Gz
-    for (int i = 0; i < 3; i++) d[i] = now[i] - old[i];
-    planar = fabsf(d[0] * lift_e1[0] + d[1] * lift_e1[1] + d[2] * lift_e1[2])
-           + fabsf(d[0] * lift_e2[0] + d[1] * lift_e2[1] + d[2] * lift_e2[2]);
-    gzj = fabsf(now[3] - old[3]);
-    if (planar > crash_jerk_peak) crash_jerk_peak = planar;
-    if (gzj > crash_gzjerk_peak) crash_gzjerk_peak = gzj;
-    // 4. Chỉ báo khi xe đang chạy bằng PID, trên sàn
-    if (robot_lifted || !lift_ref_ok || !motor_pid_enable) {
-        crash_spike_count = 0;
-        return;
-    }
-    if (planar > CRASH_JERK_G || (planar > CRASH_JERK_SIDE_G && gzj > CRASH_GZ_JERK_DPS)) {
-        if (++crash_spike_count >= CRASH_CONFIRM_N) Lift_Lock(IMU_STATE_CRASHED);
-    } else {
-        crash_spike_count = 0;
-    }
 }
 static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_gy, float rate_gz, float dt)
 {
@@ -413,7 +369,10 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
             Lift_SetBasis();
         }
     }
-    Crash_Update(a, rate_gz);
+    // Va chạm (collision.c): cùng mẫu IMU này, chỉ xét khi xe trên sàn + PID đang chạy. Xác nhận -> khóa an toàn có sẵn
+    // (hủy chuyển động, phanh, Mode Manager tạm dừng "VA CHAM")
+    if (Collision_Update(a, lift_e1, lift_e2, dt, (uint8_t)(!robot_lifted && lift_ref_ok && motor_pid_enable)))
+        Lift_Lock(IMU_STATE_CRASHED);
 
     // Nghiêng: góc giữa gia tốc đã lọc và hướng "lên" lúc nằm trên sàn
     float k = dt / (LIFT_TILT_TAU_S + dt);
@@ -452,9 +411,14 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
         return;
     }
 
-    // 2. Đang bị nhấc: chờ đặt xuống. Mẫu nào không yên (còn tay cầm, đang hạ xuống...) thì đếm lại từ đầu
-    uint8_t calm = fabsf(rate_gx) < LIFT_PLACE_GYRO_DPS && fabsf(rate_gy) < LIFT_PLACE_GYRO_DPS
-                && fabsf(rate_gz) < LIFT_PLACE_GYRO_DPS && gz_dev < STILL_DEV_DPS
+    // 2. Đang bị nhấc: chờ đặt xuống. Mẫu nào không yên (còn tay cầm, đang hạ xuống...) thì đếm lại từ đầu.
+    //    |gyro| đã trừ offset chỉ có nghĩa khi offset đúng. Hiệu chỉnh lúc bật nguồn hỏng (xe bị xê dịch) thì offset có
+    //    thể lệch > LIFT_PLACE_GYRO_DPS: xe nằm yên mãi cũng không qua -> động cơ khóa vĩnh viễn. Khi đó bỏ điều kiện
+    //    này, dựa vào độ êm (gz_dev, rung gia tốc, bánh) và kiểm nhiễu cả 3 trục trên cửa sổ ở bước 3
+    uint8_t rates_ok = !gyro_offsets_ok
+                    || (fabsf(rate_gx) < LIFT_PLACE_GYRO_DPS && fabsf(rate_gy) < LIFT_PLACE_GYRO_DPS
+                        && fabsf(rate_gz) < LIFT_PLACE_GYRO_DPS);
+    uint8_t calm = rates_ok && gz_dev < STILL_DEV_DPS
                 && lift_acc_dev < LIFT_PLACE_ACC_DEV_G
                 && fabsf(speed_left_mms) < STILL_SPEED_MMS && fabsf(speed_right_mms) < STILL_SPEED_MMS
                 && (!lift_ref_ok || lift_tilt_deg < LIFT_PLACE_TILT_DEG);
@@ -467,6 +431,8 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
         place_a[i] += a[i];
     }
     place_gz2 += (float)raw[6] * raw[6];
+    place_gxy2[0] += (float)raw[4] * raw[4];
+    place_gxy2[1] += (float)raw[5] * raw[5];
     place_n++;
     place_t += dt;
     if (place_n_half == 0 && place_t >= 0.5f * LIFT_PLACE_S) {
@@ -485,11 +451,21 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
         Lift_ResetWindow();
         return;
     }
+    if (!gyro_offsets_ok) {               // Offset cũ không tin được (bước 2): X, Y cũng phải êm như lúc hiệu chỉnh
+        for (int i = 0; i < 2; i++) {
+            float mean = place_g[i] / n, var = place_gxy2[i] / n - mean * mean;
+            if (var > 0.0f && sqrtf(var) / 16.4f > GYRO_CAL_MAX_STD_DPS) {
+                Lift_ResetWindow();
+                return;
+            }
+        }
+    }
 
     // 4. ĐÃ ĐẶT XUỐNG: offset gyro mới, hướng "lên" mới, yaw = 0 -> góc ban đầu = góc lúc đặt xuống
     gyro_x_offset = place_g[0] / n;
     gyro_y_offset = place_g[1] / n;
     gyro_z_offset = gz_mean;
+    gyro_offsets_ok = 1;
     float m[3] = { place_a[0] / n, place_a[1] / n, place_a[2] / n };
     float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     for (int i = 0; i < 3; i++) {
@@ -621,15 +597,13 @@ float MPU6500_Wrap360(float deg)
 //                 LIFT_TILT_DEG / LIFT_VZ_MS | rung: độ rung gia tốc (mg), so với LIFT_PLACE_ACC_DEV_G
 //   nhac        : 1 = động cơ đang bị khóa an toàn (bị nhấc hoặc va chạm)
 //   lat         : tốc độ lật roll + pitch (độ/s), so với LIFT_TILT_RATE_DPS
-//   giat, giatz : độ giật ngang (g) / độ giật Gz (độ/s) LỚN NHẤT kể từ dòng trước, so với CRASH_JERK_G,
-//                 CRASH_JERK_SIDE_G / CRASH_GZ_JERK_DPS -> chạy thử, đâm tường, vấp gờ để chỉnh ngưỡng va chạm
-//   tt          : trạng thái IMU (0 bình thường, 1 bị nhấc, 2 va chạm)
+//   tt          : trạng thái IMU (0 bình thường, 1 bị nhấc, 2 va chạm). Số liệu va chạm: print_collision() (collision.h)
 // 9600 baud: 1 dòng ~130 ký tự mất ~135ms -> tối đa ~7 dòng/s
 void print_mpu6500(void)
 {
     static uint16_t lines = 0;
     int16_t raw[7];
-    float pitch, roll, yaw, gz, offx, offy, tilt, vz, dev, trate, jerk, gzjerk;
+    float pitch, roll, yaw, gz, offx, offy, tilt, vz, dev, trate;
     uint8_t still, lifted, state;
 
     if (!imu_ready) {
@@ -651,18 +625,15 @@ void print_mpu6500(void)
     dev   = lift_acc_dev;
     lifted = robot_lifted;
     trate  = lift_tilt_rate_dps;
-    jerk   = crash_jerk_peak;
-    gzjerk = crash_gzjerk_peak;
-    crash_jerk_peak = crash_gzjerk_peak = 0.0f;   // Đỉnh tính lại cho dòng sau
     state  = imu_state;
     __enable_irq();
 
-    if (lines++ % 50 == 0) UART_Print("MPU,t_ms,pitch,roll,yaw,gx,gy,gz,ax,ay,az,nhiet,dy,nghieng,vz,rung,nhac,lat,giat,giatz,tt\r\n");
-    snprintf(msg, sizeof(msg), "MPU,%lu,%+.2f,%+.2f,%.2f,%+.2f,%+.2f,%+.2f,%+.3f,%+.3f,%+.3f,%.1f,%u,%.1f,%+.3f,%.1f,%u,%.1f,%.3f,%.1f,%u\r\n",
+    if (lines++ % 50 == 0) UART_Print("MPU,t_ms,pitch,roll,yaw,gx,gy,gz,ax,ay,az,nhiet,dy,nghieng,vz,rung,nhac,lat,tt\r\n");
+    snprintf(msg, sizeof(msg), "MPU,%lu,%+.2f,%+.2f,%.2f,%+.2f,%+.2f,%+.2f,%+.3f,%+.3f,%+.3f,%.1f,%u,%.1f,%+.3f,%.1f,%u,%.1f,%u\r\n",
              (unsigned long)HAL_GetTick(), pitch, roll, MPU6500_Wrap360(yaw),   // yaw in ra: 0..360
              (raw[4] - offx) / 16.4f, (raw[5] - offy) / 16.4f, gz,
              raw[0] / ACCEL_LSB_PER_G, raw[1] / ACCEL_LSB_PER_G, raw[2] / ACCEL_LSB_PER_G,
-             raw[3] / 333.87f + 21.0f, still, tilt, vz, dev * 1000.0f, lifted, trate, jerk, gzjerk, state);
+             raw[3] / 333.87f + 21.0f, still, tilt, vz, dev * 1000.0f, lifted, trate, state);
     UART_Print(msg);
 }
 

@@ -12,8 +12,9 @@ Application code is split by subsystem. Each module's header is in `Core/Inc/`:
 |---|---|
 | `main.c` | CubeMX init plus `USER CODE` blocks: `CDC_Print`/`CDC_WaitHost`, the start-up order, the TIM9 dispatcher `HAL_TIM_PeriodElapsedCallback`, and the `while(1)` loop |
 | `main.h` (`USER CODE` EC/EFP) | `CONTROL_DT` (shared 2 ms tick) and the `CDC_Print`/`CDC_WaitHost`/`UART_Print`/`UART_WaitStart` prototypes |
-| `pid.c` / `pid.h` | Motor driver, encoders, velocity PID, the outer motion loop (`Move_Straight`/`Turn_Angle`, encoder distance plus gyro heading), the smooth 90° curve turn (`Smooth_Turn_*`, test-only), `PID_Test`, `Rectangle_Test`, `Straight_Test`. All tuning and pin/sign config `#define`s live in `pid.h` |
+| `pid.c` / `pid.h` | Motor driver, encoders, velocity PID, the outer motion loop (`Move_Straight`/`Turn_Angle`, encoder distance plus gyro heading), the smooth 90° curve turn (standalone `Smooth_Turn_*` for tests and `Turn_Left/Right(90)`, chained `Move_Straight_ChainTurn` for the maze solver), `PID_Test`, `Rectangle_Test`, `Straight_Test`. All tuning and pin/sign config `#define`s live in `pid.h` |
 | `mpu6500.c` / `mpu6500.h` | **MPU6500 only**, no MPU6050/9250 code paths, I2C address `MPU6500_ADDR`. IMU init (including a `WHO_AM_I` read into `mpu_whoami`: 0x70 MPU6500, or 0x71 for the MPU9250 die actually fitted) and calibration, DMA read tick, `HAL_I2C_MemRxCpltCallback`, `HAL_I2C_ErrorCallback` (counts I2C errors), angle math, `MPU6500_Test` |
+| `collision.c` / `collision.h` | Collision detection from the MPU6500 accel only (`Collision_Update` per IMU sample from `Lift_Update`, config `COLLISION_*`, calibration logs `print_collision`/`Collision_LogPrint`); see "Collision detection" under Lift detection |
 | `adc.c` / `adc.h` | IR ADC+DMA start, emitters, `adc_value[]`, front and side sensor equalization (`IR_FL_ToRef`, `IR_L_ToRef`), filtered values for control (`IR_Tick`, `IR_*_Filt`) |
 | `solving_maze.c` / `solving_maze.h` | On-robot flood-fill maze solver with continuous straights (see "Maze solver"). Fully non-blocking; driven by `mode_manager.c` |
 | `flash_storage.c` / `flash_storage.h` | Maze map persistence in Flash sector 7 (`FlashMapData`, append log + CRC32, see "Flash map storage") |
@@ -138,7 +139,7 @@ Application code sets speeds through two functions:
 Both cancel any active motion: they set `motion_mode` to IDLE **before** touching the targets, so the ISR can't overwrite them afterwards. Don't write `target_speed_*` or `motor_pid_enable` directly; only `Motion_Update` inside `pid.c` does.
 
 **Outer motion loop.** `Move_Straight(mm, speed_mms)`, `Turn_Angle(deg)` (positive is left), `Turn_Left` and `Turn_Right` block the main thread until the robot has arrived and stood still for `MOTION_SETTLE_MS`. `speed_mms` is the straight's maximum speed; `MOVE_SPEED_MMS` (250) is just the default used by `Rectangle_Test` and the examples. Since 2026-10-18 (user request "no speed limit in Move_Straight") a straight is **not clamped to `MAX_SPEED_MMS`**; see "Unlimited straight speed" below. They return 0 on any of these:
-- abort: heading error above `MOTION_ABORT_DEG`, which usually means a wrong `YAW_SIGN` or a collision;
+- abort: heading error above `MOTION_ABORT_DEG`, which usually means a wrong `YAW_SIGN` or a collision. Since 2026-10-25 this applies to turns and curves only, not straights;
 - timeout after `MOTION_TIMEOUT_MS` plus twice the segment's time at maximum speed, so long distances aren't cut off;
 - motors locked or IMU not ready.
 
@@ -173,7 +174,7 @@ How it works:
   - To check: rotate the robot by hand while running `print_mpu6500()`. With tilt, gx/gy follow gz at about 15–18% of it; with a flat chip they stay at noise level.
   - Either way `YAW_SCALE` corrects the scale. Remounting the chip flat also removes pitch-to-yaw coupling.
 
-**Smooth 90° curve turn** (2026-10-22, user spec "Smooth_Turn_Left_90/Right_90, three phases, kinematic model, no blocking delay"). It is test-only for now and not yet used by the flood-fill solver.
+**Smooth 90° curve turn** (2026-10-22, user spec "Smooth_Turn_Left_90/Right_90, three phases, kinematic model, no blocking delay"). The standalone version below is used by `Smooth_Turn_Test` and `Turn_Left/Right(90)`; the maze solver uses the chained version (`Move_Straight_ChainTurn`, see "Maze solver").
 - **Structure.** `MOTION_CURVE` runs in `Motion_Update` (TIM9 ISR) through `Curve_Update`.
   - `Smooth_Turn_Begin(dir, approach_mm, exit_mm, v_turn, v_max)` is non-blocking; follow it with `Motion_Status()`.
   - `Smooth_Turn_Left_90()` / `Smooth_Turn_Right_90()` go from a cell centre through the next cell and stop at the centre of the cell after the turn.
@@ -189,15 +190,26 @@ How it works:
   - After `CURVE_EXIT_BLEND_MM`: wall centring again, if side walls are present.
 - **Encoder versus gyro.** The heading-difference cross-check over the arc is reported, and flags slip, a wrong `YAW_SCALE` or a wrong `TRACK_WIDTH_MM`. In the sim a ±2% gyro gain gave ∓1.8°.
 - **Phase A (approach).**
-  - The speed follows √(v_turn² + 2·`MOVE_DECEL_MMS2`·remaining), so it reaches the arc start at exactly v_turn.
+  - The speed follows √(v_entry² + 2·`MOVE_DECEL_MMS2`·remaining), so it reaches the arc start at exactly the arc-entry speed (see "Speed along the arc" below).
   - The arc start is D before the corner-cell centre, computed by `Curve_D` from the profile, not taken from the cell edge.
   - At `CURVE_SENSE_BEFORE_MM` (90, uncalibrated) the turn-side eye must read open (< 170). Otherwise there is no turn: the robot stops at the corner centre, or at the front-wall target, with `MOTION_CURVE_BLOCKED` ("HUY CUA").
   - Optional longitudinal correction from the turn-side wall edge, `CURVE_EDGE_POS_MM` (0 = off until calibrated). The test prints the measured value. Diagonal eyes see the edge only about 2 mm past the centre of the cell before the corner, so use `cells = 2`.
-- **Phase C (exit).** v stays at v_turn until the heading error is < 2° and the lateral error < 3 mm. The cap then rises at `CURVE_EXIT_ACCEL_MMS2` (1000; it jumped straight to the 2000 ramp before). There is a front-wall slow-down/stop as in straights (`MOTION_WALL`, no alignment). Done = distance reached + standstill (the normal settle).
+- **Phase C (exit).** v stays at the arc-end speed until the heading error is < 2° and the lateral error < 3 mm. The cap then rises at `CURVE_EXIT_ACCEL_MMS2` (1000; it jumped straight to the 2000 ramp before). There is a front-wall slow-down/stop as in straights (`MOTION_WALL`, no alignment). Done = distance reached + standstill (the normal settle).
 - **Geometry** (`scratchpad/curve/geom.py`): body 100 × 80 mm, axle 30 mm from the tail, worst-case corner (all closed except entry/exit, inner post).
   - L 140 gives D 81.8, R_min 44.6, inner wheel +0.15·v, min clearance 21.3 mm (outer front corner).
   - Below L ≈ 130 the inner wheel must reverse. Above 150, D exceeds the 90 mm sense point.
-  - v_turn is automatic: min(outer wheel ≤ 450, a_lat ≤ 3000 mm/s², wheel accel from dκ/ds ≤ 1500). That gives about 243 mm/s, limited by the outer wheel (1.85·v).
+- **Speed along the arc** (2026-10-24, user request "push explore to 500, fast run 500, brake less into curves"). It is no longer constant.
+  - `Curve_Params()` (called once from `Motor_Init`) builds `cv_vprof`, a 71-point table (2 mm spacing, 0.25 mm sub-steps). At each point it holds the highest centre speed that keeps:
+    - the outer wheel ≤ `CURVE_WHEEL_MAX_MMS` (450);
+    - lateral accel ≤ `CURVE_A_LAT_MAX_MMS2` (3000);
+    - each wheel's accel, a(1 ± κh) ± v²κ'h (speed change plus curvature change, h = b/2), within ±`CURVE_A_WHEEL_MAX_MMS2` (1500);
+    - centre accel ≤ `MOVE_DECEL_MMS2` when braking and ≤ `CURVE_EXIT_ACCEL_MMS2` when speeding up.
+
+    It is a backward pass (can still brake in time) followed by a forward pass (can still speed up in time).
+  - Result: 334.6 mm/s at both arc ends, 280 at ¼ and ¾ of the arc (wheel-accel limit at peak dκ/ds), 242.9 at the middle (outer wheel, 1.85·v). The physical limits are the same as before; only the shape changed. Before, the whole arc ran at the middle speed, so the robot had to brake to 243 before every curve.
+  - `Smooth_Turn_Speed()` returns the **entry** speed. `cv_vt_auto` is the table minimum (the middle). A `v_turn` below it scales the whole table (`cv_prof_k`), and the approach/exit cap `v_max` clips it; the standalone default `CURVE_V_MAX_MMS` 300 gives 300 → 243 → 300.
+  - In the ISR, `Curve_ArcSpeed(u)` interpolates the table. The approach brakes to `cv_v_entry`, phase C starts from `cv_v_exit`, and `Curve_ChainExit` holds `cv_v_exit` until the solver sets the next slow point.
+  - Trade-off if more margin is wanted: `CURVE_A_WHEEL_MAX_MMS2` 1300 gives entry 313 and 1200 gives 302. Raising `CURVE_WHEEL_MAX_MMS` raises only the middle speed: 500 gives 270 there, but the outer wheel then sits about 50 mm/s below the ~550 mm/s motor limit.
 - **Sim** (`scratchpad/wall_sim2`, `MODE=CURVE`, corner walls ray-cast, 45° side eyes calibrated to 240/280):
   - left/right turns, v_max 300/400, a 4% weak wheel and side-looking eyes all ended within 1.6 mm and ±0.15° of the target cell centre, with ≥ 23 mm clearance and max heading error ≤ 0.65°;
   - gyro gain ±2% gives ±2.1° (calibration); a start offset of 10 mm / 3° or wheel diameter ±2% still leaves ≥ 19 mm clearance;
@@ -353,7 +365,7 @@ How it works:
   Each motion is started once (`act_started`) and polled on later `Maze_Step()` calls.
   - A motion failure while `robot_lifted` → `PAUSED`, with the cell and heading kept; anything else → `ERROR`. `DECIDE_PATH` checks `robot_lifted` first, so it never reads sensors while lifted. Straight sensing is skipped while lifted.
   - `Maze_Pause()` rounds a running straight to the nearest cell centre: the same rounding as `Straight_Finish`, and consistent with what was sensed. It also finishes a pending align. `Maze_Resume()` goes back to `DECIDE_PATH`, which re-reads the front wall and re-plans from the saved cell.
-  - Phases (enum values unchanged for the viewer; `RETURN` = 4 appended): SEARCH_GOAL (unknown walls treated as open), then SEARCH_START (both at `MAZE_SEARCH_SPEED_MMS` 300 mm/s, raised from 250 on 2026-10-14; sim at 300: front-wall stop peak IR about 1760–1790, centring unchanged). Exploration now ends in DONE at (0,0) (MODE 1). There is no automatic speed run any more: `Maze_StartSpeedRun()` (MODE 2, known walls only, 350 mm/s, refuses without a known path) → DONE at the goal; `Maze_StartReturn()` (U-turn, then known-only shortest path to (0,0) at `MAZE_RETURN_SPEED_MMS` 300) → DONE. A run that ends DONE at (0,0) first turns to face North, so it is ready for the next run.
+  - Phases (enum values unchanged for the viewer; `RETURN` = 4 appended): SEARCH_GOAL (unknown walls treated as open), then SEARCH_START (both at `MAZE_SEARCH_SPEED_MMS`, 500 mm/s since 2026-10-24; it was 250, then 300 on 2026-10-14, then 400; sim at 300: front-wall stop peak IR about 1760–1790, centring unchanged). The robot only reaches 500 on known straight stretches; unknown cells are driven at the arc-entry speed (see the chained curves below). Exploration now ends in DONE at (0,0) (MODE 1). There is no automatic speed run any more: `Maze_StartSpeedRun()` (MODE 2, known walls only, `MAZE_RUN_SPEED_MMS` 500, refuses without a known path) → DONE at the goal; `Maze_StartReturn()` (U-turn, then known-only shortest path to (0,0) at `MAZE_RETURN_SPEED_MMS` 400) → DONE. A run that ends DONE at (0,0) first turns to face North, so it is ready for the next run.
   - `Maze_Init`/`Maze_StartSpeedRun` only call `Motion_SetOrigin()` (no gyro re-zero); the Mode Manager re-zeros the gyro beforehand, non-blocking. `MAZE_RUN_START_DELAY_MS`, `HW_Wait` and `HW_RezeroGyro` are gone.
   - On returning to start, if the known-only and optimistic shortest paths are equal the path is proven optimal; otherwise it runs another round, up to `MAZE_MAX_ROUNDS`.
 - **Merging straight cells.**
@@ -362,10 +374,37 @@ How it works:
     - reads cell k's side walls (diagonal side eyes look about 94 mm ahead of the axle) and the front wall about 114 mm away (`MAZE_FRONT_FAR_IR`);
     - re-runs flood fill;
     - re-plans from k, then extends or shortens the running goal.
-  - A turn at k leaves 90 mm to brake (fine up to about 420 mm/s at `MOVE_DECEL_MMS2` 1000).
+  - A stop at k (dead end, goal) leaves 90 mm to brake (fine up to about 420 mm/s at `MOVE_DECEL_MMS2` 1000).
+  - **90° turns are chained smooth curves, the robot does not stop (2026-10-24, user report: "stops and turns in place sometimes, curves other times, limps rhythmically").** The earlier integration stopped at the cell before the corner, curved from rest and stopped again at the exit cell, and any turn discovered at the corner's own sense point became an in-place turn.
+    - If the replan at sense point k says left/right, `Straight_ChainTurn` calls `Move_Straight_ChainTurn(dir, k·180, m·180)` (`pid.c`). With IRQs off, that switches the running `MOTION_STRAIGHT` into `MOTION_CURVE` on the same distance origin. The arc starts D = 81.8 mm before the corner centre, only 8.2 mm after the sense point. At the arc end the ISR (`Curve_ChainExit`) switches back to `MOTION_STRAIGHT` on the new heading, with the origin at the corner centre, and increments `Motion_CurveExits()`. The solver detects the new leg by that counter, not by the mode, so a stop right after the exit is still attributed to the new leg, and then runs `Straight_FromCorner`.
+    - Because the decision comes so late, the robot must already be at the arc-entry speed (`Smooth_Turn_Speed()`, about 335 mm/s since 2026-10-24; the arc itself slows to 243 at its middle, see "Speed along the arc") at the sense point of any cell where it might turn. `Move_Straight_SetSlowPoint` (√ braking to v at a distance) does this, set by `Straight_SetSlow` after every replan. In exploration that means any cell whose **front** edge is unknown; side edges don't matter, because under optimistic flood fill a newly found side wall can never make the front worse. Otherwise it means the plan-end cell if the plan turns there.
+    - If the slow cell is closer than `MAZE_FAST_MIN_CELLS` (2) and the robot is not faster than the turn speed, it holds the turn speed instead of speeding up and braking again. That per-cell hump was the limp. So unknown territory is driven at a steady ~335 mm/s (it was ~243 before the speed profile), and the robot is faster only across known straight stretches.
+    - The chain is refused (returns 0) when the robot is past the arc start or too fast to brake in time. The solver then stops at k and turns in place. A blocked curve (turn-side eye sees a wall) stops at the corner centre and writes the wall **non-forced**. In-place 90° turns therefore only happen at rest (after the goal checkpoint, a blocked or missed curve, a resume). U-turns at dead ends stay in place.
+    - **The main loop must stay fast while running.**
+      - At the old 243 mm/s entry speed, `Maze_Step` every 25 ms left 18 missed curves over 29 mazes, and every 50 ms left 1697, with stop-go everywhere.
+      - At 334 mm/s (since 2026-10-24), every 25 ms leaves 932 missed curves; every 10 ms leaves none.
+      - Mode Manager only prints while stopped.
+    - Full-robot sim `scratchpad/maze_full`: real `pid.c` + `solving_maze.c` + `adc.c` + `mpu6500.c`, wall_sim2 motor/IR/gyro models, 12 mm walls and posts, 45° side eyes. On 29 solvable competition mazes it covered explore, speed run and return.
+      - New: 29/29 explored, speed run optimal 29/29, return OK 29/29, 0 map errors, 0 lost cells. 12 stops per maze, all U-turns or goal. 1 in-place 90° in total, 0 blocked curves. Explore 188 s mean, speed run 27.5 s.
+      - Commit `51acefa` (in-place only): explore 287 s, 117 stops per maze; speed run 52.9 s.
+      - The previous stop-curve-stop version: only 2/29 explored, 300 wrong edges and wall contact.
+      - It is robust to IR noise ×4, 30° side eyes, 10 ms loop, and lifts during the approach, the arc or the exit.
+      - 60° side eyes fail in both old and new code, because `MAZE_SENSE_BEFORE_MM` must match the eye geometry.
+      - In-place U-turns keep the known ~3.4 mm sweep margin. One maze touched a wall at the final U-turn at (0,0), with the robot 5.8 mm off-centre.
+      - Lateral error at the first cell centre after a curve was rms 1.5–2 mm, max 6 mm, the same as after in-place turns.
+    - **Speed profile plus explore at 500 (2026-10-24).** The same harness, extended in `scratchpad/speed500` to measure arc entry and middle speed, real wheel accel over 10 ms, peak |PWM| in arcs and PWM-saturation ms. On the 29 mazes:
+      - Explore 154.5 s mean, against 188.0 s before and 183.0 s with explore 500 alone. Speed run 24.9 s, against 27.5 s. All 29/29/29, 0 lost, 0 wrong.
+      - Arc entry 334 mm/s, middle 241 mm/s, 506 ms per arc (576 before). Lateral error after curves rms 1.41 mm.
+      - Peak |PWM| in arcs 2810 (2628 before). It occurs at about ¼ of the arc, where the outer wheel is already fast and still accelerating.
+      - Peak real wheel accel is about 2500 mm/s² including PD/PID; the commanded value stays ≤ 1500.
+      - Robust to a 10 ms loop, IR noise, 30° side eyes and lifts.
+      - **A 25 ms main loop now misses 932 chains (34 before).** At 334 mm/s the 8.2 mm before the arc lasts only 24.5 ms, so nothing may block the main loop for ~20 ms while running.
+      - Wall contact happens only at in-place U-turns, mostly the final one at (0,0) after `Wall_Align`. There the robot sits about 4 mm off-centre along the cell and 3–6 mm sideways. Total: 2 mazes, 147 ms (before: 40 ms in 1 maze; explore 500 alone: 67 ms in 2 mazes).
+      - PWM saturates on 500 mm/s straights for about 1.7 s per maze. `Straight_SpeedCeiling` cannot act, because its floor `MAX_SPEED_MMS` (600) is above what the motors reach (~550). Lowering the floor to 350 cut saturation from 49 s to 13 s but added 57 speed dips on straights, so it was not applied.
+      - The 15 `wall_sim2` scenarios are identical. Standalone curves (`MODE=CURVE`, left/right, ±8 mm, 1–2 cells) end within 0.3 mm / 0.1° of before, with ≥ 23.1 mm clearance, about 130 ms faster.
   - If the far reading misses a wall, the IR front stop (`MOTION_STATUS_WALL`) catches it. The cell is then rounded from the distance travelled and the wall written as known.
   - At rest the front wall is re-read near (`MAZE_FRONT_NEAR_IR`) and overwrites the map. Readings taken while moving only fill unknown edges.
-  - Before a turn with a front wall it runs `Wall_Align` (`MAZE_ALIGN_ON_FRONT_WALL`, `MAZE_ALIGN_MIN_INTERVAL_MS`). That re-squares heading and also centres the robot along the cell, but only if `WALL_TARGET_IR` equals the IR reading at the cell centre.
+  - Before a U-turn with a front wall it runs `Wall_Align` (`MAZE_ALIGN_ON_FRONT_WALL`, `MAZE_ALIGN_MIN_INTERVAL_MS`; only U-turns since the curve integration). That re-squares heading and also centres the robot along the cell, but only if `WALL_TARGET_IR` equals the IR reading at the cell centre.
 - **Host sim** (`scratchpad/maze_sim`, written for the old blocking API; `scratchpad/mm_sim` is the current harness, see "Mode Manager"): the real `solving_maze.c` with mock headers, motion with a √ profile, 2000 mm/s² ramp and IR front stop, front IR from true wall distance, diagonal side IR, noise, and a nose-collision check. On 60 real 16×16 mazes:
   - 60/60 finished, 0 collisions, and the speed run equalled the true shortest path in every maze.
   - No stops mid-path. The only "stop then straight" events (21) are the deliberate stop on reaching the goal before the return.
@@ -422,11 +461,18 @@ How it works:
     - 2 → MODE_2: additionally `FLASH_MAP_HAS_PATH` and `Maze_HasPath()` after import. "Map dở" (partial) means no known-only path to the goal yet, matching the earlier wording. A map that has a path but is not proven optimal (`FLASH_MAP_EXPLORED` clear) is accepted.
     - 3 → MODE_3: always valid → long confirm beep → run.
     - 0 or ≥ 4 → rejected, so an accidental extra cover can never wipe the map.
+    - For 1–3, `Check_Mode` first rejects a dead IMU (`imu_ready` = 0, "IMU loi: MPU6500 khong tra loi (I2C)") or locked motors (`motor_hw_ok` = 0), for every mode including MODE_3 (2026-10-24).
   - Rejected: UART "Che N lan: KHONG CHAY - <reason>", 3 error beeps, `STATE_ERROR` → IDLE. No save and no map send, and the robot never moves.
 - **States** (`RobotState`):
   - `STATE_IDLE`: motors stopped (`Motor_Stop`); serves map requests.
   - `STATE_UI_BEEP` (press beeps playing, including queued ones) → `STATE_UI_WINDOW` (3 s count): as above.
   - `STATE_START` waits `MODE_START_DELAY_MS` 1 s, until the hand is off the left eye, `!robot_lifted` and the buzzer is idle (so MODE_3 starts after the long beep). It then re-zeros the gyro (`MPU6500_ZeroGyroZ_Start/Poll`, about 0.5 s) and calls `Start_Mode1/2/3`.
+    - **It no longer waits silently** (2026-10-24, user report: after selecting a mode the robot stood still and printed nothing).
+    - `Start_WaitReason()` names the blocker: the robot is locked as lifted, or the hand is still over the left eye.
+    - After `START_WAIT_REPORT_MS` (3 s) it prints "CHO CHAY (Ns): <reason>", repeating every 3 s.
+    - After `START_WAIT_MAX_MS` (20 s) it prints "KHONG CHAY: cho qua 20s - <reason>", gives 3 error beeps and returns to IDLE.
+  - `ModeManager_Init` now prints hardware faults before "SAN SANG": "LOI DONG CO" (`motor_hw_ok` = 0), "LOI IMU" (`imu_ready` = 0), or "IMU: chua hieu chinh duoc gyro …" (boot calibration failed, robot starts locked as lifted). Before, these showed only on the PB14/PB15 LEDs.
+  - Harness `scratchpad/mm_test` (real `mode_manager.c`, mocked maze/Flash/IMU/motors) checked six cases: all OK (unchanged), dead IMU, locked motors, locked forever (reports at 3/6/…/18 s, gives up at 20 s), locked then set down (starts 0.5 s later), and a hand near the left eye.
   - `STATE_EXPLORE` (MODE_1 and MODE_3):
     - maze `CHECKPOINT` (goal reached while exploring, robot braked) → `Save_Map(FLASH_SAVE_GOAL)` → `Maze_CheckpointDone()`;
     - `FINISHED` → `Save_Map(FLASH_SAVE_EXPLORED)`; send the map; IDLE;
@@ -504,13 +550,19 @@ How it works:
   - |vertical velocity| > `LIFT_VZ_MS` (0.12 m/s). This is the leaky integral (τ `LIFT_VZ_TAU_S`) of the accel component along `lift_ref` minus its rest magnitude. A vertical jolt > `LIFT_VZ_SHOCK_G` (0.5 g) zeroes vz for `LIFT_VZ_SHOCK_S` (0.1 s): a hand never accelerates the robot that hard, but a floor seam or a collision does.
   - tilt rate `lift_tilt_rate_dps` > `LIFT_TILT_RATE_DPS` (30 °/s). It is |ω·e1| + |ω·e2|, where e1/e2 are horizontal axes built from `lift_ref` (`Lift_SetBasis`), not the chip axes. It only counts while the rate about the vertical (ω·`lift_ref`) is < `LIFT_TILT_RATE_YAW_DPS` (80 °/s). Without this gate, a 300 °/s in-place turn leaks 50–80 °/s into the tilt rate, either from a ~10° chip tilt or from a `lift_ref` skewed by accel offsets; in the sim it reached 82 °/s.
 - **Lock** (`Lift_Lock(state)`, shared by lift, crash and `MPU6500_ForceLifted`): sets `robot_lifted` and `imu_state` (`IMU_STATE_PICKED_UP` / `IMU_STATE_CRASHED`; `IMU_STATE_NORMAL` after set-down; boot without a good calibration = PICKED_UP), turns PB15 off and calls `Motion_OnLifted()`. That cancels the motion (the waiting function returns 0 with `MOTION_LIFTED`, "HUY: xe bi nhac len"), disables the PID and brakes.
-- **Crash detection** (2026-10-22, user spec "jerk-based crash detection"). It is `Crash_Update()`, called from `Lift_Update`, using the `CRASH_*` defines.
-  - Each channel (ax, ay, az, Gz) goes through a median of 3 first. A single corrupted I2C sample makes two consecutive jerk spikes (up, then back), so a "2 consecutive cycles" rule alone can't reject it.
-  - Then jerk = change over `CRASH_LAG_SAMPLES` (5 = 10 ms). planar = |Δa·e1| + |Δa·e2| (horizontal, gravity frame), gz jerk = |ΔGz|.
-  - Frontal: planar > `CRASH_JERK_G` 1.10 g. Glancing: planar > `CRASH_JERK_SIDE_G` 0.73 g **and** gz jerk > `CRASH_GZ_JERK_DPS` 76 °/s. The user's numbers were 18000/12000 LSB at ±2 g and 10000 LSB written for a ±250 °/s gyro. This gyro is ±2000 °/s (16.4 LSB per °/s), so that last one is 1250 LSB here.
-  - Must hold `CRASH_CONFIRM_N` (2) consecutive samples, and only while `motor_pid_enable` is set. Then `Lift_Lock(IMU_STATE_CRASHED)`.
-  - Recovery is the same as set-down below; the Mode Manager pauses with "TAM DUNG (VA CHAM)" (`PICKUP_BY_CRASH`) and resumes after `PAUSE_STILL_MS`.
-  - **Not validated on hardware.** Tune with the `giat`/`giatz` columns of `print_mpu6500`.
+- **Collision detection** is the module `collision.c/.h` (2026-10-25, user spec "phát hiện va chạm bằng MPU6500"). It replaced the 2026-10-22 jerk detector `Crash_Update`/`CRASH_*`.
+  - `Lift_Update` calls `Collision_Update(a_g, lift_e1, lift_e2, dt, armed)` on each existing IMU sample. armed = on the floor + gravity basis known + `motor_pid_enable`. On a confirmed event → `Lift_Lock(IMU_STATE_CRASHED)`.
+  - Per sample: median of 3 per axis. Dynamic accel = sample − baseline (`COLLISION_BASE_TAU_S` 0.5 s low-pass), projected on the horizontal gravity basis. Then D = |dynamic|, J = |change over 10 ms|, DV = |Σ dynamic·dt over the 40 ms window|.
+  - Event when the window has ≥ `COLLISION_CONFIRM_SAMPLES` with D ≥ `COLLISION_THRESHOLD_G`, a J ≥ `COLLISION_JERK_THRESHOLD_G`, and DV ≥ `COLLISION_DV_THRESHOLD_MS`. One threshold set for frontal and side hits.
+  - One event per hit: `COLLISION_COOLDOWN_MS`, plus a full window with D < `COLLISION_QUIET_G`, before it re-arms.
+  - Sets `collision_detected` (`Collision_Detected`/`GetEvent`/`Clear`). `Enter_Paused` prints "VA CHAM #n: D … J … DV …" and clears it. The Mode Manager then pauses with "TAM DUNG (VA CHAM)" and resumes after `PAUSE_STILL_MS`, as before.
+  - Calibration logs: `print_collision()` (peaks since the last line) and `Collision_LogPrint()` (150-sample waveform from the first D ≥ quiet while armed). `COLLISION_ENABLE 0` logs without stopping.
+  - Defaults (0.6 g / 0.3 g / 0.12 m/s / 3 of 20 samples / 500 ms / 0.3 g) are **not validated on hardware**.
+  - Unit test `scratchpad/collision/coll_test.c`: all 12 cases pass.
+  - `wall_sim2` IMU model:
+    - 0 events in drive/turn/curve/seam/spike/lift. Normal peaks: D 0.60 g (2 mm seam @500), J 0.82 g, DV 0.10 m/s from commanded accel, so the DV margin is small.
+    - Frontal hits detected from 300 mm/s, and at 150–200 mm/s only with short contact. Glancing hits detected at 500 mm/s but **not at 300**.
+- **The straight-heading abort is gone** (2026-10-25, user: "after continuous turning the robot reports an error, remove the 30° straight case"). `Motion_Update` skips the `motion_abort_deg` check in `MOTION_STRAIGHT`. Turns (|deg| + 30) and curves (30) keep it. A wrong `YAW_SIGN` therefore no longer stops a straight; only its timeout does.
 - **Accel range is ±8 g since 2026-10-22** (`ACCEL_FS_CFG` 0x10, `ACCEL_LSB_PER_G` 4096; every conversion uses the define). With the chip upside down, Z rests at −1.17 g, so ±2 g left only 0.83 g of headroom. Seam jolts were clipped one-sided inside the chip, before the DLPF, which biased vz. In the sim that caused false lifts at 0.3–2 mm seams. The 0.5 g shock gate can't see it, because the 20 Hz DLPF output stays below 0.5 g.
 - **Spec items deliberately not taken** (the user's 2026-10-22 spec):
   - fixed az windows such as |az − 16384| > 5500 and 14500 < az < 18200. With this chip, az rests at −1.17 g, so the robot would be "lifted" forever and could never resume;
@@ -549,8 +601,15 @@ How it works:
   - tilt < 10°.
 
   It then applies the same Gz std and half-drift checks as calibration.
+- **Untrusted offsets** (`gyro_offsets_ok` = 0, 2026-10-24 fix). The flag is 1 only when the offsets came from a truly still measurement: `MPU6500_Calibrate` returned HAL_OK, or a set-down succeeded.
+  - `MPU6500_Calibrate` keeps the last attempt's means even when it fails, so a robot being turned at power-on gets offsets several °/s off.
+  - Bug: the |gyro| < 2 °/s check uses offset-corrected rates. X/Y offsets never self-correct, and the Z bias tracking only works below 5 °/s. So an X/Y error above 2 °/s, or a Z error above 5 °/s, meant the robot could never be "set down". Motors stayed locked forever and `STATE_START` waited forever with no message.
+  - Fix: while the flag is 0, the per-sample |gyro| check is skipped. Instead the end-of-window check also requires X and Y noise below `GYRO_CAL_MAX_STD_DPS` (`place_gxy2`), the same criteria as the boot calibration.
+  - Sim (`scratchpad/bootcal`: real `MPU6500_Setup` against an I2C mock that adds a rotation rate during calibration, then the wall_sim2 IMU model at rest). Offset errors of X 4 / Y −3 / Z 8 / (6, 5, −10) °/s: the old code stayed locked for 10 s, `Move_Straight` returned 0. The new code unlocked after 1.5–1.9 s with offsets back to ~0 and drove normally.
+  - Held in a trembling hand for 10 s: 0 ms of false set-down in both versions.
+  - The 15 wall scenarios plus 7 IMU and 2 CAL scenarios are identical (with the flag forced to 1, because those harness modes set the offsets directly).
 - On success:
-  - gyro offsets for all 3 axes are set from the window means;
+  - gyro offsets for all 3 axes are set from the window means, and `gyro_offsets_ok` = 1;
   - `lift_ref` is refreshed;
   - `yaw_angle` = 0, so the initial angle is the angle at set-down;
   - PB15 turns on;
@@ -618,11 +677,10 @@ To fix the wheel direction, flip `MOTOR_*_SIGN`; to fix the encoder direction, f
 
 The `print_LED()`, `print_mpu6500()` and `print_SpeedPID()` helpers are debug output, meant to be called by hand from the main loop.
 
-`print_mpu6500()` prints one CSV line over **USART1** (HC-05) with the IMU values *after* the project's filtering. It also prints a header line on the first call and every 50 lines. Columns: `MPU,t_ms,pitch,roll,yaw,gx,gy,gz,ax,ay,az,nhiet,dy,nghieng,vz,rung,nhac,lat,giat,giatz,tt`.
+`print_mpu6500()` prints one CSV line over **USART1** (HC-05) with the IMU values *after* the project's filtering. It also prints a header line on the first call and every 50 lines. Columns: `MPU,t_ms,pitch,roll,yaw,gx,gy,gz,ax,ay,az,nhiet,dy,nghieng,vz,rung,nhac,lat,tt`.
 - `nghieng`/`vz`/`rung`/`nhac` are the lift detector's `lift_tilt_deg`, `lift_vz_ms`, `lift_acc_dev` (in mg) and `robot_lifted`.
 - `lat` is `lift_tilt_rate_dps`.
-- `giat`/`giatz` are the largest planar jerk (g) and Gz jerk (°/s) since the previous line; reading them resets them.
-- `tt` is `imu_state`.
+- `tt` is `imu_state`. The old `giat`/`giatz` columns went with `Crash_Update`; collision numbers come from `print_collision()`.
 
 Use these columns to tune the lift and crash thresholds. `yaw` is printed wrapped to [0, 360) by `MPU6500_Wrap360`; per the user, nothing above 360 is printed. `yaw_angle` itself is deliberately **never wrapped**: `Turn_Angle(3600)`, `Rectangle_Test`'s absolute targets and `Gyro_Spin_Calibrate` need a continuous angle, and wrapping would make the heading error jump about 360° at the 0/360 crossing. Use `MPU6500_Wrap360(yaw_angle)` for display or N/E/S/W.
 - `pitch`/`roll` come from the complementary filter;
@@ -760,7 +818,7 @@ Measured tuning data (30 mm wheels):
     - Now it stops after `GYRO_CAL_MAX_MS` (3000) in total. A retry starts only if another attempt, timed from the previous one, still fits. Each read uses `GYRO_CAL_I2C_TIMEOUT_MS` (5).
     - It returns HAL_TIMEOUT. Like HAL_BUSY, that means the robot starts as lifted and recalibrates itself once set down still.
     - Sim (`MODE=CAL`): still 1.7 s OK, bumped 1.7 s TIMEOUT (one attempt), stuck bus 3.0 s TIMEOUT.
-  - `MPU6500_Setup` returns HAL_BUSY/HAL_TIMEOUT when calibration never got a still reading. The robot then starts as **lifted**: motors are locked and the PB15 LED stays off until it has been set down and is still. The IMU still runs, and the Z offset corrects itself at the next standstill.
+  - `MPU6500_Setup` returns HAL_BUSY/HAL_TIMEOUT when calibration never got a still reading. The robot then starts as **lifted**: motors are locked and the PB15 LED stays off until it has been set down and is still. The IMU still runs, and the Z offset corrects itself at the next standstill. The set-down check does not trust these offsets (`gyro_offsets_ok` = 0, see "Lift detection"), and `ModeManager_Init` prints a message.
 - **Wheel geometry:** distance comes from the per-wheel *effective* diameters `WHEEL_DIAMETER_L`/`_R` and `ENCODER_CPR` (700 counts per wheel revolution), which give `MM_PER_COUNT_L`/`_R`.
   - Values measured on 2026-10-09: 29.24/29.03 mm. The nominal 30 mm tires compress under the robot: 1 m by encoder was really about 970 mm. With the gyro holding heading, the encoders showed the right wheel about 0.72% smaller.
   - The L/R values came from (encoder heading − gyro heading)·W / distance, split evenly so the mean is kept. The mean needs a tape-measured distance.

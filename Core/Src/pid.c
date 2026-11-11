@@ -83,6 +83,8 @@ static volatile float move_target_mm   = 0.0f;
 static volatile float move_speed_mms   = MOVE_SPEED_MMS;   // Tốc độ tối đa của đoạn đi thẳng đang chạy
 static float straight_vlim  = MOVE_SPEED_MMS;   // Trần vận tốc theo sức động cơ (Straight_SpeedCeiling)
 static float straight_vpeak = 0.0f;             // Vận tốc đặt (sau ramp) lớn nhất đã đạt trong đoạn đi thẳng này
+static volatile float move_slow_mm     = 0.0f;   // Điểm hãm (Move_Straight_SetSlowPoint): từ đây v <= move_slow_v
+static volatile float move_slow_v      = 0.0f;   // <= 0: không có điểm hãm
 static volatile uint8_t move_wall      = 0;      // 1: đoạn đi thẳng này dừng trước tường + tránh tường bên
 static volatile float motion_abort_deg = MOTION_ABORT_DEG;
 static volatile float motion_max_err   = 0.0f;   // Báo cáo: đi thẳng = |lệch hướng| lớn nhất, quay = góc vượt quá đích lớn nhất
@@ -108,6 +110,8 @@ static volatile uint16_t spin_rec_n = SPIN_CAL_MAX;   // = SPIN_CAL_MAX: không 
 static uint8_t spin_rec_div = 0;
 
 static char msg[200];                      // Bộ đệm in USB của module này
+
+static void Curve_Params(void);            // Cua cong: D + bảng vận tốc dọc cung (tính 1 lần, xem CUA CONG bên dưới)
 
 // ===== ĐIỀU KHIỂN ĐỘNG CƠ =====
 // Kiểm tra CubeMX đã đổi PB0 -> TIM1_CH2N, PA3 -> TIM5_CH4 chưa.
@@ -174,6 +178,7 @@ void Motor_Init(void)
     prev_cnt_right = TIM2->CNT;
     //Tắt Động Cơ: IN1 = 1, IN2 = 1 -> phanh (chưa đổi chân trong CubeMX thì thả trôi)
     Motor_SetPWM(0, 0);
+    Curve_Params();                                 // Bảng vận tốc dọc cung cua (tính 1 lần, trước khi bật ngắt TIM9)
 }
 
 // ===== PID =====
@@ -721,7 +726,9 @@ static float   cv_dir = 1.0f;            // +1 trái, -1 phải
 static float   cv_start, cv_h0;          // Quãng đường + hướng đích (độ) lúc bắt đầu
 static float   cv_L, cv_D;               // Chiều dài cung, đầu cung cách tâm ô góc (mm)
 static float   cv_s_sense, cv_s_arc0, cv_s_arc1, cv_s_end, cv_s_corner;   // Các mốc quãng đường (mm)
-static float   cv_v_turn, cv_v_max;
+static float   cv_v_turn, cv_v_max;      // Vận tốc giữa cung (chậm nhất) / trần tiếp cận + ra
+static float   cv_v_entry, cv_v_exit;    // Vận tốc ở đầu / cuối cung (bảng cv_vprof, nhanh hơn giữa cung)
+static float   cv_prof_k = 1.0f;         // Thu nhỏ bảng theo v_turn đặt (nhỏ hơn tự tính); 1 = theo bảng
 static float   cv_v_cap;                 // Pha C / dừng: trần tốc độ, tăng dần sau khi ổn định
 static float   cv_s_prev, cv_x, cv_y, cv_xr, cv_yr;   // Vị trí thật (odometry) / mẫu, hệ lúc bắt đầu: x tới, y trái (mm)
 static float   cv_elat;                  // Lệch ngang so với quỹ đạo mẫu (mm, dương = lệch trái)
@@ -729,6 +736,15 @@ static float   cv_wff_f;                 // Vận tốc góc mẫu đã lọc nh
 static uint8_t cv_checked, cv_blocked, cv_settled, cv_side_prev, cv_edge_seen;
 static float   cv_s_edge, cv_edge_corr;
 static float   cv_enc0, cv_gyro0;        // Lúc vào cung: góc theo encoder / gyro (độ) -> cv_slip lúc ra cung
+static float   cv_v_app;                 // Pha A: trần tốc độ tiếp cận (rồi hãm theo sqrt về cv_v_entry ở đầu cung)
+static uint8_t cv_chain = 0;             // 1: cua nối từ đoạn thẳng (Move_Straight_ChainTurn), ra cung thì đi thẳng tiếp
+static float   cv_exit_mm;               // Cua nối: đích đoạn thẳng sau cua, tính từ tâm ô góc (mm)
+static volatile uint8_t cv_exits = 0;    // Số lần cua nối đã ra cung, sang đoạn thẳng mới (Motion_CurveExits)
+static float   cv_D_auto = 0.0f, cv_vt_auto = 0.0f;   // D + vận tốc giữa cung tự tính (Curve_Params, tính 1 lần)
+// Vận tốc tâm lớn nhất dọc cung (mm/s) tại u = i / CV_PROF_N, tự tính 1 lần (Curve_Params) theo các giới hạn CURVE_*
+#define CV_PROF_N             70                // L 140 -> 2 mm / điểm
+#define CV_PROF_SUB           8                 // Bước con khi quét (0.25 mm)
+static float   cv_vprof[CV_PROF_N + 1];
 // Thống kê cho báo cáo
 static float   cv_err_max, cv_elat_max, cv_wheel_max, cv_slip, cv_err_exit;
 // Log cho Smooth_Turn_Test: 1 mẫu / 2 chu kỳ (4ms)
@@ -764,7 +780,152 @@ static uint8_t Curve_TurnSideWall(void)
     if (cv_dir > 0.0f) return IR_L_Filt() >= IR_L_ToRef((uint16_t)WALL_SIDE_PRESENT_IR);
     return IR_R_Filt() >= WALL_SIDE_PRESENT_IR;
 }
-// Mỗi 2ms trong Motion_Update: ra v, w (độ/s). Trả 1 = tới điểm dừng, 0 = đang chạy, 2 = đã dừng vì tường trước
+// ----- VẬN TỐC DỌC CUNG (bảng cv_vprof) -----
+// Tại điểm u của cung (h = b/2, k = độ cong, k' = dk/ds, a = gia tốc tâm): bánh ngoài v (1 + k h) <= CURVE_WHEEL_MAX_MMS,
+// gia tốc ngang v^2 k <= CURVE_A_LAT_MAX_MMS2, gia tốc 2 bánh a (1 +- k h) +- v^2 k' h trong +-CURVE_A_WHEEL_MAX_MMS2,
+// |a| <= MOVE_DECEL_MMS2 (hãm) / CURVE_EXIT_ACCEL_MMS2 (tăng). Độ cong lớn nhất ở giữa cung nên chỉ giữa cung bị bánh
+// ngoài chặn; đầu / cuối cung (k = 0) nhanh hơn: xe hãm dần trong nửa đầu cung, tăng tốc lại trong nửa sau
+// Độ cong + tốc độ đổi độ cong tại u (theo CURVE_ARC_LEN_MM: chạy trước khi Curve_Setup đặt cv_L)
+static void Curve_KDK(float u, float *k, float *dk)
+{
+    const float km = CV_PI / CURVE_ARC_LEN_MM, sn = sinf(CV_PI * u);
+    *k  = km * sn * sn;
+    *dk = km * km * sinf(2.0f * CV_PI * u);
+}
+// Vận tốc lớn nhất tại u nếu giữ nguyên vận tốc (a = 0)
+static float Curve_VPoint(float u)
+{
+    const float h = 0.5f * TRACK_WIDTH_MM;
+    float k, dk, v;
+    Curve_KDK(u, &k, &dk);
+    v = CURVE_WHEEL_MAX_MMS / (1.0f + k * h);
+    if (k > 1e-7f) v = fminf(v, sqrtf(CURVE_A_LAT_MAX_MMS2 / k));
+    if (fabsf(dk) > 1e-9f) v = fminf(v, sqrtf(CURVE_A_WHEEL_MAX_MMS2 / (fabsf(dk) * h)));
+    return v;
+}
+// Độ lớn gia tốc tâm cho phép tại (u, v): brake = 1 hãm, 0 tăng tốc
+static float Curve_AccelLimit(float u, float v, uint8_t brake)
+{
+    const float h = 0.5f * TRACK_WIDTH_MM, aw = CURVE_A_WHEEL_MAX_MMS2;
+    float k, dk, q, a;
+    Curve_KDK(u, &k, &dk);
+    q = v * v * dk * h;                                     // Gia tốc bánh do đổi độ cong: ngoài +q, trong -q
+    if (brake) {
+        a = MOVE_DECEL_MMS2;
+        a = fminf(a, (aw + q) / (1.0f + k * h));            // Bánh ngoài: -a (1 + k h) + q >= -aw
+        a = fminf(a, (aw - q) / (1.0f - k * h));            // Bánh trong: -a (1 - k h) - q >= -aw
+    } else {
+        a = CURVE_EXIT_ACCEL_MMS2;
+        a = fminf(a, (aw - q) / (1.0f + k * h));            // Bánh ngoài:  a (1 + k h) + q <= aw
+        a = fminf(a, (aw + q) / (1.0f - k * h));            // Bánh trong:  a (1 - k h) - q <= aw
+    }
+    return fmaxf(a, 0.0f);
+}
+// Quét ngược (mỗi điểm còn hãm kịp về các điểm sau) rồi quét xuôi (tăng tốc kịp từ các điểm trước)
+static void Curve_Profile(void)
+{
+    const float du = 1.0f / (float)(CV_PROF_N * CV_PROF_SUB), ds = CURVE_ARC_LEN_MM * du;
+    float v;
+    int   i, j;
+    for (i = 0; i <= CV_PROF_N; i++) cv_vprof[i] = Curve_VPoint((float)i / (float)CV_PROF_N);
+    v = cv_vprof[CV_PROF_N];
+    for (i = CV_PROF_N - 1; i >= 0; i--) {
+        for (j = CV_PROF_SUB - 1; j >= 0; j--) {
+            const float u = (float)(i * CV_PROF_SUB + j) * du;
+            v = fminf(sqrtf(v * v + 2.0f * Curve_AccelLimit(u, v, 1U) * ds), Curve_VPoint(u));
+        }
+        cv_vprof[i] = fminf(cv_vprof[i], v);
+        v = cv_vprof[i];
+    }
+    v = cv_vprof[0];
+    for (i = 1; i <= CV_PROF_N; i++) {
+        for (j = 1; j <= CV_PROF_SUB; j++) {
+            const float u = (float)((i - 1) * CV_PROF_SUB + j) * du;
+            v = fminf(sqrtf(v * v + 2.0f * Curve_AccelLimit(u, v, 0U) * ds), Curve_VPoint(u));
+        }
+        cv_vprof[i] = fminf(cv_vprof[i], v);
+        v = cv_vprof[i];
+    }
+}
+// D, bảng vận tốc dọc cung và vận tốc giữa cung (chậm nhất). Chỉ phụ thuộc hằng số CURVE_*: tính 1 lần (Motor_Init)
+static void Curve_Params(void)
+{
+    int i;
+    if (cv_D_auto > 0.0f) return;
+    Curve_Profile();
+    cv_vt_auto = cv_vprof[0];
+    for (i = 1; i <= CV_PROF_N; i++) cv_vt_auto = fminf(cv_vt_auto, cv_vprof[i]);
+    cv_D_auto  = Curve_D(CURVE_ARC_LEN_MM);
+}
+// Vận tốc tâm của lần cua này tại u: bảng (nội suy) x hệ số thu nhỏ, không quá trần (gọi trong ngắt)
+static float Curve_ArcSpeed(float u)
+{
+    float x = u * (float)CV_PROF_N, v;
+    int   i;
+    if (x <= 0.0f) {
+        v = cv_vprof[0];
+    } else if (x >= (float)CV_PROF_N) {
+        v = cv_vprof[CV_PROF_N];
+    } else {
+        i = (int)x;
+        v = cv_vprof[i] + (cv_vprof[i + 1] - cv_vprof[i]) * (x - (float)i);
+    }
+    return fminf(cv_prof_k * v, cv_v_max);
+}
+// Vận tốc ở đầu cung nếu cua với vận tốc giữa cung vt và trần v_max (như Curve_Setup tính)
+static float Curve_EntrySpeed(float vt, float v_max)
+{
+    const float k = (cv_vt_auto > 0.0f) ? fminf(vt / cv_vt_auto, 1.0f) : 1.0f;
+    return fminf(k * cv_vprof[0], fmaxf(v_max, vt));
+}
+// Đặt các mốc cua (chung cho Smooth_Turn_Begin và Move_Straight_ChainTurn). start = Robot_Distance() ứng với s = 0,
+// corner_mm: tâm ô góc, exit_mm: tâm ô góc -> điểm dừng trên hướng mới. Hướng gốc = hướng đích đang giữ
+static void Curve_Setup(int8_t dir, float start, float corner_mm, float exit_mm, float vt, float v_max)
+{
+    cv_dir      = (dir > 0) ? 1.0f : -1.0f;
+    cv_L        = CURVE_ARC_LEN_MM;
+    cv_D        = cv_D_auto;
+    cv_prof_k   = (cv_vt_auto > 0.0f) ? fminf(vt / cv_vt_auto, 1.0f) : 1.0f;   // vt nhỏ hơn tự tính: thu nhỏ cả bảng
+    cv_v_max    = fmaxf(v_max, vt);
+    cv_v_turn   = fminf(cv_prof_k * cv_vt_auto, cv_v_max);
+    cv_v_entry  = Curve_ArcSpeed(0.0f);
+    cv_v_exit   = Curve_ArcSpeed(1.0f);
+    cv_v_cap    = cv_v_entry;
+    cv_v_app    = (corner_mm <= CURVE_CELL_MM) ? cv_v_entry : cv_v_max;   // Tiếp cận 1 ô từ đứng yên: không quá v đầu cung
+    cv_start    = start;
+    cv_h0       = heading_target;                 // Hướng TUYỆT ĐỐI đang giữ (không lấy hướng đo -> không reset góc)
+    cv_s_corner = corner_mm;
+    cv_s_arc0   = corner_mm - cv_D;
+    cv_s_arc1   = cv_s_arc0 + cv_L;
+    cv_s_end    = cv_s_arc1 + (exit_mm - cv_D);
+    cv_s_sense  = fminf(corner_mm - CURVE_SENSE_BEFORE_MM, cv_s_arc0 - 2.0f);
+    cv_phase    = CV_APPROACH;
+    cv_s_prev = cv_x = cv_y = cv_xr = cv_yr = cv_elat = cv_wff_f = 0.0f;
+    cv_checked = cv_blocked = cv_settled = cv_edge_seen = 0;
+    cv_side_prev = Curve_TurnSideWall();
+    cv_s_edge = cv_edge_corr = 0.0f;
+    cv_err_max = cv_elat_max = cv_wheel_max = cv_slip = cv_err_exit = 0.0f;
+    cv_chain    = 0;
+}
+// Cua nối (cv_chain), vừa ra khỏi cung (trong ngắt): chuyển sang ĐI THẲNG theo hướng mới, không dừng, không đổi vận tốc.
+// Gốc đoạn mới = tâm ô góc: cuối cung cách tâm ô góc đúng D dọc hành lang ra -> Move_Straight_Traveled = D lúc này
+static void Curve_ChainExit(void)
+{
+    heading_target = cv_h0 + cv_dir * 90.0f;     // = hướng mẫu cuối cung (liên tục)
+    move_start_mm  = cv_start + cv_s_arc1 - cv_D;
+    move_target_mm = cv_exit_mm;
+    move_speed_mms = cv_v_max;
+    straight_vlim  = cv_v_max;
+    straight_vpeak = 0.5f * (ref_speed_left + ref_speed_right);
+    move_wall      = wall_guard;
+    move_slow_mm   = 0.0f;                        // Giữ vận tốc cuối cung tới khi luồng chính đặt điểm hãm mới
+    move_slow_v    = cv_v_exit;
+    cv_chain       = 0;
+    cv_exits++;
+    motion_mode    = MOTION_STRAIGHT;
+}
+// Mỗi 2ms trong Motion_Update: ra v, w (độ/s). Trả 1 = tới điểm dừng, 0 = đang chạy, 2 = đã dừng vì tường trước,
+// 3 = cua nối vừa ra khỏi cung, đã chuyển sang MOTION_STRAIGHT (v, w chưa tính)
 static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *w_out)
 {
     const float s  = Robot_Distance() - cv_start;
@@ -790,7 +951,7 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
         cv_side_prev = wall;
         if (!cv_checked && s >= cv_s_sense) {
             cv_checked = 1;
-            if (wall) {                                   // Phía rẽ có tường: không cua, dừng ở tâm ô góc
+            if (wall_guard && wall) {                                   // Phía rẽ có tường: không cua, dừng ở tâm ô góc
                 cv_blocked = 1;
                 cv_phase   = CV_STOP;
                 cv_s_end   = cv_s_corner;
@@ -800,11 +961,18 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
             cv_phase  = CV_ARC;
             cv_enc0   = (dist_right_mm - dist_left_mm) / TRACK_WIDTH_MM * RAD2DEG;
             cv_gyro0  = Robot_Heading();
+            // Lệch ngang tính từ ĐẦU CUNG: lệch trước đó do cân giữa ô theo tường bên sửa (có chủ ý), cung không kéo ngược lại
+            cv_x = cv_y = cv_xr = cv_yr = cv_elat = 0.0f;
         }
     }
     if (cv_phase == CV_ARC && s >= cv_s_arc1) {
         cv_phase = CV_EXIT;
+        cv_v_cap = cv_v_exit;                      // Pha C bắt đầu từ vận tốc cuối cung
         cv_slip  = ((dist_right_mm - dist_left_mm) / TRACK_WIDTH_MM * RAD2DEG - cv_enc0) - (Robot_Heading() - cv_gyro0);
+        if (cv_chain) {                            // Cua nối: đi thẳng tiếp ngay (Motion_Update tính tiếp chu kỳ này)
+            Curve_ChainExit();
+            return 3;
+        }
     }
 
     // 2. HƯỚNG MẪU theo quãng đường (liên tục qua 3 pha), độ cong chỉ khác 0 trong cung
@@ -815,11 +983,11 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
     if (cv_phase == CV_ARC) kappa = Curve_Kappa(u);
     heading_target = cv_h0 + cv_dir * th_rel * RAD2DEG;
 
-    // 3. VẬN TỐC TÂM XE theo quãng đường
+    // 3. VẬN TỐC TÂM XE theo quãng đường: tiếp cận hãm về vận tốc đầu cung, trong cung theo bảng (chậm nhất giữa cung)
     if (cv_phase == CV_APPROACH) {
-        v = fminf(cv_v_max, sqrtf(cv_v_turn * cv_v_turn + 2.0f * MOVE_DECEL_MMS2 * fmaxf(cv_s_arc0 - s, 0.0f)));
+        v = fminf(cv_v_app, sqrtf(cv_v_entry * cv_v_entry + 2.0f * MOVE_DECEL_MMS2 * fmaxf(cv_s_arc0 - s, 0.0f)));
     } else if (cv_phase == CV_ARC) {
-        v = cv_v_turn;
+        v = Curve_ArcSpeed(u);
     } else {
         float err = fabsf(heading_target - Robot_Heading());
         if (cv_phase == CV_EXIT && !cv_settled && err < CURVE_SETTLE_DEG && fabsf(cv_elat) < CURVE_SETTLE_MM) cv_settled = 1;
@@ -916,7 +1084,7 @@ static void Motion_Update(void)
 
     float head_err = heading_target - Robot_Heading();   // Dương: cần quay sang trái
     float v = 0.0f, w_dps = 0.0f;
-    uint8_t arrived;
+    uint8_t arrived = 0;
 
     if (motion_mode == MOTION_HOLD) {
         // Bị xoay quá nửa vòng: quay về theo đường ngắn nhất. Dời đích đúng bội 360 độ (vẫn cùng hướng),
@@ -926,19 +1094,32 @@ static void Motion_Update(void)
     }
     float err_stat = (motion_mode == MOTION_TURN) ? -motion_turn_dir * head_err : fabsf(head_err);
     if (err_stat > motion_max_err) motion_max_err = err_stat;
-    if (motion_mode != MOTION_HOLD && fabsf(head_err) > motion_abort_deg) {   // Sai YAW_SIGN / bị va, kẹt: dừng
+    // Lệch hướng quá motion_abort_deg -> hủy (sai YAW_SIGN / quay vượt): chỉ còn với quay tại chỗ và cua. ĐI THẲNG không
+    // hủy theo lệch hướng nữa (25/10/2026, người dùng: xe báo lỗi lệch 30 độ sau khi quay liên tục); va chạm do
+    // collision.c (MPU6500) phát hiện, kẹt bánh do giới hạn thời gian của đoạn
+    if (motion_mode != MOTION_HOLD && motion_mode != MOTION_STRAIGHT && fabsf(head_err) > motion_abort_deg) {
         motion_mode   = MOTION_IDLE;
         motion_result = MOTION_ABORT;
         target_speed_left = target_speed_right = 0.0f;
         return;
     }
+    if (motion_mode == MOTION_CURVE) {
+        // Cua cong: tiếp cận -> cung -> ra (Curve_Update tự đặt hướng đích theo quãng đường)
+        uint8_t r = Curve_Update(front, front_rate, &v, &w_dps);
+        if (r == 2) return;                       // Dừng vì tường trước
+        arrived = (r == 1);
+        if (r == 3) head_err = heading_target - Robot_Heading();   // Cua nối xong: đi thẳng tiếp ngay chu kỳ này
+    }
     // PD giữ hướng (xem pid.h)
     float w_pd = HEADING_KP * head_err - HEADING_KD * heading_rate_f;
     if (motion_mode == MOTION_STRAIGHT) {
-        float remaining = move_target_mm - (Robot_Distance() - move_start_mm);
+        float traveled  = Robot_Distance() - move_start_mm;
+        float remaining = move_target_mm - traveled;
         arrived = fabsf(remaining) < MOVE_TOL_MM;
         if (!arrived) {
             v = Motion_Profile(remaining, move_speed_mms, MOVE_DECEL_MMS2);
+            if (v > 0.0f && move_slow_v > 0.0f)       // Điểm hãm: tới đó đúng move_slow_v (vd tốc độ vào cua ở ô có thể rẽ)
+                v = fminf(v, sqrtf(move_slow_v * move_slow_v + 2.0f * MOVE_DECEL_MMS2 * fmaxf(move_slow_mm - traveled, 0.0f)));
             v = Clamp(v, Straight_SpeedCeiling());        // Đặt quá sức động cơ: chừa PWM để còn lái được
             if (move_wall && v > 0.0f) {
                 // Tường trước: sắp tới WALL_TARGET_IR (tính cả đoạn trôi khi phanh) thì dừng (PID giảm tốc theo
@@ -961,10 +1142,7 @@ static void Motion_Update(void)
             w_dps = Clamp(w_pd, HEADING_MAX_DPS);
         }
     } else if (motion_mode == MOTION_CURVE) {
-        // Cua cong: tiếp cận -> cung -> ra (Curve_Update tự đặt hướng đích theo quãng đường)
-        uint8_t r = Curve_Update(front, front_rate, &v, &w_dps);
-        if (r == 2) return;                       // Dừng vì tường trước
-        arrived = r;
+        // v, w đã tính ở trên (Curve_Update)
     } else if (motion_mode == MOTION_HOLD) {
         // Đứng giữ hướng + tường trước (Hold_Update). Không bao giờ xong: giữ tới lệnh chuyển động khác
         arrived = 0;
@@ -1071,6 +1249,7 @@ static uint32_t Straight_Prepare(float dist_mm, float speed_mms)
     move_speed_mms   = speed_mms;
     straight_vlim    = speed_mms;
     straight_vpeak   = 0.0f;
+    move_slow_v      = 0.0f;                           // Không có điểm hãm (Move_Straight_SetSlowPoint đặt)
     move_wall        = wall_guard && dist_mm > 0.0f;   // Chỉ có mắt trước: lùi thì không xét tường
     motion_abort_deg = MOTION_ABORT_DEG;
     // Thời gian tính theo tốc độ <= MAX_SPEED_MMS: đặt quá sức động cơ thì xe chạy chậm hơn số đặt, không bị cắt ngang
@@ -1121,42 +1300,36 @@ uint8_t Turn_Angle_Begin(float deg)
     }
     return 1;
 }
-uint8_t Turn_Left(float deg)  { return Turn_Angle(deg); }
-uint8_t Turn_Right(float deg) { return Turn_Angle(-deg); }
+uint8_t Turn_Left(float deg)
+{
+    if (fabsf(deg - 90.0f) < 1.0f) {
+        if (!Smooth_Turn_Left_90()) return 0;
+        return Motion_Wait(MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * (2.0f * CURVE_CELL_MM) / CURVE_V_MAX_MMS));
+    }
+    return Turn_Angle(deg);
+}
+
+uint8_t Turn_Right(float deg)
+{
+    if (fabsf(deg - 90.0f) < 1.0f) {
+        if (!Smooth_Turn_Right_90()) return 0;
+        return Motion_Wait(MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * (2.0f * CURVE_CELL_MM) / CURVE_V_MAX_MMS));
+    }
+    return Turn_Angle(-deg);
+}
 
 // ===== CUA CONG 90 ĐỘ: bắt đầu (không chờ), xem pid.h =====
 uint8_t Smooth_Turn_Begin(int8_t dir, float approach_mm, float exit_mm, float v_turn_mms, float v_max_mms)
 {
-    const float L = CURVE_ARC_LEN_MM, kmax = CV_PI / L, dk = kmax * kmax;   // Độ cong / tốc độ đổi độ cong lớn nhất
-    const float D = Curve_D(L);
     float vt;
-    if (dir == 0 || approach_mm < D + 1.0f || exit_mm < D) return 0;   // Không đủ chỗ cho cung
-    // Vận tốc cua: bánh ngoài, bám đường (gia tốc ngang), gia tốc bánh do đổi độ cong
-    vt = CURVE_WHEEL_MAX_MMS / (1.0f + kmax * TRACK_WIDTH_MM * 0.5f);
-    vt = fminf(vt, sqrtf(CURVE_A_LAT_MAX_MMS2 / kmax));
-    vt = fminf(vt, sqrtf(CURVE_A_WHEEL_MAX_MMS2 / (0.5f * TRACK_WIDTH_MM * dk)));
+    Curve_Params();
+    if (dir == 0 || approach_mm < cv_D_auto + 1.0f || exit_mm < cv_D_auto) return 0;   // Không đủ chỗ cho cung
+    vt = cv_vt_auto;
     if (v_turn_mms > 0.0f) vt = fminf(vt, v_turn_mms);
     if (!heading_set) Motion_SetOrigin();
     Motor_SetSpeed(0.0f, 0.0f);                   // Bật PID vận tốc, hủy lệnh đang chạy
-    cv_dir      = (dir > 0) ? 1.0f : -1.0f;
-    cv_L        = L;
-    cv_D        = D;
-    cv_v_turn   = vt;
-    cv_v_max    = fmaxf(fabsf(v_max_mms), vt);
-    cv_v_cap    = vt;
-    cv_start    = Robot_Distance();
-    cv_h0       = heading_target;                 // Hướng TUYỆT ĐỐI đang giữ (không lấy hướng đo -> không reset góc)
-    cv_s_corner = approach_mm;
-    cv_s_arc0   = approach_mm - D;
-    cv_s_arc1   = cv_s_arc0 + L;
-    cv_s_end    = cv_s_arc1 + (exit_mm - D);
-    cv_s_sense  = fminf(approach_mm - CURVE_SENSE_BEFORE_MM, cv_s_arc0 - 1.0f);
-    cv_phase    = CV_APPROACH;
-    cv_s_prev = cv_x = cv_y = cv_xr = cv_yr = cv_elat = cv_wff_f = 0.0f;
-    cv_checked = cv_blocked = cv_settled = cv_edge_seen = 0;
-    cv_side_prev = Curve_TurnSideWall();
-    cv_s_edge = cv_edge_corr = 0.0f;
-    cv_err_max = cv_elat_max = cv_wheel_max = cv_slip = cv_err_exit = 0.0f;
+    Curve_Setup(dir, Robot_Distance(), approach_mm, exit_mm, vt, fabsf(v_max_mms));
+    move_start_mm    = cv_start;                  // Move_Straight_Traveled tính từ lúc bắt đầu cua
     move_speed_mms   = cv_v_max;                  // Wall_SpeedLimit ở pha ra
     motion_abort_deg = MOTION_ABORT_DEG;
     return Motion_Start(MOTION_CURVE);
@@ -1168,6 +1341,44 @@ uint8_t Smooth_Turn_Left_90(void)
 uint8_t Smooth_Turn_Right_90(void)
 {
     return Smooth_Turn_Begin(-1, CURVE_CELL_MM, CURVE_CELL_MM, 0.0f, CURVE_V_MAX_MMS);
+}
+// ===== CUA CONG NỐI TIẾP TỪ ĐOẠN THẲNG ĐANG CHẠY (không dừng, xem pid.h) =====
+// Đổi chế độ ngay trong lúc ngắt bị tắt: cùng gốc quãng đường, PID / ramp chạy tiếp -> vận tốc không bị cắt
+uint8_t Move_Straight_ChainTurn(int8_t dir, float corner_mm, float exit_mm)
+{
+    uint8_t ok = 0;
+    Curve_Params();
+    if (dir == 0 || exit_mm < cv_D_auto) return 0;
+    __disable_irq();
+    if (motion_mode == MOTION_STRAIGHT && move_target_mm > 0.0f) {
+        const float s    = Robot_Distance() - move_start_mm;
+        const float v    = 0.5f * (ref_speed_left + ref_speed_right);
+        const float vt   = fminf(cv_vt_auto, move_speed_mms);        // Giữa cung
+        const float ve   = Curve_EntrySpeed(vt, move_speed_mms);     // Đầu cung
+        const float room = corner_mm - cv_D_auto - s;               // Còn bao nhiêu mm tới đầu cung
+        if (room >= CURVE_CHAIN_MIN_MM &&
+            v <= sqrtf(ve * ve + 2.0f * MOVE_DECEL_MMS2 * room) + CURVE_CHAIN_V_TOL_MMS) {
+            Curve_Setup(dir, move_start_mm, corner_mm, exit_mm, vt, move_speed_mms);
+            cv_s_prev  = s;
+            cv_v_app   = fminf(fmaxf(v, ve), cv_v_max);              // Không tăng tốc rồi hãm lại trước cung
+            cv_v_cap   = cv_v_app;                                   // Phía rẽ có tường: hãm từ tốc độ đang chạy
+            cv_exit_mm = exit_mm;
+            cv_chain   = 1;
+            motion_mode = MOTION_CURVE;
+            ok = 1;
+        }
+    }
+    __enable_irq();
+    return ok;
+}
+uint8_t Motion_CurveExits(void)
+{
+    return cv_exits;
+}
+float Smooth_Turn_Speed(void)
+{
+    Curve_Params();
+    return cv_vprof[0];                           // Vận tốc vào cua (đầu cung)
 }
 
 // ===== ĐI THẲNG KHÔNG CHỜ (solving_maze.c: chạy liên tục nhiều ô, kéo dài / rút ngắn đoạn đang chạy) =====
@@ -1187,6 +1398,14 @@ void Move_Straight_SetTarget(float dist_mm)
 {
     move_target_mm = dist_mm;
 }
+// Điểm hãm của đoạn đang chạy (xem pid.h). 2 số ghi cùng lúc: tắt ngắt để ngắt không đọc 1 cặp lẫn cũ / mới
+void Move_Straight_SetSlowPoint(float dist_mm, float v_mms)
+{
+    __disable_irq();
+    move_slow_mm = dist_mm;
+    move_slow_v  = (v_mms > 0.0f) ? v_mms : 0.0f;
+    __enable_irq();
+}
 // Quãng đường tâm xe đã đi từ lúc Move_Straight_Begin (mm). Tắt ngắt để 2 bánh cùng 1 chu kỳ
 float Move_Straight_Traveled(void)
 {
@@ -1200,12 +1419,12 @@ uint8_t Motion_Status(void)
 {
     if (motion_mode != MOTION_IDLE) return MOTION_STATUS_RUNNING;
     switch (motion_result) {
-    case MOTION_OK:   return MOTION_STATUS_DONE;
-    case MOTION_WALL: return MOTION_STATUS_WALL;
-    default:          return MOTION_STATUS_FAIL;
+    case MOTION_OK:            return MOTION_STATUS_DONE;
+    case MOTION_WALL:          return MOTION_STATUS_WALL;
+    case MOTION_CURVE_BLOCKED: return MOTION_STATUS_CURVE_BLOCKED; // <-- THÊM DÒNG NÀY
+    default:                   return MOTION_STATUS_FAIL;
     }
 }
-
 // ===== TỰ CĂN THEO TƯỜNG TRƯỚC, CHỜ XONG (Wall_Align, xem pid.h) =====
 // Dùng đúng chế độ đứng giữ hướng (MOTION_HOLD, căn tường chạy trong ngắt - Hold_Update), chờ tới khi căn xong
 // (WS_DONE) / không căn được (WS_FAIL), rồi thôi giữ, phanh đứng yên như các lệnh chặn khác
@@ -1697,8 +1916,8 @@ void Smooth_Turn_Test(int8_t dir, uint8_t cells, float v_max_mms, uint8_t print_
                  (result == MOTION_WALL) ? "DUNG TRUOC TUONG (IR >= WALL_TARGET_IR, khong can)" : motion_result_str[result],
                  (unsigned long)ms, cv_L, cv_D, cv_L / CV_PI);
         UART_Print(msg);
-        snprintf(msg, sizeof(msg), "Van toc: cua %.0f mm/s (tu tinh), tiep can / ra toi da %.0f | banh nhanh nhat %.0f mm/s\r\n",
-                 cv_v_turn, cv_v_max, cv_wheel_max);
+        snprintf(msg, sizeof(msg), "Van toc: vao/ra cung %.0f, giua cung %.0f mm/s (tu tinh), tiep can / ra toi da %.0f | banh nhanh nhat %.0f mm/s\r\n",
+                 cv_v_entry, cv_v_turn, cv_v_max, cv_wheel_max);
         UART_Print(msg);
         snprintf(msg, sizeof(msg), "Huong (gyro): lech luc dung %+.2f do | lech lon nhat %.2f do | encoder - gyro trong cung %+.1f do\r\n",
                  cv_err_exit, cv_err_max, cv_slip);

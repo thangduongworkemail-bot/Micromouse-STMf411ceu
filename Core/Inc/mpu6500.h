@@ -118,25 +118,9 @@
 #define LIFT_PLACE_GYRO_DPS   2.0f
 #define LIFT_PLACE_TILT_DEG   10.0f
 #define LIFT_PLACE_ACC_DEV_G  0.004f      // Độ rung |a| (TB |(|a| - TB trượt 0.1s)|): sàn ~1.5mg, tay cầm > 5mg
-// ===== VA CHẠM (Crash Detection, 22/10/2026 theo yêu cầu người dùng) =====
-// Dùng ĐỘ GIẬT = biến thiên trong CRASH_LAG_SAMPLES mẫu (10ms), KHÔNG so gia tốc tuyệt đối: PID tăng tốc / phanh gấp
-// (<= 0.2g, đổi chậm vì quán tính + DLPF accel 20Hz) không bị báo. Chỉ xét khi PID đang chạy (motor_pid_enable).
-//   - Lọc gai I2C: mỗi kênh qua trung vị 3 mẫu TRƯỚC khi tính giật. (1 mẫu hỏng tạo 2 lần giật liên tiếp - vọt lên rồi
-//     về - nên chỉ đếm "2 chu kỳ liên tiếp" thì vẫn báo nhầm)
-//   - giật ngang planar = |da.e1| + |da.e2|: e1, e2 = 2 trục NẰM NGANG theo hướng trọng lực lúc nằm trên sàn (không theo
-//     trục chip: chip lắp úp, có thể nghiêng) -> vấp gờ sàn (giật theo chiều đứng) không lọt vào
-//   - Đâm trực diện:  planar > CRASH_JERK_G
-//   - Quệt góc tường: planar > CRASH_JERK_SIDE_G và |dGz| > CRASH_GZ_JERK_DPS (đầu xe bị văng)
-//   - đúng liên tục CRASH_CONFIRM_N mẫu -> IMU_STATE_CRASHED: khóa động cơ, hủy chuyển động y như bị nhấc; chạy lại
-//     khi xe nằm yên (như đặt xuống, xem trên). Mode Manager: tạm dừng, lưu Flash, đứng im PAUSE_STILL_MS thì chạy tiếp
-// NGƯỠNG CHƯA ĐO TRÊN XE: số của người dùng (18000 / 12000 LSB ở thang ±2g = 1.10 / 0.73g), tính theo g nên không phụ
-// thuộc dải đo. Chỉnh theo cột giat / giatz của print_mpu6500() khi chạy thử, đâm thử, vấp gờ
-#define CRASH_LAG_SAMPLES     5           // So với mẫu cách 5 mẫu = 10ms (1 mẫu / 2ms)
-#define CRASH_JERK_G          1.10f       // = 18000 LSB: đâm trực diện
-#define CRASH_JERK_SIDE_G     0.73f       // = 12000 LSB: quệt (kèm đầu xe văng)
-#define CRASH_GZ_JERK_DPS     76.0f       // Đầu xe văng: Gz đổi > 76 độ/s trong 10ms (người dùng ghi 10000 LSB theo thang
-                                          // ±250 độ/s; xe dùng ±2000 độ/s 16.4 LSB/(độ/s) -> 1250 LSB)
-#define CRASH_CONFIRM_N       2           // Số mẫu liên tiếp vượt ngưỡng
+// ===== VA CHẠM: collision.h (25/10/2026 thay bộ "độ giật" CRASH_* của 22/10). Lift_Update gọi Collision_Update mỗi
+// mẫu; xác nhận va chạm -> IMU_STATE_CRASHED: khóa động cơ, hủy chuyển động y như bị nhấc, chạy lại khi xe nằm yên.
+// Mode Manager: tạm dừng, lưu Flash, đứng im PAUSE_STILL_MS thì chạy tiếp
 #define LED_RUN_PORT          GPIOB       // LED báo xe đang trên sàn, sẵn sàng hoạt động
 #define LED_RUN_PIN           GPIO_PIN_15
 #define LED_RUN_ON            GPIO_PIN_SET    // Mức logic làm LED sáng (LED nối ngược thì đổi 2 dòng này)
@@ -189,7 +173,7 @@ void MPU6500_Process_Data(float dt);      // Callback I2C DMA xong: tính góc
 
 // ===== DEBUG / TEST (luồng chính) =====
 // In 1 dòng giá trị MPU SAU BỘ LỌC qua USART1 (HC-05): pitch, roll, yaw, gyro x/y/z (độ/s), accel x/y/z (g),
-// nhiệt độ, cờ đứng yên, các số của nhận biết nhấc xe / va chạm (nghieng, vz, rung, nhac, lat, giat, giatz, tt).
+// nhiệt độ, cờ đứng yên, các số của nhận biết nhấc xe (nghieng, vz, rung, nhac, lat, tt). Va chạm: print_collision().
 // Gọi lặp trong while(1), người gọi tự giãn nhịp. Tiêu đề in mỗi 50 dòng
 void print_mpu6500(void);
 // Đo nhiễu IMU khi tắt PWM / PWM băm xung / bánh quay, rồi theo dõi bias gyro theo nhiệt độ

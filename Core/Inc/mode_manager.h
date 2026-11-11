@@ -17,6 +17,9 @@
   *     Che 2 lần  MODE 2. Flash trống / hỏng / map dở   -> 3 bíp lỗi, không chạy (map dở = chưa có đường tới đích)
   *     Che 3 lần  MODE 3. Luôn hợp lệ                   -> 1 tiếng bíp dài (CONFIRM_LONG_BEEP_MS) rồi chạy
   *     Che >= 4 lần: không hợp lệ -> 3 bíp lỗi (tránh che lố tay mà xóa mất map)
+  *     Mọi mode: IMU không trả lời (I2C) / động cơ bị khóa (CubeMX) -> 3 bíp lỗi, in lý do, không chạy
+  *   Hợp lệ mà chưa chạy được (xe chưa nằm yên trên sàn, tay còn che mắt trái): in lý do mỗi START_WAIT_REPORT_MS,
+  *   quá START_WAIT_MAX_MS thì bỏ (3 bíp lỗi, về IDLE). Lúc bật nguồn: in lỗi IMU / động cơ (nếu có) trước "SAN SANG"
   * Bảo vệ: bị nhấc (gia tốc kế / encoder / IR, Check_Robot_Picked_Up) -> STATE_PAUSED: động cơ tắt, giữ bản đồ + ô
   *   hiện tại. Đặt lại xuống ĐÚNG Ô ĐÓ, ĐÚNG HƯỚNG ĐÓ (in qua UART), đứng im liên tục PAUSE_STILL_MS (5s) ->
   *   STATE_RESUME -> chạy tiếp phần đang dở.
@@ -48,6 +51,8 @@
 #define UI_BEEP_GAP_MS           300U      /* Che lúc còi đang kêu: lặng chừng này rồi mới kêu tiếng mới (đếm được) */
 #define UI_WINDOW_MS             3000U     /* Hết còi mà chừng này không che nữa -> chốt số lần che (người dùng: 3s) */
 #define MODE_START_DELAY_MS      500U     /* Chọn xong: chờ bỏ tay ra khỏi xe thêm chừng này rồi mới chạy */
+#define START_WAIT_REPORT_MS     3000U     /* Chọn xong mà chưa chạy được chừng này: in lý do đang chờ (lặp lại) */
+#define START_WAIT_MAX_MS        20000U    /* Chờ quá chừng này: bỏ, in lý do, 3 bíp lỗi, về IDLE */
 
 /* ===== CÒI BÁO ===== */
 #define CONFIRM_LONG_BEEP_MS     1000U     /* Che 3 lần (MODE 3, luôn hợp lệ): 1 tiếng bíp dài xác nhận rồi chạy */

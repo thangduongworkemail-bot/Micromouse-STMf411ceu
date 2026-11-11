@@ -1,181 +1,148 @@
-# CƠ CHẾ LƯU TRỮ FLASH NỘI & BẢN ĐỒ MÊ CUNG (FLASH PERSISTENCE ARCHITECTURE)
+# Lưu bản đồ trong Flash (sector 7)
 
-Tài liệu này đặc tả chi tiết kiến trúc lưu trữ dữ liệu bền vững của Robot Micromouse trên bộ nhớ Flash nội (On-chip Flash) của vi điều khiển STM32F411CEU6, bao gồm cấu trúc phân vùng bộ nhớ, định dạng bản ghi, thuật toán phân phối hao mòn (Wear Leveling) và cơ chế phòng chống mất nguồn đột ngột.
+Dự án không có database. Dữ liệu bền vững duy nhất là bản đồ mê cung và trạng thái kèm theo, lưu trong Flash nội của
+STM32F411CEU6 bởi [flash_storage.c](../Core/Src/flash_storage.c). Tài liệu mô tả vùng nhớ, định dạng bản ghi, thuật toán
+ghi / đọc, khả năng chịu mất điện và các thời điểm lưu / đọc.
 
----
+## 1. Vùng nhớ
 
-## 1. Phân vùng Bộ nhớ Flash & Cấu hình Linker Script
+| Sector | Địa chỉ | Kích thước | Dùng cho |
+| :---: | :--- | :---: | :--- |
+| 0–3 | 0x08000000 – 0x0800FFFF | 4 × 16 KB | Chương trình (bảng vector ở sector 0) |
+| 4 | 0x08010000 – 0x0801FFFF | 64 KB | Chương trình |
+| 5 | 0x08020000 – 0x0803FFFF | 128 KB | Chương trình |
+| 6 | 0x08040000 – 0x0805FFFF | 128 KB | Chương trình |
+| 7 | 0x08060000 – 0x0807FFFF | 128 KB | **Bản đồ** (`FLASH_MAP_ADDR`, `FLASH_MAP_SECTOR` = 7) |
 
-Bộ nhớ Flash của vi điều khiển STM32F411CEU6 có tổng dung lượng **512 KB**, được tổ chức thành 8 sector vật lý với kích thước không đồng đều:
+Linker script `STM32F411CEUX_FLASH.ld`:
 
-| Sector | Địa chỉ bắt đầu | Địa chỉ kết thúc | Kích thước | Mục đích sử dụng trong dự án |
-| :---: | :---: | :---: | :---: | :--- |
-| **Sector 0** | `0x08000000` | `0x08003FFF` | 16 KB | Bảng vector ngắt (Interrupt Vector Table) & Mã khởi động |
-| **Sector 1** | `0x08004000` | `0x08007FFF` | 16 KB | Mã chương trình Firmware (.text, .rodata) |
-| **Sector 2** | `0x08008000` | `0x0800BFFF` | 16 KB | Mã chương trình Firmware |
-| **Sector 3** | `0x0800C000` | `0x0800FFFF` | 16 KB | Mã chương trình Firmware |
-| **Sector 4** | `0x08010000` | `0x0801FFFF` | 64 KB | Mã chương trình Firmware |
-| **Sector 5** | `0x08020000` | `0x0803FFFF` | 128 KB | Mã chương trình Firmware |
-| **Sector 6** | `0x08040000` | `0x0805FFFF` | 128 KB | Mã chương trình Firmware |
-| **Sector 7** | `0x08060000` | `0x0807FFFF` | **128 KB** | **VÙNG DÀNH RIÊNG CHO BẢN ĐỒ MÊ CUNG (`FLASH_MAP_ADDR`)** |
-
-### Cấu hình Linker Script (`STM32F411CEUX_FLASH.ld`):
-Để bảo vệ vùng dữ liệu bản đồ không bị ghi đè hay xóa mất khi người dùng nạp lại phần mềm bằng ST-Link SWD, tệp kịch bản liên kết (linker script) đã giới hạn không gian bộ nhớ của chương trình:
 ```ld
 MEMORY
 {
-  CCMRAM    (xrw)    : ORIGIN = 0x10000000,   LENGTH = 64K
-  RAM       (xrw)    : ORIGIN = 0x20000000,   LENGTH = 128K
-  FLASH      (rx)    : ORIGIN = 0x08000000,   LENGTH = 384K   /* Chỉ sử dụng Sector 0..6 */
+  RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 128K
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 384K
 }
 ```
-> [!IMPORTANT]
-> **Ý nghĩa an toàn:**
-> - Dung lượng Flash dành cho mã nhị phân `.elf` bị giới hạn ở mức 384 KB (Sector 0 đến 6). Nếu mã nguồn biên dịch vượt quá 384 KB, trình liên kết (Linker) sẽ báo lỗi tràn bộ nhớ ngay tại thời điểm build.
-> - Sector 7 (128 KB) hoàn toàn nằm ngoài không gian nạp code. Khi nạp firmware qua CubeIDE hoặc STM32 Programmer CLI (lệnh `-w`), trình nạp chỉ xóa và ghi các sector từ 0 đến 6; **toàn bộ dữ liệu mê cung lưu trong Sector 7 được bảo toàn nguyên vẹn**.
-> - Bản đồ trong Sector 7 chỉ bị xóa khi người dùng thực hiện xóa toàn bộ chip ("Full Chip Erase", cờ `-e all`), hoặc khi chuyển mức bảo vệ RDP (Readout Protection Regression).
 
----
+- Chương trình chỉ được đặt trong sector 0–6 (384 KB). Code lớn hơn sẽ lỗi lúc link.
+- Nạp lại firmware bằng file `.elf` chỉ xóa / ghi vùng chương trình, **bản đồ trong sector 7 được giữ**. Xóa toàn chip
+  (full chip erase, `-e all`) hoặc hạ mức bảo vệ đọc (RDP) sẽ xóa luôn bản đồ.
+- Code hiện tại không có chức năng xóa bản đồ từ giao diện: `Flash_EraseMap()` có nhưng không được gọi ở đâu. Muốn "xóa",
+  chọn MODE 3 (ghi một bản đồ trống đè lên) hoặc xóa toàn chip.
 
-## 2. Định dạng Bản ghi `FlashMapData`
+## 2. Bản ghi `FlashMapData` (280 byte)
 
-Mỗi lần lưu trữ, toàn bộ trạng thái của mê cung và của robot được đóng gói vào một cấu trúc dữ liệu nhị phân chuẩn hóa `FlashMapData` có kích thước **280 bytes**:
+Khai báo trong [flash_storage.h](../Core/Inc/flash_storage.h). Kích thước là bội số của 4 (ghi theo word), được kiểm tra
+lúc biên dịch bằng `_Static_assert`.
 
-```c
-typedef struct
-{
-    uint32_t magic_word;            /* 0xA5A5B6B6 (Đánh dấu bản ghi hợp lệ) */
-    uint16_t version;               /* Phiên bản định dạng (Hiện tại = 1) */
-    uint16_t record_size;           /* Kích thước bản ghi = 280 bytes */
-    uint32_t sequence;              /* Số thứ tự lần lưu tăng dần (1, 2, 3...) */
-    uint8_t  maze_map[MAZE_CELLS];  /* Ma trận 256 bytes bản đồ mê cung 16x16 */
-    uint8_t  last_x;                /* Tọa độ x cuối cùng của xe (0..15) */
-    uint8_t  last_y;                /* Tọa độ y cuối cùng của xe (0..15) */
-    uint8_t  last_heading;          /* Hướng xe cuối cùng (0:Bắc, 1:Đông, 2:Nam, 3:Tây) */
-    uint8_t  phase;                 /* Giai đoạn giải: SEARCH_GOAL, SEARCH_START, SPEED_RUN... */
-    uint8_t  rounds;                /* Số vòng khám phá đã chạy */
-    uint8_t  reason;                /* Lý do lưu: NEW, GOAL, EXPLORED, LIFTED, ERROR */
-    uint8_t  flags;                 /* Cờ trạng thái: HAS_PATH (0x01), EXPLORED (0x02) */
-    uint8_t  reserved;              /* Byte đệm dự phòng căn chỉnh 32-bit */
-    uint32_t checksum;              /* Mã kiểm tra CRC-32 của 276 bytes đầu */
-} FlashMapData;
-```
+| Offset | Trường | Kiểu | Ý nghĩa |
+| :---: | :--- | :--- | :--- |
+| 0 | `magic_word` | `uint32_t` | `FLASH_MAP_MAGIC` = 0xA5A5B6B6 (Flash trống đọc ra 0xFFFFFFFF) |
+| 4 | `version` | `uint16_t` | `FLASH_MAP_VERSION` = 1; đổi cấu trúc thì tăng để bản cũ bị bỏ qua |
+| 6 | `record_size` | `uint16_t` | `sizeof(FlashMapData)` = 280 |
+| 8 | `sequence` | `uint32_t` | Số thứ tự lần lưu, bản hợp lệ cuối cùng + 1 (bắt đầu từ 1) |
+| 12 | `maze_map[256]` | `uint8_t[]` | Bản đồ, byte của ô (x, y) ở chỉ số x × 16 + y; bit 0..3 tường N E S W, bit 4..7 đã biết N E S W |
+| 268 | `last_x` | `uint8_t` | Ô của xe lúc lưu (`Maze_GetPose`) |
+| 269 | `last_y` | `uint8_t` | |
+| 270 | `last_heading` | `uint8_t` | 0 Bắc, 1 Đông, 2 Nam, 3 Tây |
+| 271 | `phase` | `uint8_t` | `MazePhase`: 0 `SEARCH_GOAL`, 1 `SEARCH_START`, 2 `SPEED_RUN`, 3 `DONE`, 4 `RETURN` |
+| 272 | `rounds` | `uint8_t` | Số vòng khám phá đã xong (`MazeStats.rounds`) |
+| 273 | `reason` | `uint8_t` | 0 `FLASH_SAVE_NEW`, 1 `GOAL`, 2 `EXPLORED`, 3 `LIFTED`, 4 `ERROR` |
+| 274 | `flags` | `uint8_t` | bit 0 `FLASH_MAP_HAS_PATH`: có đường tới đích chỉ qua cạnh đã biết; bit 1 `FLASH_MAP_EXPLORED`: đường đó đã chắc chắn ngắn nhất |
+| 275 | `reserved` | `uint8_t` | `Save_Map` ghi 0 |
+| 276 | `checksum` | `uint32_t` | CRC-32 của 276 byte phía trước |
 
-### Các ràng buộc kỹ thuật của cấu trúc:
-1. **Căn chỉnh Word 32-bit:** Kích thước `sizeof(FlashMapData) = 280 bytes` chia hết cho 4 ($280 / 4 = 70 \text{ words}$). Điều này được bảo đảm tại thời điểm biên dịch bằng chỉ thị kiểm tra tĩnh:
-   ```c
-   _Static_assert((sizeof(FlashMapData) % 4U) == 0U, "FlashMapData phai la boi so 4 byte");
-   ```
-2. **Số Magic nhận dạng:** `FLASH_MAP_MAGIC = 0xA5A5B6B6`. Khi một ô Flash bị xóa trắng, toàn bộ các bit bằng 1 (`0xFFFFFFFF`). Do đó giá trị `0xA5A5B6B6` đảm bảo phân biệt ô trống với ô đã ghi dữ liệu.
-3. **Mã toàn vẹn dữ liệu (Checksum CRC-32):**
-   - Thuật toán CRC-32 sử dụng đa thức chuẩn nghịch đảo IEEE 802.3 `0xEDB88320`.
-   - Tính toán trên đúng 276 bytes đầu tiên của cấu trúc (`offsetof(FlashMapData, checksum)`).
-   - Được triển khai dạng vòng lặp bit gọn gàng, không cần bảng tra cứu (Look-up Table) giúp tiết kiệm dung lượng RAM và Flash.
+CRC-32 (`Crc32`): đa thức đảo 0xEDB88320, giá trị đầu 0xFFFFFFFF, đảo bit kết quả, tính từng bit (không dùng bảng tra).
+Bản ghi hợp lệ (`Rec_Valid`) khi đúng magic, version, `record_size` và CRC.
 
----
+## 3. Ghi nối tiếp nhiều ô (wear leveling)
 
-## 3. Cơ chế Phân phối Hao mòn (Append-Log Wear Leveling)
-
-Flash của vi điều khiển chỉ có thể chuyển bit từ $1 \to 0$ khi lập trình, và muốn chuyển từ $0 \to 1$ thì phải xóa toàn bộ sector. Mỗi sector có tuổi thọ giới hạn khoảng $10.000$ lần xóa.
-
-Nếu mỗi lần lưu bản đồ đều xóa Sector 7 rồi ghi vào đầu sector:
-- Thao tác xóa sector 128 KB mất thời gian rất lớn: từ **1.0 đến 2.0 giây**.
-- Gây mòn nhanh ô nhớ đầu tiên và làm tăng nguy cơ mất trắng dữ liệu nếu nguồn điện bị ngắt đúng lúc đang xóa.
-
-### Giải pháp Nhật ký Nối tiếp (Append-Log):
-Sector 7 (131.072 bytes) được chia thành **468 slots** kế tiếp nhau:
-$$\text{SLOT\_COUNT} = \frac{128 \times 1024}{280} = 468 \text{ slots}$$
+Sector 7 được chia thành `SLOT_COUNT` = 131072 / 280 = **468 ô** liên tiếp (dư 32 byte cuối sector không dùng). Ô i bắt
+đầu tại 0x08060000 + i × 280: ô 0 = 0x08060000, ô 1 = 0x08060118, ô 2 = 0x08060230, …, ô 467 = 0x0807FEC8.
 
 ```text
-Địa chỉ:   0x08060000   0x08060118   0x08060230               0x0807FF18
-           +------------+------------+------------+-----+------------+
-Sector 7:  |   Slot 0   |   Slot 1   |   Slot 2   | ... |  Slot 467  |
-           | (280 byte) | (280 byte) | (280 byte) |     | (280 byte) |
-           +------------+------------+------------+-----+------------+
-Dữ liệu:   | Bản ghi #1 | Bản ghi #2 |  [TRỐNG]   |     |  [TRỐNG]   |
-           | (seq = 1)  | (seq = 2)  | 0xFFFFFFFF |     | 0xFFFFFFFF |
-           +------------+------------+------------+-----+------------+
+0x08060000 0x08060118 0x08060230              0x0807FEC8
++----------+----------+----------+-- ... --+----------+--------+
+|  ô 0     |  ô 1     |  ô 2     |         |  ô 467   | 32 byte|
+| seq = 1  | seq = 2  | trống FF |         | trống FF | dư     |
++----------+----------+----------+-- ... --+----------+--------+
 ```
 
-### Nguyên lý hoạt động:
-1. **Ghi tuần tự:**
-   - Mỗi lần lưu, hệ thống quét tìm slot hoàn toàn trống đầu tiên (`Slot_Blank(slot) == true`).
-   - Tăng số thứ tự: `rec->sequence = latest_seq + 1`.
-   - Ghi bản ghi mới vào slot đó bằng lệnh `HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD)`.
-   - Toàn bộ quá trình ghi 70 words chỉ mất **khoảng vài mili-giây** (rất nhanh, không gây gián đoạn).
-2. **Xóa khi đầy:**
-   - Chỉ khi toàn bộ 468 slots đều đã được ghi đầy (`slot >= SLOT_COUNT`), hệ thống mới tiến hành xóa toàn bộ Sector 7 (`Erase_Sector()`) và ghi vòng lại từ Slot 0.
-   - Nhờ cơ chế này, để đạt tới ngưỡng giới hạn 10.000 lần xóa của phần cứng, robot phải thực hiện tới:
-     $$10.000 \times 468 = 4.680.000 \text{ lần lưu bản đồ}$$
-     Đây là con số đảm bảo tuổi thọ bộ nhớ vĩnh cửu trong thực tế sử dụng.
+### 3.1 `Scan(latest, seq, next_free)`
+1. Từ ô 0 đi tới ô đầu tiên có **word đầu** = 0xFFFFFFFF → `next_free` (468 nếu không còn). Vì bản ghi được ghi từ word
+   đầu, mọi ô sau ô này đều trống.
+2. Từ `next_free − 1` dò ngược, chép ô vào RAM, ô hợp lệ đầu tiên gặp được là bản mới nhất → `latest`, `seq`. Thường chỉ
+   phải kiểm tra CRC 1 ô. Không có ô hợp lệ → `latest` = `NO_SLOT`, `seq` = 0.
 
----
+### 3.2 `Flash_SaveMap(rec)`
+1. `Scan`.
+2. Điền `magic_word`, `version`, `record_size`, `sequence = seq + 1`, `checksum`.
+3. Ô "trống theo word đầu" mà còn rác ở word sau → bỏ qua, sang ô kế (`Slot_Blank` kiểm tra đủ 70 word).
+4. `HAL_FLASH_Unlock()`, xóa cờ lỗi Flash.
+5. Hết ô (`slot` ≥ 468) hoặc `FLASH_ERASE_EVERY_SAVE` = 1 (hiện 0) → `Erase_Sector()` (`HAL_FLASHEx_Erase`, sector 7,
+   `FLASH_VOLTAGE_RANGE_3`), ô = 0. Lỗi xóa → `FLASH_ERR_ERASE`.
+6. Ghi 70 word bằng `HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, …)`; lỗi → `FLASH_ERR_PROGRAM`.
+7. `HAL_FLASH_Lock()`, `Flash_FlushDataCache()` (tắt, reset, bật lại ART data cache nếu `DCEN` đang bật) để lần đọc sau
+   thấy dữ liệu mới.
+8. So sánh 280 byte trong Flash với `rec` → khác thì `FLASH_ERR_VERIFY`, giống thì `FLASH_OK`.
 
-## 4. Khả năng Chống chịu Mất nguồn Đột ngột (Power-loss Resilience)
+### 3.3 `Flash_LoadMap(out)`
+`Scan`; không có bản hợp lệ → `FLASH_EMPTY`; có → chép 280 byte của ô `latest` vào `out`, `FLASH_OK`.
 
-Trong môi trường thi đấu robot, pin có thể bị tuột hoặc công tắc nguồn bị ngắt bất cứ lúc nào:
+### 3.4 Độ bền
+- Một sector chỉ bị xóa khi đã ghi hết 468 ô, tức khoảng 468 lần lưu mới xóa 1 lần. Comment trong `flash_storage.h` ghi
+  Flash chịu khoảng 10 000 lần xóa mỗi sector (số này lấy từ comment, chưa đối chiếu datasheet trong repo).
+- Ghi 1 bản ghi mất vài ms; xóa sector mất khoảng 1–2 s (theo comment trong code).
 
-### Kịch bản mất nguồn giữa lúc đang ghi:
-- Giả sử hệ thống đang ghi bản ghi vào Slot $k$, nguồn bị sụt áp làm quá trình ghi bị ngắt quãng giữa chừng:
-  - Một số từ nhớ (words) đầu đã được ghi, nhưng các từ nhớ sau chưa kịp ghi xong hoặc bị sai bit.
-  - Khi khởi động lại, hàm `Scan()` duyệt qua Slot $k$:
-    - Slot $k$ không còn là `0xFFFFFFFF` nên không được coi là ô trống.
-    - Hàm kiểm tra tính toàn vẹn `Rec_Valid(&r)` tính lại CRC-32 của Slot $k$. Do ghi dở dang, mã CRC-32 lưu trong Flash sẽ **không bao giờ khớp** với dữ liệu thực tế.
-    - Hàm `Scan()` lập tức đánh dấu Slot $k$ là **không hợp lệ** và bỏ qua.
-    - Quá trình quét tiếp tục lùi về Slot $k-1$: Bản ghi tại Slot $k-1$ có mã CRC-32 chuẩn xác sẽ được chọn làm bản đồ khôi phục.
-    - Ở lần lưu kế tiếp, vòng lặp `while (!Slot_Blank(slot)) slot++;` sẽ tự động nhảy qua Slot $k$ bị lỗi để ghi vào Slot $k+1$.
+## 4. Mất điện giữa chừng
 
-> [!NOTE]
-> So với cơ chế truyền thống (xóa trước rồi ghi), nếu mất điện đúng lúc đang xóa sector, toàn bộ bản đồ cũ lẫn bản đồ mới đều biến mất hoàn toàn. Cơ chế Append-Log của dự án loại bỏ triệt để nguy cơ này.
+| Thời điểm mất điện | Hậu quả | Lần khởi động sau |
+| :--- | :--- | :--- |
+| Đang ghi các word của ô k | Word đầu (magic) được ghi trước nên ô k không còn trống; CRC sai | `Scan` đi qua ô k, dò ngược thấy ô k không hợp lệ và dùng ô k − 1; lần lưu sau ghi vào ô k + 1 |
+| Mất điện đúng lúc đang ghi word đầu, word đầu vẫn đọc 0xFFFFFFFF | Ô k vẫn trống (các word sau chưa được ghi vì vòng ghi dừng ở lỗi đầu tiên) | Ô k được dùng lại ở lần lưu sau. `Slot_Blank` kiểm tra đủ 70 word trước khi ghi, phòng trường hợp ô có word đầu trống mà word sau có dữ liệu |
+| Trong lúc xóa sector (chỉ khi sector đầy) hoặc sau khi xóa mà chưa ghi xong | Toàn bộ bản ghi cũ đã / đang bị xóa | Có thể **không còn bản hợp lệ nào** → `FLASH_EMPTY`. Rủi ro chỉ có ở các lần lưu phải xóa sector (lần thứ 469, 937, …) |
 
----
+So với cách "xóa rồi ghi" ở mỗi lần lưu, cách ghi nối tiếp giới hạn rủi ro mất cả hai bản vào đúng lần xóa khi sector đầy.
 
-## 5. Ràng buộc Phần cứng & Tác động Runtime
+## 5. Khi nào lưu, khi nào đọc
 
-Vi điều khiển STM32F411 là dòng MCU kiến trúc **Single-Bank Flash** (chỉ có 1 khối Flash duy nhất chứa cả mã thực thi lẫn dữ liệu). 
+### 5.1 Lưu (`Save_Map(reason)` trong [mode_manager.c](../Core/Src/mode_manager.c))
 
-### Hiện tượng CPU Stalling:
-- Trong quá trình xóa sector (kéo dài ~1-2 s) hoặc lập trình Flash (~vài ms), bus Flash nội bộ bị khóa đối với các lệnh đọc lệnh của CPU (Instruction Fetch Stalling).
-- CPU bị tạm dừng (stall) hoàn toàn; do đó:
-  - Tất cả các chương trình ngắt, bao gồm ngắt điều khiển PID 2 ms (`TIM9`) và ngắt định thời hệ thống `SysTick`, đều bị hoãn thực thi cho tới khi thao tác Flash hoàn tất.
-  - Các Timer phần cứng (`TIM1`, `TIM5`) vẫn tiếp tục phát xung PWM với giá trị thanh ghi `CCR` đã nạp trước đó. Nếu xe đang chạy, động cơ sẽ tiếp tục quay mà không có sự kiểm soát của vòng phản hồi PID, gây đâm va nguy hiểm.
+| Lý do | Gọi từ | Tình huống |
+| :--- | :--- | :--- |
+| `FLASH_SAVE_NEW` | `Start_Mode3` | Bắt đầu MODE 3, ngay sau `Maze_Init()`: bản đồ trống đè bản cũ, để tắt nguồn giữa chừng không bị dò tiếp nhầm mê cung cũ |
+| `FLASH_SAVE_GOAL` | `STATE_EXPLORE` khi `Maze_Step()` = `CHECKPOINT` | Mỗi lần chạm đích trong lúc dò (mỗi vòng khám phá) |
+| `FLASH_SAVE_EXPLORED` | `STATE_EXPLORE` khi `Maze_Step()` = `FINISHED` | Dò xong, đã về (0,0) và quay mũi về Bắc |
+| `FLASH_SAVE_LIFTED` | `Enter_Paused` | Bị nhấc / va chạm / mất tải bánh trong lượt chạy |
+| `FLASH_SAVE_ERROR` | `Enter_Error(…, true)` | Lỗi trong lượt (không còn đường, lệch hướng, quá giờ, không bắt đầu được lệnh) ở MODE 1/2/3 và lúc quay về |
 
-### Quy tắc an toàn bắt buộc:
-1. **Chỉ lưu khi xe đứng yên:** Tuyệt đối không bao giờ gọi `Flash_SaveMap()` trong khi robot đang chuyển động.
-2. **Phanh chủ động trước khi thao tác:** Hàm `Save_Map()` trong `mode_manager.c` luôn gọi `Motor_Stop()` đầu tiên để ngắt PWM và khóa cứng trục động cơ trước khi mở khóa Flash:
-   ```c
-   static void Save_Map(uint8_t reason)
-   {
-       Motor_Stop();                   /* 1. Phanh động cơ ngay lập tức */
-       Maze_ExportMap(mm_rec.maze_map);/* 2. Đóng gói bản đồ */
-       ...
-       r = Flash_SaveMap(&mm_rec);     /* 3. Thao tác ghi Flash an toàn */
-   }
-   ```
-3. **Các thời điểm lưu Flash được phép:**
-   - Khi đang dò mê cung và lần đầu tiên chạm tới 4 ô đích (`FLASH_SAVE_GOAL`).
-   - Khi hoàn tất toàn bộ quá trình khám phá và quay về ô xuất phát (0,0) (`FLASH_SAVE_EXPLORED`).
-   - Khi phát hiện robot bị nhấc bổng khỏi sàn hoặc va chạm (`FLASH_SAVE_LIFTED`).
-   - Khi phát hiện lỗi chuyển động dừng giữa chừng (`FLASH_SAVE_ERROR`).
-   - Khi bắt đầu Mode 3 (Lưu bản đồ trống đè lên bản đồ cũ) (`FLASH_SAVE_NEW`).
+Không lưu: khi chạy nhanh tới đích và khi quay về xong (MODE 2), khi chọn chế độ bị từ chối, khi `Start_Mode2` thất bại
+(`Enter_Error(…, false)`).
 
----
+Trình tự `Save_Map`: `Motor_Stop()` → `Maze_ExportMap` → ô / hướng (`Maze_GetPose`) → `phase` → `rounds` → `reason` →
+`flags` (`Maze_HasPath()`, `Maze_IsExplored()`) → `reserved` = 0 → `Flash_SaveMap` → in
+`LUU FLASH (<lý do>) lan #<sequence>: o (x,y) huong <hướng>, <co / chua co duong>[ (do xong)] -> <kết quả>`. Kết quả lỗi
+chỉ được in, lượt chạy không dừng vì lỗi Flash.
 
-## 6. Đồng bộ Bộ nhớ đệm dữ liệu (ART Data Cache Flush)
+### 5.2 Đọc
 
-STM32F4 được trang bị bộ tăng tốc bộ nhớ thích nghi (Adaptive Real-Time Memory Accelerator - ART Accelerator) với bộ đệm dữ liệu (Data Cache - `DCEN`).
+| Gọi từ | Mục đích |
+| :--- | :--- |
+| `ModeManager_Init` | Chỉ in trạng thái: "Flash: co map (lan luu #…, co / chua co duong[, do xong])" hoặc "Flash: trong (chua co map)" |
+| `Check_Mode(MODE_1)` | Bắt buộc `FLASH_OK`, rồi `Maze_ImportMap` phải nhận bản đồ |
+| `Check_Mode(MODE_2)` | Như MODE 1, thêm cờ `FLASH_MAP_HAS_PATH` trước khi nạp và `Maze_HasPath()` sau khi nạp |
 
-- Khi CPU đọc một ô nhớ Flash, nội dung ô nhớ được nạp vào Data Cache.
-- Nếu sau đó chương trình ghi đè dữ liệu mới vào địa chỉ đó trên Flash, nhưng không vô hiệu hóa (flush) bộ đệm, các lệnh đọc tiếp theo của CPU vẫn có thể lấy dữ liệu cũ từ Cache thay vì đọc dữ liệu mới trên Flash.
-- Để khắc phục, hàm `Flash_FlushDataCache()` được gọi bắt buộc sau mọi thao tác ghi hoặc xóa:
-  ```c
-  static void Flash_FlushDataCache(void)
-  {
-      if ((FLASH->ACR & FLASH_ACR_DCEN) != 0U) {
-          __HAL_FLASH_DATA_CACHE_DISABLE();
-          __HAL_FLASH_DATA_CACHE_RESET();
-          __HAL_FLASH_DATA_CACHE_ENABLE();
-      }
-  }
-  ```
-- Sau khi xả Cache, hàm `Flash_SaveMap()` thực hiện thao tác kiểm tra chéo `memcmp()` giữa vùng nhớ Flash vừa ghi với con trỏ dữ liệu gốc `rec`. Chỉ khi toàn bộ 280 bytes khớp nhau từng bit, hàm mới trả về `FLASH_OK`.
+`Maze_ImportMap` từ chối bản đồ khi một cạnh biên không phải tường đã biết, hoặc một cạnh trong có bit "đã biết" / bit
+tường khác nhau giữa 2 ô kề; khi từ chối, bản đồ RAM giữ nguyên.
+
+Các trường `last_x`, `last_y`, `last_heading` chỉ được dùng khi `MODE1_START_AT_SAVED_POS` = 1 (hiện 0: MODE 1 luôn
+xuất phát từ (0,0) hướng Bắc). Trường `phase` và `rounds` được lưu nhưng code hiện không đọc lại khi bắt đầu chạy.
+
+## 6. Ảnh hưởng tới thời gian thực
+
+STM32F411 chỉ có 1 bank Flash. Trong lúc ghi (vài ms) hoặc xóa (1–2 s), CPU không đọc được lệnh từ Flash nên mọi ngắt
+(PID 2 ms, IMU, SysTick) bị hoãn; timer PWM vẫn xuất giá trị CCR cũ. Vì vậy:
+- `Save_Map` luôn gọi `Motor_Stop()` (PWM = 0, phanh) trước khi ghi.
+- Mọi lần lưu xảy ra khi xe đã dừng (đích, dò xong, tạm dừng, lỗi, trước khi bắt đầu MODE 3). Không có lần lưu nào
+  trong lúc xe đang chạy.
+- Chỉ gọi các hàm `Flash_*` từ luồng chính, không gọi trong ngắt.

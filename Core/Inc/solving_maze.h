@@ -36,12 +36,13 @@
 
 /* ===== TỐC ĐỘ / VÒNG KHÁM PHÁ ===== */
 #ifndef MAZE_SEARCH_SPEED_MMS
-#define MAZE_SEARCH_SPEED_MMS     400.0f     /* Tốc độ khi khám phá (người dùng tăng 250 -> 300, 14/10/2026) */
+#define MAZE_SEARCH_SPEED_MMS     500.0f     /* Tốc độ khi khám phá (24/10/2026: 400 -> 500). Chỉ đạt trên các ô đã biết
+                                                tường trước; ô chưa biết vẫn chạy ở tốc độ vào cua (Smooth_Turn_Speed) */
 #endif
 #ifndef MAZE_RUN_SPEED_MMS
-#define MAZE_RUN_SPEED_MMS        500.0f     /* Tốc độ chạy nhanh. Đi thẳng không còn chặn 350 (chỉ sức động cơ
-                                                ~500), nhưng muốn hãm kịp ở ô rẽ: v^2/(2*MOVE_DECEL) < MAZE_SENSE_BEFORE_MM
-                                                (90mm -> <= ~420 mm/s) */
+#define MAZE_RUN_SPEED_MMS        500.0f     /* Tốc độ chạy nhanh (~sức động cơ, xem STRAIGHT_PWM_HEADROOM). Ô rẽ theo kế
+                                                hoạch có điểm hãm từ xa; chỉ khi kế hoạch đổi bất ngờ ở điểm đọc mới cần
+                                                v^2/(2*MOVE_DECEL) < MAZE_SENSE_BEFORE_MM (90mm -> <= ~420 mm/s) */
 #endif
 #ifndef MAZE_MAX_ROUNDS
 #define MAZE_MAX_ROUNDS           3U         /* Số vòng khám phá tối đa (đi tâm + về) trước khi chạy nhanh */
@@ -50,7 +51,18 @@
 #define MAZE_RETURN_SPEED_MMS     400.0f     /* Tốc độ quay về ô xuất phát sau khi chạy nhanh */
 #endif
 #ifndef MAZE_TURN_TIMEOUT_MS
-#define MAZE_TURN_TIMEOUT_MS      2500U      /* Mỗi lần quay tại chỗ tối đa (kẹt bánh -> lỗi) */
+#define MAZE_TURN_TIMEOUT_MS      4000U      /* Mỗi lần quay tại chỗ / cua cong tối đa (kẹt bánh -> lỗi) */
+#endif
+/* RẼ 90 ĐỘ = CUA CONG NỐI TIẾP, XE KHÔNG DỪNG (Move_Straight_ChainTurn, pid.c): quyết định rẽ ở điểm đọc của ô góc
+ * (MAZE_SENSE_BEFORE_MM trước tâm ô, ngay trước đầu cung ~82mm). Vì vậy tới điểm đọc của ô CÓ THỂ phải rẽ (ô còn cạnh
+ * chưa biết khi khám phá, hoặc ô kế hoạch rẽ) xe phải đã ở tốc độ VÀO cua (Smooth_Turn_Speed = vận tốc đầu cung, ~334
+ * mm/s; trong cung xe tự hãm về ~243 ở giữa cung rồi tăng lại): khám phá vùng chưa biết chạy đều ở tốc độ vào cua, chỉ
+ * nhanh hơn (tới MAZE_*_SPEED_MMS) trên các ô đã biết đi thẳng.
+ * Chỉ dừng hẳn khi: quay đầu (ngõ cụt), tới đích, cua bị chặn / không kịp cua, tạm dừng */
+#ifndef MAZE_FAST_MIN_CELLS
+#define MAZE_FAST_MIN_CELLS       2U         /* Chỉ tăng tốc quá tốc độ vào cua khi ô có thể phải rẽ kế tiếp còn cách
+                                                >= chừng này ô (gần hơn: giữ đều tốc độ vào cua, không tăng rồi hãm lại
+                                                -> không khựng) */
 #endif
 #ifndef MAZE_STRAIGHT_TIMEOUT_MS
 #define MAZE_STRAIGHT_TIMEOUT_MS  3000U      /* Mỗi đoạn thẳng tối đa: chừng này + 2 lần thời gian chạy ở tốc độ tối đa */
@@ -78,8 +90,8 @@
 #define MAZE_FRONT_NEAR_IR        400.0f     /* TB 2 mắt trước khi đứng ở tâm ô (tường cách ~24mm) */
 #endif
 #ifndef MAZE_ALIGN_ON_FRONT_WALL
-#define MAZE_ALIGN_ON_FRONT_WALL  1          /* 1: dừng ở ô có tường trước thì Wall_Align (sửa hướng gyro + khoảng
-                                                cách tới tường) trước khi rẽ; đặt WALL_TARGET_IR = IR ở tâm ô */
+#define MAZE_ALIGN_ON_FRONT_WALL  1          /* 1: khi xe vào ngõ cụt (U-turn) có tường trước thì Wall_Align (sửa hướng gyro + khoảng
+                                                cách tới tường); đặt WALL_TARGET_IR = IR ở tâm ô */
 #endif
 #ifndef MAZE_ALIGN_MIN_INTERVAL_MS
 #define MAZE_ALIGN_MIN_INTERVAL_MS 0U        /* Căn tường cách nhau ít nhất chừng này (mỗi lần căn ~1-1.5s gồm 0.5s đo

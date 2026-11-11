@@ -20,6 +20,7 @@
 #include "mpu6500.h"        /* robot_lifted, lift_acc_dev, yaw_rate_dps, đo lại gyro không chặn */
 #include "solving_maze.h"   /* Maze_* */
 #include "flash_storage.h"  /* Flash_LoadMap / Flash_SaveMap (sector 7) */
+#include "collision.h"      /* Số liệu lần va chạm (in khi tạm dừng), xóa cờ collision_detected */
 #include <math.h>           /* fabsf, fmaxf */
 #include <stdbool.h>
 #include <stdio.h>          /* snprintf */
@@ -264,6 +265,7 @@ static uint8_t      ui_beeps_due = 0U;             /* Số tiếng đếm che ch
 static uint32_t     mm_t0   = 0U;                  /* Mốc HAL_GetTick() lúc vào trạng thái hiện tại */
 static RobotState   mm_resume_to = STATE_IDLE;     /* Trạng thái đang chạy dở lúc bị nhấc */
 static bool         mm_gyro_zeroing = false;       /* STATE_START: đang đo lại offset gyro */
+static uint32_t     mm_wait_t = 0U;                /* STATE_START: mốc lần in lý do chờ gần nhất */
 static FlashMapData mm_rec;                        /* Bản ghi Flash (static: 280 byte, không để trên stack) */
 
 static void Enter(RobotState s, uint32_t now)
@@ -307,7 +309,11 @@ static void Beep_PressDue(uint32_t now)
 static const char *Check_Mode(RunMode m)
 {
     const char *err = NULL;
-    if (m == MODE_3) {
+    if (imu_ready == 0U) {
+        err = "IMU loi: MPU6500 khong tra loi (I2C)";   /* Không có IMU thì mọi lệnh chạy đều bị từ chối */
+    } else if (motor_hw_ok == 0U) {
+        err = "dong co bi khoa (CubeMX chua doi chan PB0/PA3)";
+    } else if (m == MODE_3) {
         /* Luôn hợp lệ: Start_Mode3 xóa trắng bản đồ */
     } else if (Flash_LoadMap(&mm_rec) != FLASH_OK) {
         err = "Flash trong, chua co map (che 3 lan = do moi)";
@@ -391,6 +397,16 @@ static void Enter_Paused(void)
              (why & PICKUP_BY_ENCODER) ? " encoder" : "", (why & PICKUP_BY_IR) ? " IR" : "",
              (unsigned)x, (unsigned)y, Dir_Name(h), (unsigned)(PAUSE_STILL_MS / 1000U));
     UART_Print(mm_msg);
+    if ((why & PICKUP_BY_CRASH) != 0U) {           /* Va chạm (collision.c): in số liệu để hiệu chỉnh ngưỡng, xóa cờ */
+        CollisionEvent ev;
+        if (Collision_GetEvent(&ev) != 0U) {
+            snprintf(mm_msg, sizeof(mm_msg), "VA CHAM #%lu: D %.2fg J %.2fg DV %.2fm/s (nguong %.2f / %.2f / %.2f)\r\n",
+                     (unsigned long)ev.count, ev.d_max_g, ev.j_max_g, ev.dv_ms,
+                     COLLISION_THRESHOLD_G, COLLISION_JERK_THRESHOLD_G, COLLISION_DV_THRESHOLD_MS);
+            UART_Print(mm_msg);
+        }
+        Collision_Clear();
+    }
     Save_Map(FLASH_SAVE_LIFTED);                   /* Tắt nguồn lúc đang bị nhấc: lần sau MODE 1 dò tiếp được */
     Still_Restart(HAL_GetTick());
     Enter(STATE_PAUSED, HAL_GetTick());
@@ -465,18 +481,46 @@ static void Select_Mode(uint8_t count, uint32_t now)
         if (mm_mode == MODE_3) {
             BUZZ(bz_confirm, now);                 /* State_Start chờ hết tiếng dài này mới chạy */
         }
+        mm_wait_t = now;
         Enter(STATE_START, now);
     }
 }
+/* Lý do STATE_START chưa chạy được, NULL = sẵn sàng (chờ MODE_START_DELAY_MS / còi không tính) */
+static const char *Start_WaitReason(void)
+{
+    const char *why = NULL;
+    if (robot_lifted != 0U) {
+        why = "xe chua nam yen tren san (den PB15 tat): dat xe nam yen ~1s";
+    } else if (adc_value[1] >= UI_IR_RELEASE_RAW) {
+        why = "tay con che mat IR trai";
+    } else {
+        /* Sẵn sàng */
+    }
+    return why;
+}
 /* STATE_START: (1) đủ MODE_START_DELAY_MS + đã bỏ tay khỏi mắt trái + xe nằm trên sàn + còi xong,
- * (2) đo lại offset gyro Z không chặn (~0.5s, xe đứng yên), (3) bắt đầu mode đã chọn */
+ * (2) đo lại offset gyro Z không chặn (~0.5s, xe đứng yên), (3) bắt đầu mode đã chọn.
+ * Chờ lâu (vd xe chưa nằm yên): in lý do mỗi START_WAIT_REPORT_MS, quá START_WAIT_MAX_MS thì bỏ, 3 bíp lỗi, về IDLE */
 static void State_Start(uint32_t now)
 {
     if (!mm_gyro_zeroing) {
-        if (((now - mm_t0) >= MODE_START_DELAY_MS) && (adc_value[1] < UI_IR_RELEASE_RAW) &&
-            (robot_lifted == 0U) && !Buzzer_Busy()) {
+        const char *why = Start_WaitReason();
+        if (((now - mm_t0) >= MODE_START_DELAY_MS) && (why == NULL) && !Buzzer_Busy()) {
             MPU6500_ZeroGyroZ_Start();
             mm_gyro_zeroing = true;
+        } else if ((why != NULL) && ((now - mm_t0) >= START_WAIT_MAX_MS)) {
+            snprintf(mm_msg, sizeof(mm_msg), "KHONG CHAY: cho qua %us - %s\r\n",
+                     (unsigned)(START_WAIT_MAX_MS / 1000U), why);
+            UART_Print(mm_msg);
+            BUZZ(bz_error, now);
+            Enter(STATE_ERROR, now);
+        } else if ((why != NULL) && ((now - mm_t0) >= START_WAIT_REPORT_MS) &&
+                   ((now - mm_wait_t) >= START_WAIT_REPORT_MS)) {
+            mm_wait_t = now;
+            snprintf(mm_msg, sizeof(mm_msg), "CHO CHAY (%lus): %s\r\n", (unsigned long)((now - mm_t0) / 1000U), why);
+            UART_Print(mm_msg);
+        } else {
+            /* Đang chờ */
         }
     } else if (MPU6500_ZeroGyroZ_Poll() != GYRO_ZERO_RUNNING) {
         mm_gyro_zeroing = false;                   /* Bị chạm / rung: giữ offset cũ (vẫn tự bám khi đứng yên) */
@@ -499,6 +543,18 @@ void ModeManager_Init(void)
     ui_armed = false;
     Pickup_ResetCounters();
     mm_mode = MODE_NONE;
+    /* Lỗi phần cứng lúc bật nguồn (trước đây chỉ có đèn PB14 / PB15, không in gì) */
+    if (motor_hw_ok == 0U) {
+        UART_Print("LOI DONG CO: PB0/PA3 chua la chan PWM (CubeMX) -> xe khong chay duoc\r\n");
+    }
+    if (imu_ready == 0U) {
+        UART_Print("LOI IMU: MPU6500 khong tra loi qua I2C (kiem tra day SDA/SCL, nguon) -> xe khong chay duoc\r\n");
+    } else if (robot_lifted != 0U) {
+        UART_Print("IMU: chua hieu chinh duoc gyro (xe bi xe dich luc bat nguon) -> dat xe nam yen tren san, "
+                   "den PB15 sang la xong\r\n");
+    } else {
+        /* IMU hiệu chỉnh xong, xe nằm trên sàn */
+    }
     if (Flash_LoadMap(&mm_rec) == FLASH_OK) {
         snprintf(mm_msg, sizeof(mm_msg), "Flash: co map (lan luu #%lu, %s%s)\r\n", (unsigned long)mm_rec.sequence,
                  ((mm_rec.flags & FLASH_MAP_HAS_PATH) != 0U) ? "co duong toi dich" : "chua co duong",
