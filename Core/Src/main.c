@@ -17,6 +17,7 @@
 #include "adc.h"            // cảm biến hồng ngoại
 #include "pid.h"            // động cơ + encoder + PID vận tốc
 #include "solving_maze.h"   // giải mê cung flood fill, chạy liên tục
+#include "mode_manager.h"   // chọn chế độ bằng IR trái + còi PB8, MODE 1 / MODE 2, tạm dừng khi nhấc xe
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -25,6 +26,15 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+// CHẠY THỬ LÚC KHỞI ĐỘNG (đổi hộp số 1:5, 29/11/2026): 1 bài test, xong chờ mở cổng COM (USB) in báo cáo, rồi mới
+// vào Mode Manager như bình thường. 0 = không test (chạy mê cung như cũ). Làm lần lượt 1 -> 6, mỗi lần nạp lại code:
+//   1 PID_Test(1)              TRÊN SÀN (không kê bánh), xe tới ~25cm rồi lùi -> gửi toàn bộ log để khớp Ks/Kf/Ka
+//   2 Straight_Test(1000, 300) đo bằng thước quãng đường THẬT -> WHEEL_DIAMETER_L/R
+//   3 Straight_Test(1000, 500)
+//   4 Rectangle_Test(300, 200) quay 4 lần 90 độ, về chỗ cũ -> đo góc lệch THẬT của mũi xe (YAW_SCALE)
+//   5 Curve_Test(90, 220)      cua cong trái 90 độ, tâm ô A -> tâm ô C (đo vị trí thật)
+//   6 MPU6500_Test(0)          đo nhiễu IMU, KÊ BÁNH LÊN (điều kiện 3 chạy PWM hở, không PID)
+#define STARTUP_TEST          1
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -121,6 +131,15 @@ void UART_WaitStart(const char *prompt)
         if (HAL_UART_Receive(&huart1, &c, 1, 2000) == HAL_OK) return;
     }
 }
+// Đọc 1 ký tự USART1 KHÔNG CHỜ: -1 = chưa có. Đọc SR (cờ) rồi DR -> xóa cả RXNE lẫn cờ tràn ORE
+// (ký tự đến lúc không ai đọc, vd đang chạy mê cung, thì chỉ giữ ký tự cuối)
+int UART_TryRead(void)
+{
+    if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_RXNE) || __HAL_UART_GET_FLAG(&huart1, UART_FLAG_ORE)) {
+        return (int)(huart1.Instance->DR & 0xFFU);
+    }
+    return -1;
+}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -211,14 +230,31 @@ int main(void)
   // Move_Straight(180.0f, 250.0f); Turn_Right(90.0f); Turn_Left(90.0f);   // các lệnh lẻ (chờ xong mới chạy lệnh sau)
   // Move_Straight(0.0f, 0.0f);       // tốc độ 0: ĐỨNG GIỮ HƯỚNG, trả về ngay, xoay tay thì xe tự quay về
                                        // (giữ tới lệnh chuyển động khác; while(1) vẫn chạy, vd in print_mpu6500)
-  // GIẢI MÊ CUNG (solving_maze.c): đặt xe ở TÂM ô xuất phát, mũi ra lối mở, đứng yên rồi:
-   Maze_Init(); while (Maze_Step() != MAZE_STATE_FINISHED && Maze_GetState() != MAZE_STATE_ERROR) {}
-   Maze_SendMap();                   // gửi bản đồ đã vạch qua UART (HC-05) cho maze/maze_viewer.py
+  // GIẢI MÊ CUNG: do mode_manager.c điều khiển (trước đây gọi trực tiếp:
+  //   Maze_Init(); while (Maze_Step() != MAZE_STATE_FINISHED && Maze_GetState() != MAZE_STATE_ERROR) {} Maze_SendMap();)
+  // Đặt xe ở TÂM ô xuất phát, mũi hướng Bắc (ra lối mở). Che mắt IR trái N lần (mỗi lần còi kêu 1 tiếng), hết còi 3s
+  // không che = chạy MODE N: 1 dò tiếp map cũ trong Flash, 2 chạy nhanh + quay về, 3 dò map mới (1 tiếng bíp dài).
+  // MODE 1 khi Flash trống, MODE 2 khi Flash trống / map chưa có đường tới đích: 3 bíp lỗi, xe không chạy.
+  // Bản đồ lưu Flash sector 7 (còn sau khi tắt nguồn) và gửi qua HC-05 cho maze/maze_viewer.py khi xong mỗi lượt và
+  // mỗi khi máy tính gửi 1 ký tự lúc xe đứng chờ.
+#if STARTUP_TEST == 1
+  PID_Test(1);
+#elif STARTUP_TEST == 2
+  Straight_Test(1000.0f, 300.0f);
+#elif STARTUP_TEST == 3
+  Straight_Test(1000.0f, 500.0f);
+#elif STARTUP_TEST == 4
+  Rectangle_Test(300.0f, 200.0f);
+#elif STARTUP_TEST == 5
+  Curve_Test(90.0f, 220.0f);
+#elif STARTUP_TEST == 6
+  MPU6500_Test(0);
+#endif
+  ModeManager_Init();
   while (1)
   {
-	  // maze_viewer.py gửi 1 ký tự để xin bản đồ -> gửi lại (mở chương trình lúc nào cũng nhận được)
-	  UART_WaitStart("Gui 1 ky tu de nhan ban do me cung\r\n");
-	  Maze_SendMap();
+
+	  ModeManager_Update();             // Không chặn: gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
 
 	 // Move_Straight(0.0f, 0.0f);
 	//  print_LED();
@@ -485,7 +521,7 @@ static void MX_TIM2_Init(void)
   htim2.Init.Period = 65535;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  sConfig.EncoderMode = TIM_ENCODERMODE_TI1;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
@@ -493,7 +529,7 @@ static void MX_TIM2_Init(void)
   sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC2Filter = 0;
+  sConfig.IC2Filter = 15;
   if (HAL_TIM_Encoder_Init(&htim2, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -534,7 +570,7 @@ static void MX_TIM3_Init(void)
   htim3.Init.Period = 65535;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  sConfig.EncoderMode = TIM_ENCODERMODE_TI1;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
@@ -772,7 +808,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14|GPIO_PIN_15, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14|GPIO_PIN_15|GPIO_PIN_8, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10, GPIO_PIN_RESET);
@@ -783,8 +819,8 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB14 PB15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_14|GPIO_PIN_15;
+  /*Configure GPIO pins : PB14 PB15 PB8 */
+  GPIO_InitStruct.Pin = GPIO_PIN_14|GPIO_PIN_15|GPIO_PIN_8;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -811,7 +847,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
         // Nhịp điều khiển 2ms (ngắt TIM1_BRK_TIM9). Chỉ gọi hàm không chặn, không in USB ở đây.
         // 1. Đọc encoder + PID vận tốc động cơ (pid.c)
         Motor_Speed_Tick();
-        // 2. Ra lệnh đọc IMU bằng DMA; đọc xong HAL gọi HAL_I2C_MemRxCpltCallback (mpu6500.c)
+        // 2. Ra lệnh đọc IMU bằng DMA; đọc xong HAL gọi HAL_I2C_MemRxCpltCallback (mpu6500.c),
+        //    trong đó phát hiện nhấc xe bằng gia tốc kế (cách DUY NHẤT) và khóa động cơ ngay
         MPU6500_Tick();
     }
 }
