@@ -268,13 +268,24 @@
 #define SIDE_EYE_LOOK_MM      (SIDE_EYE_FWD_MM + (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - SIDE_EYE_LAT_MM) * SIDE_EYE_TAN)
 // Số đọc khi xe ở giữa ô (mép thân cách vách 44 mm) theo bảng 01/12/2026 - CHỈ để đối chiếu print_LED, điều khiển dùng mm
 #define WALL_CENTER_L_IR      1510.0f         // IRL thô
-#define WALL_CENTER_R_IR      2774.0f         // IRR
+#define WALL_CENTER_R_IR      994.0f          // IRR (bảng mắt phải đo lại 01/12/2026 lần 2; trước 2774)
 // CÓ / KHÔNG CÓ TƯỜNG BÊN: mép thân - vách (mm, IR_L_MM / IR_R_MM) TỪ mức này trở xuống = có tường, xa hơn = không.
 // Dùng chung cho cân giữa ô, né tường, kiểm phía rẽ của cua và giải mê cung (MAZE_SIDE_WALL_MM). 01/12/2026: thay
 // WALL_SIDE_PRESENT_IR 130 (1 số chung cho IRL thô và IRR - với LED mới IRR ~ 2 x IRL nên 2 bên sẽ lệch nhau).
-// Giữa ô 44 mm, lệch 36 mm về phía bên kia vẫn còn thấy (80 mm, IRL ~747 / IRR ~1500). Không tường: vách ô bên cạnh
-// ~224 mm; log 01/12 (không vách bên, tường trước ở xa) IRL ~138 / IRR ~340-800 -> ~120-200 mm (ngoài bảng)
+// Giữa ô 44 mm, lệch 36 mm về phía bên kia vẫn còn thấy (80 mm, IRL ~747 / IRR ~650 theo bảng phải đo lại lần 2).
+// Không tường: vách ô bên cạnh ~224 mm; log 01/12 (LED phải CŨ) IRL ~138 -> ngoài bảng. Mắt phải mới: KHÔNG có tường
+// phải đọc < 650 (bảng: 360 ở 140 mm) - chưa đo, kiểm dR trong print_LED
 #define WALL_SIDE_PRESENT_MM  80.0f
+// MỐC LED GIỮA Ô (01/12/2026, người dùng: "khi xe khởi động ở mode 3, lưu giá trị LED ban đầu làm mốc trung tâm để giữ xe ở
+// giữa; lưu vào bộ nhớ để dùng lâu dài cho mode 1 và 2; chỉ thay đổi khi chọn mode 3"). Cân giữa ô so dL / dR với
+// wall_ctr_l_mm / wall_ctr_r_mm (mặc định SIDE_WALL_EDGE_MM 44, hình học) thay vì 44 cố định: mắt lệch / bảng mm sai vài mm
+// ở 1 bên thì mốc đo bù luôn. Đo: lúc bắt đầu MODE 3, xe đặt GIỮA ô xuất phát (2 bên có vách), trung bình 0.5 s lúc đo lại
+// gyro (robot_hsm.c, ST_PREP_ZERO_GYRO). Lưu cùng mọi bản ghi Flash (flash_storage.h FLASH_MAP_LEDCAL), MODE 1 / 2 nạp lại
+// (mode_manager.c MM_LedCal_*). Đo không hợp lệ (thiếu vách, xe đặt lệch quá xa, đọc nhầm) -> giữ mốc cũ
+#define LEDCAL_MIN_MM         15.0f           // Mỗi bên phải trong [MIN, MAX] (giữa ô 44; lệch tâm tới ~25 mm vẫn nhận)
+#define LEDCAL_MAX_MM         75.0f
+#define LEDCAL_SUM_TOL_MM     30.0f           // |dL + dR - 2 x SIDE_WALL_EDGE_MM| <= mức này (bề rộng lối đi 168 - thân 80 = 88)
+#define LEDCAL_MIN_SAMPLES    100U            // Ít nhất chừng này mẫu 2 ms (0.2 s) xe đứng yên
 #define WALL_CENTER_KP        60.0f           // Độ lái thêm cho lệch tương đối 1.0 (lệch 5% khoảng cách -> 3 độ)
 #define WALL_CENTER_MAX_DEG   5.0f            // Góc lái thêm tối đa
 #define WALL_CENTER_TAU_S     0.02f           // Lọc thông thấp lệch ngang (s)
@@ -521,9 +532,17 @@ extern volatile uint32_t wall_avoid_ticks;  // Số chu kỳ 2 ms đã né (từ
 extern volatile float wall_avoid_min_gap;   // Khe dự đoán nhỏ nhất (mm) lúc né theo mắt bên (99 = chưa né)
 extern uint8_t curve_side_check;         // 1 (mặc định): cua cong kiểm mắt phía rẽ ở CURVE_SENSE_BEFORE_MM, có tường thì hủy cua
 extern uint8_t wall_center;               // 1 (mặc định): đi thẳng tới thì cân giữa ô theo tường bên (WALL_CENTER_), 0: tắt
+extern volatile float wall_ctr_l_mm;      // Mốc giữa ô (mép thân - vách khi giữa ô) bên trái / phải (mm), xem LEDCAL_*
+extern volatile float wall_ctr_r_mm;
+void Wall_CenterRef_Set(float l_mm, float r_mm);   // Luồng chính, xe đứng yên (2 float ghi lúc tắt ngắt)
+void Wall_CenterRef_Default(void);                 // Về SIDE_WALL_EDGE_MM cả 2 bên
 extern uint8_t wall_frame_enable;         // 1 (bản mê cung HSM): sửa hệ hướng gyro theo vách bên khi đi thẳng (WALL_FRAME_*)
 extern volatile uint16_t wall_frame_fixes;   // Số lần đã sửa hệ hướng theo vách bên
 extern volatile float wall_frame_last_deg;   // Lần sửa gần nhất (độ, đã nhân WALL_FRAME_GAIN)
+// Gỡ lỗi MODE 1 (solving_maze.h MAZE_RECOVER_*): luồng chính, xe đứng (ST_RUN_DECIDE). Hướng lưới gần hướng đích nhất
+// (bội 90 độ từ hướng lúc đặt gốc, Motion_SetOrigin / Motion_SetOriginISR). Lệch hướng gyro < min_deg: đặt hướng đích = hướng
+// lưới, trả 0. Lớn hơn: đặt hướng đích = hướng hiện tại, trả góc cần quay (dương = trái) để gửi lệnh quay tại chỗ
+float Motion_RecoverHeading(float min_deg);
 // ĐI THẲNG KHÔNG CHỜ (giải mê cung chạy liên tục, solving_maze.c): như Move_Straight nhưng trả về ngay; đổi đích
 // khi đang chạy (kéo dài: chạy tiếp không giảm tốc, rút ngắn: hãm vừa kịp dừng ở đích mới). Không tự căn tường
 #define MOTION_STATUS_RUNNING 0U              // Đoạn đang chạy
@@ -620,7 +639,10 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 // + phần lái, CHỈ khi đi thẳng / cua), và giới hạn cua -> bảng vận tốc dọc cung riêng (cùng quỹ đạo sin^2 L 140: khi dò
 // map phải quyết định rẽ ở điểm đọc 91.5 mm trước tâm ô góc nên D 81.8 không đổi được).
 //   BASE   = hằng số cũ (MOVE_DECEL_MMS2, MAX_ACCEL_MMS2, CURVE_*): bản test, Curve_Test, Smooth_Turn_*. Vào cua 335 / giữa 243
-//   SEARCH = dò map + quay về: vào cua 480, giữa cung 396 mm/s, cung 340 ms, PWM lớn nhất ~1630 (mô hình sàn + FF quay)
+//   SEARCH = dò map + quay về. 01/12/2026 (người dùng: "giảm tốc độ khi cua dò map phù hợp với tốc độ hiện tại", dò map
+//            0.4 m/s): giới hạn cua = đúng mức BASE đã chạy trên xe (Curve_Test 30/11) -> vào cua 339, giữa cung 243 mm/s,
+//            cung 505 ms, gia tốc ngang lớn nhất 1324 mm/s^2, PWM ~1080. Trước (tính cho 0.8 m/s): vào 480 / giữa 396, ở
+//            0.4 m/s bị kẹp 400 suốt cung (~3500 mm/s^2 giữa cung). Hãm / ramp đi thẳng giữ 3000 / 3750
 //   RUN    = chạy nhanh tới đích: vào cua 518, giữa cung 428 mm/s, cung 315 ms, PWM ~1820 (< PWM_MAX - STRAIGHT_PWM_HEADROOM)
 // Tính bằng bản sao Curve_Profile (scratchpad curve2/prof.py). Hãm 2000 -> 518: 533 mm (~3 ô); BASE (1000): 1940 mm.
 // Dò map: ô CÓ THỂ phải rẽ (tường trước chưa biết) tới điểm đọc ở tốc độ vào cua; dừng được từ điểm đọc (91.5 mm) tới
@@ -639,16 +661,16 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #define MP_SEARCH_RAMP_MMS2       3750.0f
 #endif
 #ifndef MP_SEARCH_WHEEL_MAX_MMS
-#define MP_SEARCH_WHEEL_MAX_MMS   1400.0f     // Bánh ngoài (không chặn: giữa cung 396 x 1.85 = 734)
+#define MP_SEARCH_WHEEL_MAX_MMS   450.0f      // Bánh ngoài -> giữa cung 243 (= CURVE_WHEEL_MAX_MMS; trước 1400 cho 0.8 m/s)
 #endif
 #ifndef MP_SEARCH_A_LAT_MMS2
-#define MP_SEARCH_A_LAT_MMS2      4000.0f
+#define MP_SEARCH_A_LAT_MMS2      3000.0f     // (= CURVE_A_LAT_MAX_MMS2; trước 4000)
 #endif
 #ifndef MP_SEARCH_A_WHEEL_MMS2
-#define MP_SEARCH_A_WHEEL_MMS2    3000.0f
+#define MP_SEARCH_A_WHEEL_MMS2    1500.0f     // -> vào cua 339 (= CURVE_A_WHEEL_MAX_MMS2; trước 3000)
 #endif
 #ifndef MP_SEARCH_EXIT_ACCEL_MMS2
-#define MP_SEARCH_EXIT_ACCEL_MMS2 3000.0f
+#define MP_SEARCH_EXIT_ACCEL_MMS2 1000.0f     // Ra cua tăng tốc lại (= CURVE_EXIT_ACCEL_MMS2; trước 3000)
 #endif
 #ifndef MP_RUN_DECEL_MMS2
 #define MP_RUN_DECEL_MMS2         3500.0f

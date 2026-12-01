@@ -289,14 +289,14 @@ int main(void)
   while (1)
   {
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
-	  print_LED();
+	//  print_LED();
 //	   PID_Test(1);
 	  // Motor_Char_Poll();               // Máy tính gửi 1 ký tự qua USB -> in lại CSV (motor_char)
 	  // Curve_Test_Poll();               // (khi chạy bài test) máy tính gửi 1 ký tự qua USB -> in lại CSV
-
-//#if APP_MAZE
-//	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
-//#endif
+	 // print_SpeedPID();
+#if APP_MAZE
+	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
+#endif
 
 		  // ===== THU CUA CONG: 1 vong hinh vuong moi lan nhan phim (HC-05) =====
 //		  UART_WaitStart("Dat xe o tam o giua canh, nhan phim de chay vong vuong\r\n");

@@ -125,6 +125,10 @@ const char *MM_Mode_Validate(uint8_t count);    /* Kiểm tra an toàn số lầ
 uint8_t     MM_Mode_Start(uint8_t mode);        /* Bắt đầu lượt (Maze_Init / StartContinue / StartSpeedRun; MODE 3 ghi map
                                                    trống vào Flash). 0: MODE 2 không có đường */
 void        MM_Save_Map(uint8_t reason);        /* FLASH_SAVE_*, chỉ khi xe đứng yên; FEAT_FLASH_AUTOSAVE tắt: bỏ qua */
+/* MỐC LED GIỮA Ô (pid.h LEDCAL_*, 01/12/2026): chỉ MODE 3 đo lại; mọi bản ghi Flash mang theo; MODE 1 / 2 và lúc bật nguồn
+ * nạp từ Flash. Không hợp lệ -> giữ mốc đang có (Flash / mặc định 44 mm) */
+void        MM_LedCal_FromStart(float l_mm, float r_mm, uint16_t raw_l, uint16_t raw_r, uint16_t n);   /* MODE 3 */
+void        MM_LedCal_FromRecord(void);         /* Từ bản ghi Flash vừa đọc (MM_Mode_Validate / lúc bật nguồn) */
 void        MM_PrintBootInfo(void);             /* Lỗi phần cứng + Flash có map không (lúc khởi động) */
 const char *MM_DirName(uint8_t h);
 const char *MM_ModeName(uint8_t m);

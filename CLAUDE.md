@@ -379,6 +379,11 @@ How it works:
 **Speed profiles, front-wall alignment off (2026-12-01, user: "turn off front-wall alignment; explore at 0.8 m/s, run to the goal at 2 m/s; compute the curve for each speed; set up a mechanism that keeps the robot fast in the maze").** It supersedes the maze speeds and `MAZE_ALIGN_ON_FRONT_WALL` notes elsewhere in this file.
 - **Front-wall alignment is off:** `MAZE_ALIGN_ON_FRONT_WALL` 0, and `FEAT_FRONT_WALL_ALIGN` is removed from `FEAT_DEFAULT`. The back push after dead-end U-turns (`MAZE_BACK_ALIGN_ON_UTURN` 1) stays.
 - **Speeds:** `MAZE_SEARCH_SPEED_MMS` 800, `MAZE_RUN_SPEED_MMS` 2000, `MAZE_RETURN_SPEED_MMS` = search (800; was 400).
+  - **Later the same day the user lowered exploration to 0.4 m/s** (`MAZE_SEARCH_SPEED_MMS` 400; return follows it, so it is 400 too). That is below the SEARCH arc entry speed (480), so exploration now runs at a steady 400 on known and unknown cells and curves are clipped to 400; the SEARCH profile is unchanged. hsmsim, 13 mazes (MODE 3 + MODE 2): 13/13 complete, 0 errors, 0 contacts other than the back push, same cell counts; explore 46–307 s (+12–21 % against 0.8 m/s), total 74–374 s. Not run on hardware.
+  - **Then the SEARCH curve limits were lowered to match** (user: "giảm tốc độ khi cua dò map phù hợp với tốc độ hiện tại"). `MP_SEARCH_WHEEL_MAX_MMS` 1400 → 450, `MP_SEARCH_A_LAT_MMS2` 4000 → 3000, `MP_SEARCH_A_WHEEL_MMS2` 3000 → 1500, `MP_SEARCH_EXIT_ACCEL_MMS2` 3000 → 1000: the BASE arc limits that ran on hardware in `Curve_Test`. Decel/ramp stay 3000/3750.
+    - The arc is now entry 339 / middle 243 mm/s, 505 ms, max lateral accel 1324 mm/s², model PWM ~1080. Before, the 0.8 m/s table (480/396) was clipped to 400 for the whole arc, about 3500 mm/s² at the middle.
+    - In exploration, cells with an unknown front edge are now driven at 339; known straights still reach 400.
+    - hsmsim (with the periodic back-align), 13 mazes: 13/13, 0 errors, 0 contacts other than back pushes, same cell counts. Explore +5–8 % (maze 50: 448 → 476 s). Lateral RMS on straights 1.43 → 1.38 mm. Not run on hardware.
 - **Profiles** (`pid.h`):
   - `MotionProfile` holds decel, ramp, curve outer-wheel cap, lateral accel, wheel accel and exit accel. `mprof[]` in `pid.c` holds three of them: `MPROF_BASE` (the old constants; the test build and `Curve_Test` stay on it), `MPROF_SEARCH` and `MPROF_RUN`.
   - `Motion_SetProfile(p)` may only be called at rest. `Maze_OnEnterDecide` sets RUN in `MAZE_PHASE_SPEED_RUN` and SEARCH otherwise.
@@ -436,13 +441,35 @@ How it works:
 - Builds: full build text 138,900 / data 1,052 / bss 51,800 B; the test build compiles. Both have 0 warnings.
 - **Not run on hardware:** grip and braking limits, the lift gate, `WALL_FRAME_*` (depends on the side mm table), the new front thresholds, and the 2 m/s straights.
 
+**LED centre calibration (2026-12-01, user: "at MODE 3 start, save the initial LED values as the centre reference that keeps the robot in the middle; store it for long-term use by MODE 1 and MODE 2; it only changes when MODE 3 is chosen").**
+- **Capture** (`robot_hsm.c`): during `ST_PREP_ZERO_GYRO` with `run_mode` = 3, the ISR sums `IR_L_MM()`/`IR_R_MM()` and the raw `adc_value[1..2]`. That is 0.5 s with the robot still at the centre of the start cell, which has walls on both sides.
+- **Validation** (`mode_manager.c`): on entry to `ST_RUN_DECIDE`, before `MM_Mode_Start(3)` saves the empty map, the main thread calls `MM_LedCal_FromStart`. The capture is accepted only if:
+  - there are ≥ `LEDCAL_MIN_SAMPLES` 100 samples;
+  - each side lies in `LEDCAL_MIN_MM`..`LEDCAL_MAX_MM` (15..75);
+  - |dL + dR − 2·44| ≤ `LEDCAL_SUM_TOL_MM` 30.
+
+  If accepted, `Wall_CenterRef_Set` applies it. If not, the previous reference stays and a reason is printed.
+- **Use** (`pid.c`): `Wall_CenterOffset` compares dL/dR with `wall_ctr_l_mm`/`wall_ctr_r_mm` (default `SIDE_WALL_EDGE_MM` 44) instead of the fixed 44. Avoidance and frame correction are unchanged.
+- **Persistence:** every `MM_Save_Map` (new map, goal, lift, error, explored) writes the active reference. `MM_Mode_Validate` for MODE 1/2 and the boot Flash check reload it (`MM_LedCal_FromRecord`). Only MODE 3 measures it again.
+- **Flash record v2** (`FLASH_MAP_VERSION` 2, 288 B, 455 slots) adds `led_ctr_l/r_x10`, `led_raw_l/r` and the flag `FLASH_MAP_LEDCAL`. The layout up to `reserved` is identical to v1 (`_Static_assert`).
+  - `Flash_LoadMap` falls back to the newest v1 record (`Load_V1`, 280-byte grid, no reference, `version` = 1), so the existing map still works for MODE 1/2.
+  - The first save onto a sector that holds no v2 record erases the sector first (`migrate`). The 288-byte grid does not line up with old data, and a 0xFFFFFFFF word inside a v1 map could look like a blank slot. The map being saved is in the new record, so only the v1 history is lost. The sequence number restarts at 1.
+  - A power cut in that erase-then-write window loses the map, as does the existing erase when the sector is full.
+- **Checks:**
+  - Host Flash test `scratchpad/flashtest` (real `flash_storage.c`; mock: erase = 0xFF, programming only clears bits, power cut after N words) passed all cases: empty sector; v1 read with a 0xFF map; v1 → v2 migration keeping map and reference; 1200 saves with 2 erases; power cut mid-write; power cut during migration.
+  - hsmsim, right eye reading ×0.8 (`IRRK`; `LATSTAT` prints the lateral offset on straights): without the reference the mean offset was −1.7 / −3.6 mm (RMS 5.4 / 4.9); with it +0.5 / 0.0 mm (RMS 2.4 / 1.0) on mazes 50 / alljapan-007. MODE 2 reloaded the reference from Flash.
+  - Right eye ×0.3: rejected, "KHONG HOP LE", the default is kept. The 13-maze sweep is identical to before.
+  - The sim Flash mock now sets `version`/`magic`/`record_size` like the real `Flash_SaveMap`.
+  - Not run on hardware.
+- **Use on hardware:** place the robot exactly in the middle of the start cell before MODE 3. Any placement error becomes the reference.
+
 **LED retune (2026-12-01, user: "I adjusted some LED parameters, integrate them into the project").** The user changed the LEDs/resistors on **all four eyes**. Everything under "Front IR equalization", "Side pair", the side thresholds in "Walls" / "Cell centring" and the IR numbers in the Wall_Avoid notes describe the **old** LEDs unless marked otherwise.
 - **Data:**
-  - Side pair: the user's table of IRL/IRR at 1.0–10.0 cm (step 0.5) from the **robot's side edge** to a parallel wall (the reference was confirmed by the user). IRR ≈ 1.5–2.2 × IRL, and IRR saturates at ~3700–3900 below ~30 mm. Cell centre (edge 44 mm): IRL 1510, IRR 2774.
+  - Side pair: the user's table of IRL/IRR at 1.0–10.0 cm (step 0.5) from the **robot's side edge** to a parallel wall (the reference was confirmed by the user). IRR ≈ 1.5–2.2 × IRL, and IRR saturates at ~3700–3900 below ~30 mm. Cell centre (edge 44 mm): IRL 1510, IRR 2774. **The right-eye half was replaced the same day, see "Right eye re-measured" below.**
   - Front pair: a `print_LED` log (`2 led truoc`, 2061 lines). The robot was square to the wall (user confirmed) and moved back in 19 stationary steps with **no known distances**. FR/FL ≈ 0.72 at IRFR 1000–2500 and 0.75–0.78 at 520–870 (old LEDs: ~0.4). IRFL stays linear up to IRFR ~2500 (raw ~3543), enters its knee at raw ~3836, and both eyes read ~3950 at contact.
 - **`adc.c`:**
   - New 17-knot `ir_fl_raw/ref` table (per-step medians) with `IR_FL_SAT` 3840, so FLq clamps at ~3130. IRFL no longer saturates in the squaring band.
-  - The side table (`ir_side_l/r/mm`) doubles as the IRL→IRR table (`IR_L_ToRef`).
+  - The side table (`ir_side_l/r/mm`) doubles as the IRL→IRR table (`IR_L_ToRef`). Since the right-eye re-measurement each eye has its own mm axis, and `IR_L_ToRef` goes through mm (see below).
   - **New side IR → mm** (the planned "IR → mm conversion", side eyes only): `IR_L_MM()`/`IR_R_MM()` (filtered) and `IR_L_RawToMM`/`IR_R_RawToMM` (raw) return the edge-to-wall distance by inverse interpolation. Readings beyond the 100 mm end extrapolate as 1/d² (capped at `IR_SIDE_FAR_MM` 250); readings past the 10 mm end return `IR_SIDE_NEAR_MM` 10.
   - `print_LED` adds `dL:`/`dR:` mm.
 - **Control now uses mm** (`pid.c`, `pid.h`, `solving_maze.c`):
@@ -452,8 +479,20 @@ How it works:
     - A reading at the saturated table end (c ≤ 10 mm) counts as **c = 0**. Clamped at 10 mm, the reflex gave only 75 °/s, which is less than the heading PD's `HEADING_MAX_DPS` 90, and 20–30° dives went through the wall.
     - New `AVOID_RATE_HOLD_MS` 20: the gap-rate filter is held at 0 for the first 20 ms after a wall appears. Otherwise the 80 → 44 mm step was still worth −350 mm/s after 40 ms and caused 3–5 false avoid ticks at every side-wall change.
   - `WALL_SIDE_IR`/`WALL_SIDE_DEG_PER_IR` became `WALL_SIDE_MM` 5 / `WALL_SIDE_DEG_PER_MM` 2 (max 10°).
-  - `WALL_CENTER_L/R_IR` are now 1510/2774 and are kept only for checking `print_LED`.
+  - `WALL_CENTER_L/R_IR` are now 1510/2774 (R 994 since the right-eye re-measurement) and are kept only for checking `print_LED`.
   - The Curve_Test report prints mm.
+- **Right eye re-measured (2026-12-01, later; user: "replace the right LED IRR table, measured 1–14 cm in 0.5 cm steps").** The user re-adjusted the right LED and gave 27 IRR readings, edge-to-wall 10 → 140 mm: 1920 1640 1500 1400 1220 1130 1050 980 910 860 800 760 720 700 650 600 570 540 510 500 460 440 410 400 390 370 360.
+  - `adc.c`: per-eye tables `ir_side_l`/`ir_side_l_mm` (19 points, 10–100 mm, unchanged) and `ir_side_r`/`ir_side_r_mm` (27 points, 10–140 mm), with a `_Static_assert` on each pair's length. `IR_SideMM(ir, mm, n, raw)` is generic; extrapolation (1/d², cap `IR_SIDE_FAR_MM`) starts at each table's far end.
+  - `IR_L_ToRef` (Lq in `print_LED`) can no longer pair the two columns index by index, because the grids differ. It now maps IRL → mm (left table) → IRR at that mm (`IR_SideIRAt`, right table; 1/d² beyond the far end). Its only other users are `IR_L_Filt` in the pause stillness snapshot (relative check) and the Curve_Test IR averages.
+  - The new right eye is much dimmer and no longer saturates in the table: 1920 at 10 mm. At the cell centre (44 mm) it reads ~994, at the 80 mm presence threshold 650.
+  - The table is log-like, not 1/d². Its slope at the centre is ~14 IR/mm, against ~40 on the left, so a 10 % brightness change moves dR by ~6.7 mm at the centre (left ~3.8 mm). The MODE 3 LED centre reference absorbs a constant offset at the centre.
+  - Flat spots, probably measurement noise, kept as given: 75→70 mm only +20 IR, 105→100 mm +10.
+  - **Risk:** with no right wall the eye must read < 650, or it reads as a wall (`WALL_SIDE_PRESENT_MM` 80). The no-wall reading of the new LED is not measured; check `dR` in `print_LED` in an open cell.
+  - Sim (`led2/irmodel.h`: right model = the new table, no-wall base `IRM_BASE_R`, default 300; `IRM_RIGHT_OLD=1` restores the old table):
+    - 13 mazes (MODE 3 + MODE 2): 13/13 complete, 0 errors, 0 contacts other than the back push; identical cell counts, times within ±0.4 % of the previous run.
+    - No-wall base 500 and 600: the same. Base 700 (above 650): maze 50 errors in exploration (`err=5`, false right walls) and MODE 2 is refused.
+    - Right eye ×0.9 / ×1.1 / ×1.2 on mazes 50 and apec2011: all complete. Lateral RMS on straights on maze 50 at ×1.0 / ×0.9 / ×1.1 / ×1.2 is 2.55 / 2.59 / 3.04 / 3.01 mm (old table at ×1.0: 2.52). Maze 50 at ×1.1 grazes in a curve for 81 ms; the old table at ×1.1 grazed there for 19 ms, so this spot was marginal already.
+  - Both builds have 0 warnings. Not run on hardware. A LED centre reference saved in Flash before this change would carry old-table mm; run MODE 3 again.
 - **Left-IR button:** `UI_IR_PRESS_RAW` 3300 and `UI_IR_RELEASE_RAW` 2700 (were 2000/1500). With a left wall at the cell centre IRL is ~1510 (~2600 when 20 mm off), so the old release level would have kept the robot "hand on" in the start cell: no mode selection, and `ST_PREP_WAIT_SAFE` would hit its 20 s error.
 - **Front-wall thresholds, set by the user the same day** (user: "chỉnh lại các ngưỡng"; the values are the user's, no distance table behind them):
   - `WALL_PRESENT_IR` 800 (was 600), `WALL_CENTER_FRONT_IR` 1000 (was 600), `MAZE_FRONT_FAR_IR` 500 (was 120), `MAZE_FRONT_NEAR_IR` 600 (was 400).
@@ -704,6 +743,32 @@ How it works:
     - `hang://`, a pyserial handler whose write blocks 10 s and close 5 s, with reconnect and disconnect clicked meanwhile: max gap 32 ms.
     - A TCP fake robot appearing 5 s late, sending a corrupt block, then a good one, then dropping: max gap 85 ms; the map was drawn and the drop was detected and reconnected.
     - Real COM8 with the robot off: max gap 97 ms, clear "HC-05 không trả lời" message, retries.
+
+**MODE 1 error recovery + periodic back-align (2026-12-01, user: "when an error happens in MODE 1, erase the data of the 5 most recently recorded cells (forget their walls) and keep exploring"; "after 3 turns, press against the wall once to realign if the next cell has a wall"; back push chosen).**
+- **Recovery** (`MAZE_RECOVER_MAX` 3 per run, `MAZE_RECOVER_CELLS` 5, `MAZE_RECOVER_TURN_MIN_DEG` 5; MODE 1 only).
+  - Triggers: `ERR_MOTION_ABORT`, `ERR_MOTION_TIMEOUT` and `ERR_NO_PATH`.
+  - Motion errors: the arbiter's `Try_Recover` clears the latched `FAULT_MOTION_*` and goes to `ST_RUN_DECIDE` with `MRES_RECOVER` instead of ERROR, incrementing `g_robot.recover_count`.
+    - The main thread prints "MODE 1 LOI: … -> khong dung, xoa 5 o ghi gan nhat, do tiep (lan n/3)" and waits for 300 ms of stillness (max 2 s).
+    - The solver then fixes the cell from the distance driven (`Pose_FromMotion`, the same rounding as a pause; an aborted pivot takes its target heading), forgets the walls of the recent cells, and calls `Motion_RecoverHeading`. That function snaps `heading_target` to the nearest 90° grid heading, measured from the origin heading in `heading_grid_ref` (`Motion_SetOrigin`/`Motion_SetOriginISR`). If the gyro is ≥ 5° off, the solver pivots back first (`Pivot_Fix`, not counted as a turn), then runs `Decide`.
+  - `ERR_NO_PATH`: `Decide` forgets the recent cells, re-reads at rest and re-plans once; if there is still no path, it errors as before.
+  - The recent cells are the last 5 **distinct** cells whose walls the solver read: `Rec_Cell` in `Straight_SenseCell` and at rest in `Decide`. Forgetting clears known+wall bits on every edge of those cells, except the outer boundary and the start cell's E wall, then empties the list.
+  - **Limits:**
+    - Only cells recorded in the current run count, so false walls loaded from Flash are not reached.
+    - At rest the robot re-reads the same spot, so a false reading that persists comes back.
+    - A robot wedged against a wall, or lost by a fraction of a cell, cannot be fixed by forgetting walls.
+- **Periodic back-align** (`MAZE_ALIGN_EVERY_TURNS` 3, 0 = off; `MAZE_ALIGN_TURNS_IN_SPEED_RUN` 0).
+  - `turns_since_align` counts chained curves (at acceptance) and in-place 90° pivots. U-turns are not counted.
+  - Once it reaches 3:
+    - in `Straight_Replan`, a cell k with a known front wall becomes the stop cell (no chain);
+    - in `Decide`, with a front wall at rest, the robot does a U-turn (`pv_align`) and then `CMD_REQ_ALIGN_BACK`, even if `MAZE_BACK_ALIGN_ON_UTURN` is 0.
+  - Every back-align, dead ends included, resets the count. It is not used in the MODE 2 fast run; the return home does use it.
+- **Sim** (hsmsim, `flglare1` = front-left glare 1.2 s and `yawkick1` = body rotated 50° mid-arc, both in MODE 1 after MODE 3; old = the firmware before this change):
+  - Yaw kick: old 6/6 error; new 5/6 recover once and finish (at135: 3 attempts, then `ERR_NO_PATH`).
+  - Glare: old 6/6 error; new 2/6 finish. 4/6 use 3 attempts and then error: they are wedged in a pivot after a curve contact, or lost.
+  - `poison` (false walls from Flash): still errors after 1 attempt, as expected.
+  - Regression, 13 mazes MODE 3 + MODE 2: 13/13 complete, 0 errors, 0 contacts other than back pushes. Back pushes 152 → 702 in total. Explore time +34–137 % (e.g. maze 50: 189 → 448 s, apec2011: 284 → 588 s), and the return home is slower too. The fast run is unchanged.
+  - HSM checklist scenarios unchanged.
+- Full build text 147,236 B, 0 warnings; the test-build modules compile cleanly. Not run on hardware. Backup of the sources before this change: scratchpad `backup_pre_recover`.
 
 **Mode Manager + Safety** (`mode_manager.c/.h`, 2026-10-15, user request: "Mode Manager and Safety System, buzzer on PB8, absolutely no `HAL_Delay`, everything as state machines on `HAL_GetTick()`").
 - **Since 2026-11-30 the states below are HSM states** (see "HSM"): `STATE_IDLE` → `ST_IDLE_READY`, `UI_BEEP`/`UI_WINDOW` → `ST_UI_BEEP_COUNT`/`ST_UI_WAIT_WINDOW`/`ST_UI_VALIDATE`, `STATE_START` → `ST_PREP_WAIT_SAFE` (0.5 s safe) + `ST_PREP_ZERO_GYRO`, EXPLORE/MODE2/RETURN → the ACTIVE_RUN states, `GOAL_BEEP` → `ST_RUN_GOAL_BEEP`, PAUSED/RESUME → `ST_PAUSE_SAVE`/`WAIT_FLAT`/`HOLD_3S`/`RESUMING`, ERROR → `ST_ERR_LOG_SAVE`/`ST_ERR_ALARM_BEEP`. Timing inside the ISR is `tick_2ms`; `HAL_GetTick` is only used by main-thread services (buzzer, prints). Modes, beeps, validation rules, save points and the pause rules are unchanged.

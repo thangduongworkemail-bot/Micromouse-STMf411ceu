@@ -164,10 +164,13 @@ volatile float wall_avoid_min_gap = 99.0f;
 float   turn_speed_dps = TURN_SPEED_DPS;      // Tốc độ quay tại chỗ tối đa (Turn_Angle), Gyro_Wall_Test đổi
 uint8_t curve_side_check = 1;              // 1: cua cong kiểm tường phía rẽ (có tường: hủy cua). Curve_Test tắt
 uint8_t wall_center = 1;
+volatile float wall_ctr_l_mm = SIDE_WALL_EDGE_MM;   // Mốc giữa ô theo LED (pid.h LEDCAL_*): MODE 3 đo, MODE 1 / 2 nạp Flash
+volatile float wall_ctr_r_mm = SIDE_WALL_EDGE_MM;
 static float wall_center_e = 0.0f;               // Lệch ngang tương đối đã lọc (dương = lệch trái, xem WALL_CENTER_)
 uint8_t wall_frame_enable = MOTION_HSM;          // Sửa hệ hướng theo vách bên (pid.h WALL_FRAME_*): chỉ bản mê cung
 volatile uint16_t wall_frame_fixes = 0U;
 volatile float wall_frame_last_deg = 0.0f;
+static float heading_grid_ref = 0.0f;     // Hướng lúc đặt gốc: các hướng lưới mê cung = heading_grid_ref + k x 90
 static float wall_gain = 0.0f;                  // Độ nhạy căn tường g (r / độ) đã đo, 0 = chưa đo (xem pid.h)
 static float wall_gain_ir = 0.0f;                // TB 2 mắt trước lúc đo g (g đổi theo khoảng cách)
 static float heading_rate_f = 0.0f;              // Tốc độ quay (gyro) đã lọc cho khâu D (độ/s, dương = trái)
@@ -835,6 +838,17 @@ static void Wall_FrameUpdate(float v, float front)
         }
     }
 }
+void Wall_CenterRef_Set(float l_mm, float r_mm)
+{
+    __disable_irq();
+    wall_ctr_l_mm = l_mm;
+    wall_ctr_r_mm = r_mm;
+    __enable_irq();
+}
+void Wall_CenterRef_Default(void)
+{
+    Wall_CenterRef_Set(SIDE_WALL_EDGE_MM, SIDE_WALL_EDGE_MM);
+}
 static float Wall_CenterOffset(float v, float front)
 {
     const float dl = IR_L_MM(), dr = IR_R_MM();          // Mép thân - vách trái / phải (mm, bảng mắt bên)
@@ -844,8 +858,8 @@ static float Wall_CenterOffset(float v, float front)
         wall_center_e = 0.0f;
         return 0.0f;
     }
-    float el = has_l ? (SIDE_WALL_EDGE_MM - dl) / SIDE_EYE_WALL_MM : 0.0f;    // Lệch trái theo tường trái
-    float er = has_r ? (dr - SIDE_WALL_EDGE_MM) / SIDE_EYE_WALL_MM : 0.0f;    // Lệch trái theo tường phải
+    float el = has_l ? (wall_ctr_l_mm - dl) / SIDE_EYE_WALL_MM : 0.0f;       // Lệch trái theo tường trái (mốc LED)
+    float er = has_r ? (dr - wall_ctr_r_mm) / SIDE_EYE_WALL_MM : 0.0f;       // Lệch trái theo tường phải
     float e  = (has_l && has_r) ? 0.5f * (el + er) : el + er;
     wall_center_e += (CONTROL_DT / (WALL_CENTER_TAU_S + CONTROL_DT)) * (e - wall_center_e);
     float k_v = fminf(v / WALL_CENTER_FULL_MMS, 1.0f);   // Chậm thì lái ít (đứng yên: 0)
@@ -1859,6 +1873,7 @@ void Motion_SetOrigin(void)
 {
     Motor_SetSpeed(0.0f, 0.0f);
     heading_target = Robot_Heading();
+    heading_grid_ref = heading_target;
     odo_x_mm = 0.0f;
     odo_y_mm = 0.0f;
     heading_set = 1;
@@ -2385,9 +2400,25 @@ void Motion_BrakeHold(void)
 void Motion_SetOriginISR(void)
 {
     heading_target = Robot_Heading();
+    heading_grid_ref = heading_target;
     odo_x_mm = 0.0f;
     odo_y_mm = 0.0f;
     heading_set = 1;
+}
+float Motion_RecoverHeading(float min_deg)
+{
+    float d = 0.0f;
+    __disable_irq();
+    const float g = heading_grid_ref + 90.0f * roundf((heading_target - heading_grid_ref) / 90.0f);
+    const float h = Robot_Heading();
+    if (fabsf(g - h) < min_deg) {
+        heading_target = g;
+    } else {
+        heading_target = h;                       // Lệnh quay tại chỗ cộng d vào: quay xong hướng đích = g
+        d = g - h;
+    }
+    __enable_irq();
+    return d;
 }
 // ST_STRAIGHT_CRUISE từ ST_RUN_DECIDE. Trả giới hạn thời gian (ms) như Straight_Prepare
 uint32_t Motion_LoadStraight(float dist_mm, float speed_mms, float slow_mm, float slow_v)

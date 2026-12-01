@@ -162,6 +162,8 @@ enum {
 #define MRES_NO_WALL             6U           /* Lùi không chạm tường sau (pid.c -> bộ phân xử) */
 #define MRES_WALL_FAIL           7U           /* Chạm tường sau nhưng không áp phẳng được (pid.c -> bộ phân xử) */
 #define MRES_ABORT               8U           /* Lệch hướng quá MOTION_ABORT_DEG (pid.c -> FAULT_MOTION_ABORT) */
+#define MRES_RECOVER             9U           /* MODE 1: lỗi chuyển động được gỡ (không báo lỗi): chốt ô, xóa tường 5 ô ghi
+                                                 gần nhất, dò tiếp (solving_maze.h MAZE_RECOVER_*) */
 
 /* ===== MÃ LỖI (err_code, in ở ST_ERR_LOG_SAVE) ===== */
 #define ERR_NONE                 0U
@@ -243,6 +245,9 @@ typedef struct {
     volatile uint32_t     pause_faults;        /* Lỗi an toàn đã đẩy xe sang PAUSED */
     volatile uint32_t     leaf_timeout_ticks;  /* Giới hạn thời gian của trạng thái con hiện tại (0 = không) */
     volatile uint32_t     transitions;         /* Đếm số lần chuyển trạng thái */
+    volatile uint8_t      recover_count;       /* Số lần đã gỡ lỗi trong lượt này (MODE 1, MAZE_RECOVER_MAX). Bộ phân xử tăng
+                                                  (lỗi chuyển động), bộ giải tăng (không còn đường, lúc xe đứng); main xóa
+                                                  lúc bắt đầu lượt */
 } RobotContext_t;
 
 extern RobotContext_t g_robot;

@@ -58,6 +58,11 @@ static uint8_t  curve_chained    = 0U;             /* Cua hiện tại nối t�
 static uint8_t  back_ok          = 0U;             /* Lùi ép tường sau thành công (tới BACK_FWD) */
 static uint32_t still_ticks      = 0U;             /* ST_PAUSE_HOLD_3S: chu kỳ đứng yên liên tục */
 static uint32_t prep_ok_ticks    = 0U;             /* ST_PREP_WAIT_SAFE: chu kỳ an toàn liên tục */
+/* MỐC LED GIỮA Ô (pid.h LEDCAL_*): MODE 3, ST_PREP_ZERO_GYRO (xe đứng yên giữa ô xuất phát 0.5 s) cộng dồn trong ngắt,
+ * main đọc ở lần vào ST_RUN_DECIDE ngay sau (ngắt đã thôi cộng) */
+static float    ledcal_sum_l = 0.0f, ledcal_sum_r = 0.0f;
+static uint32_t ledcal_raw_l = 0U, ledcal_raw_r = 0U;
+static uint16_t ledcal_n = 0U;
 static uint8_t  boot_imu_done    = 0U;             /* Main đã chạy MPU6500_Setup (FAULT_HW_IMU có nghĩa) */
 
 void Robot_SetCmd(uint32_t cmd)
@@ -205,6 +210,14 @@ static void Sensors_And_Faults_Update_ISR(void)
             prep_ok_ticks = 0U;
         }
     }
+    /* MODE 3: mốc LED giữa ô = trung bình mắt bên lúc đứng yên giữa ô xuất phát (cùng lúc đo lại gyro) */
+    if ((st == ST_PREP_ZERO_GYRO) && (g_robot.run_mode == (uint8_t)MODE_3) && (ledcal_n < 0xFFFFU)) {
+        ledcal_sum_l += IR_L_MM();
+        ledcal_sum_r += IR_R_MM();
+        ledcal_raw_l += adc_value[1];
+        ledcal_raw_r += adc_value[2];
+        ledcal_n++;
+    }
     /* Zero gyro Z không chặn (tích lũy mẫu trong ngắt) */
     if ((st == ST_PREP_ZERO_GYRO) || (st == ST_ALIGN_BACK_ZERO)) {
         const uint8_t r = Gyro_Zero_ISR_Step(g_robot.tick_2ms);
@@ -221,6 +234,23 @@ static void To_Decide(uint8_t mres)
 {
     g_robot.last_motion_result = mres;
     HSM_Transition(ST_RUN_DECIDE);
+}
+/* MODE 1: lỗi chuyển động không về ERROR mà về ST_RUN_DECIDE (MRES_RECOVER): bộ giải chốt ô, xóa tường 5 ô ghi gần nhất,
+ * dò tiếp (solving_maze.h MAZE_RECOVER_*). Hết lượt gỡ / mode khác: false -> báo lỗi như cũ */
+static volatile uint8_t recover_err = 0U;          /* Lỗi vừa gỡ (main in ra) */
+static bool Try_Recover(uint8_t err)
+{
+    bool ok = false;
+    if ((g_robot.run_mode == (uint8_t)MODE_1) && (g_robot.recover_count < MAZE_RECOVER_MAX)) {
+        g_robot.recover_count++;
+        recover_err = err;
+        g_robot.fault_flags &= ~(FAULT_MOTION_TIMEOUT | FAULT_MOTION_ABORT);
+        g_robot.cmd_flags = 0U;                    /* Hủy lệnh đang chờ của đoạn hỏng */
+        g_robot.last_motion_result = MRES_RECOVER;
+        HSM_Transition(ST_RUN_DECIDE);
+        ok = true;
+    }
+    return ok;
 }
 static void To_Error(uint8_t err)
 {
@@ -267,7 +297,9 @@ static void Robot_DecideNextState(void)
                 return;
             }
             if ((flt & FAULT_MOTION_ABORT) != 0U) {
-                To_Error(ERR_MOTION_ABORT);
+                if (!Try_Recover(ERR_MOTION_ABORT)) {
+                    To_Error(ERR_MOTION_ABORT);
+                }
                 return;
             }
         }
@@ -286,7 +318,9 @@ static void Robot_DecideNextState(void)
         ((sg == HSM_SG_OF(ST_PIVOT_TURN_90)) && (t_grp >= HSM_PIVOT_TIMEOUT_TICKS)) ||
         ((sg == HSM_SG_OF(ST_STRAIGHT_CRUISE)) && (g_robot.leaf_timeout_ticks != 0U) && (t_leaf >= g_robot.leaf_timeout_ticks))) {
         g_robot.fault_flags |= FAULT_MOTION_TIMEOUT;
-        To_Error(ERR_MOTION_TIMEOUT);
+        if (!Try_Recover(ERR_MOTION_TIMEOUT)) {
+            To_Error(ERR_MOTION_TIMEOUT);
+        }
         return;
     }
     if ((sg == HSM_SG_OF(ST_ALIGN_FRONT_WALL)) && (t_grp >= HSM_ALIGN_TIMEOUT_TICKS)) {
@@ -349,6 +383,9 @@ static void Robot_DecideNextState(void)
     case ST_PREP_WAIT_SAFE:
         if (prep_ok_ticks >= HSM_PREP_SAFE_TICKS) {
             Gyro_Zero_ISR_Begin(g_robot.tick_2ms);
+            ledcal_sum_l = ledcal_sum_r = 0.0f;    /* Mốc LED (MODE 3) đo lại từ đầu */
+            ledcal_raw_l = ledcal_raw_r = 0U;
+            ledcal_n = 0U;
             HSM_Transition(ST_PREP_ZERO_GYRO);
         }
         break;
@@ -660,6 +697,9 @@ static uint8_t  ui_beeps_played = 0U;              /* Số tiếng đếm đã k
 static bool     main_step_sent  = false;           /* Đã báo CMD_MAIN_STEP_DONE / CMD_UI_VALID cho lá hiện tại */
 static uint32_t wait_report_t   = 0U;              /* Mốc in lý do chờ (ST_PREP_WAIT_SAFE) */
 static bool     run_active      = false;           /* Đang có lượt chạy (lỗi thì lưu Flash) */
+static bool     recover_wait    = false;           /* MRES_RECOVER: chờ xe đứng yên rồi mới cho bộ giải quyết định */
+static uint32_t recover_t0      = 0U;
+static uint32_t recover_still_t0 = 0U;
 
 static void Main_Print(const char *s)
 {
@@ -898,17 +938,44 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
         if (entered) {
             if (prev == ST_PREP_ZERO_GYRO) {       /* Lượt mới: nạp map / xóa map theo mode, rồi quyết định */
                 run_active = true;
+                g_robot.recover_count = 0U;
+                if (g_robot.run_mode == (uint8_t)MODE_3) {   /* Mốc LED giữa ô đo lúc đứng yên (trước khi lưu map mới) */
+                    const float n = (ledcal_n > 0U) ? (float)ledcal_n : 1.0f;
+                    MM_LedCal_FromStart(ledcal_sum_l / n, ledcal_sum_r / n, (uint16_t)((float)ledcal_raw_l / n),
+                                        (uint16_t)((float)ledcal_raw_r / n), ledcal_n);
+                }
                 if (MM_Mode_Start(g_robot.run_mode) == 0U) {
                     Robot_RequestError(ERR_NO_PATH);
                     break;
                 }
             } else if (prev == ST_PAUSE_RESUMING) {
                 Maze_OnResume();
+            } else if (g_robot.last_motion_result == MRES_RECOVER) {
+                /* MODE 1 lỗi chuyển động: xe đang phanh, chờ đứng yên rồi bộ giải chốt ô / xóa 5 ô / dò tiếp */
+                snprintf(hsm_msg, sizeof(hsm_msg), "MODE 1 LOI: %s -> khong dung, xoa 5 o ghi gan nhat, do tiep (lan %u/%u)\r\n",
+                         Err_Name(recover_err), (unsigned)g_robot.recover_count, (unsigned)MAZE_RECOVER_MAX);
+                Main_Print(hsm_msg);
+                recover_wait = true;
+                recover_t0 = now;
+                recover_still_t0 = now;
+                break;
             } else {
                 /* Lệnh trước vừa xong */
             }
+            recover_wait = false;
             g_robot.mission_phase = (uint8_t)Maze_GetPhase();
             Maze_OnEnterDecide(g_robot.last_motion_result);
+        } else if (recover_wait) {
+            if (!Robot_IsStill()) {
+                recover_still_t0 = now;
+            }
+            if (((now - recover_still_t0) >= 300U) || ((now - recover_t0) >= 2000U)) {
+                recover_wait = false;
+                g_robot.mission_phase = (uint8_t)Maze_GetPhase();
+                Maze_OnEnterDecide(MRES_RECOVER);
+            }
+        } else {
+            /* Chờ bộ phân xử nhận lệnh */
         }
         break;
     case ST_RUN_CHECKPOINT:

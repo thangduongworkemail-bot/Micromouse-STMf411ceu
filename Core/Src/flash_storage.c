@@ -21,6 +21,8 @@
 #define NO_SLOT         0xFFFFFFFFUL
 
 _Static_assert((sizeof(FlashMapData) % 4U) == 0U, "FlashMapData phai la boi so 4 byte (ghi theo word)");
+_Static_assert(offsetof(FlashMapData, led_ctr_l_x10) == (FLASH_MAP_V1_BYTES - 4U),
+               "Phan dau FlashMapData v2 phai trung bo cuc v1 (doc ban ghi cu)");
 
 /* Đọc Flash như bộ nhớ thường (mô phỏng trên máy tính thay macro này) */
 #ifndef FLASH_MAP_PTR
@@ -61,6 +63,37 @@ static bool Rec_Valid(const FlashMapData *r)
 {
     return (r->magic_word == FLASH_MAP_MAGIC) && (r->version == FLASH_MAP_VERSION) && (r->record_size == REC_BYTES) &&
            (r->checksum == Crc32((const uint8_t *)r, (uint32_t)offsetof(FlashMapData, checksum)));
+}
+/* Bản ghi v1 (280 byte, bố cục trùng v2 tới hết 'reserved', checksum ở byte 276) */
+static bool Rec_ValidV1(const uint8_t *p)
+{
+    FlashMapData h;
+    uint32_t crc;
+    memcpy(&h, p, (uint32_t)offsetof(FlashMapData, led_ctr_l_x10));
+    memcpy(&crc, p + (FLASH_MAP_V1_BYTES - 4U), 4U);
+    return (h.magic_word == FLASH_MAP_MAGIC) && (h.version == 1U) && (h.record_size == FLASH_MAP_V1_BYTES) &&
+           (crc == Crc32(p, FLASH_MAP_V1_BYTES - 4U));
+}
+/* Bản v1 hợp lệ mới nhất (lưới ô 280 byte). true: đã chép sang out (phần v2 = 0, không có mốc LED) */
+static bool Load_V1(FlashMapData *out)
+{
+    static uint8_t buf[FLASH_MAP_V1_BYTES];
+    const uint32_t slots = FLASH_MAP_BYTES / FLASH_MAP_V1_BYTES;
+    uint32_t i = 0U;
+    while ((i < slots) && (Word_At((uint32_t)FLASH_MAP_ADDR + (i * FLASH_MAP_V1_BYTES)) != BLANK_WORD)) {
+        i++;
+    }
+    while (i > 0U) {
+        i--;
+        memcpy(buf, FLASH_MAP_PTR((uint32_t)FLASH_MAP_ADDR + (i * FLASH_MAP_V1_BYTES)), FLASH_MAP_V1_BYTES);
+        if (Rec_ValidV1(buf)) {
+            memset(out, 0, REC_BYTES);
+            memcpy(out, buf, (uint32_t)offsetof(FlashMapData, led_ctr_l_x10));
+            out->flags = (uint8_t)(out->flags & (uint8_t)~FLASH_MAP_LEDCAL);
+            return true;
+        }
+    }
+    return false;
 }
 /* Quét sector: ô trống đầu tiên (*next_free, SLOT_COUNT nếu đầy) + ô chứa bản hợp lệ mới nhất (*latest, NO_SLOT nếu
  * không có). Bản ghi nối tiếp với sequence tăng dần -> bản mới nhất là ô hợp lệ cuối cùng trước ô trống: dò ngược từ
@@ -122,7 +155,8 @@ FlashResult Flash_LoadMap(FlashMapData *out)
     uint32_t next_free;
     Scan(&latest, &seq, &next_free);
     if (latest == NO_SLOT) {
-        return FLASH_EMPTY;
+        /* Chưa có bản v2: thử bản v1 (firmware trước 01/12/2026). out->version = 1 để người gọi biết */
+        return Load_V1(out) ? FLASH_OK : FLASH_EMPTY;
     }
     memcpy(out, FLASH_MAP_PTR(Slot_Addr(latest)), REC_BYTES);
     return FLASH_OK;
@@ -137,6 +171,9 @@ FlashResult Flash_SaveMap(FlashMapData *rec)
     const uint32_t *src = (const uint32_t *)(const void *)rec;
 
     Scan(&latest, &seq, &slot);
+    /* Sector còn dữ liệu nhưng không có bản v2 nào (bản v1 / rác): lưới ô 288 byte lệch với dữ liệu cũ, word đầu 1 ô có
+     * thể rơi vào byte bản đồ 0xFFFFFFFF -> Scan tưởng ô trống. Xóa sector trước (bản đồ đang ghi giữ trong bản ghi mới) */
+    const bool migrate = (latest == NO_SLOT) && (Word_At(Slot_Addr(0U)) != BLANK_WORD);
     rec->magic_word  = FLASH_MAP_MAGIC;
     rec->version     = FLASH_MAP_VERSION;
     rec->record_size = (uint16_t)REC_BYTES;
@@ -150,8 +187,8 @@ FlashResult Flash_SaveMap(FlashMapData *rec)
 
     HAL_FLASH_Unlock();                         /* 1. Mở khóa */
     Flash_ClearErrors();
-    if ((FLASH_ERASE_EVERY_SAVE != 0) || (slot >= SLOT_COUNT)) {
-        res = Erase_Sector();                   /* 2. Xóa sector 7 (đầy, hoặc chọn xóa mỗi lần) */
+    if ((FLASH_ERASE_EVERY_SAVE != 0) || (slot >= SLOT_COUNT) || migrate) {
+        res = Erase_Sector();                   /* 2. Xóa sector 7 (đầy, chuyển v1 -> v2, hoặc chọn xóa mỗi lần) */
         slot = 0U;
     }
     for (uint32_t k = 0U; (k < REC_WORDS) && (res == FLASH_OK); k++) {   /* 3. Ghi từng word */

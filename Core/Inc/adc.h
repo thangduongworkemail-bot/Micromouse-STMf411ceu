@@ -31,13 +31,14 @@ void ADC_IR_EmittersOn(void);             // Bật LED phát hồng ngoại
 #define IR_FL_SAT             3840        // IRFL từ mức này trở lên coi là bão hòa
 uint16_t IR_FL_ToRef(uint16_t fl_raw);    // Quy đổi 1 giá trị IRFL thô về thang IRFR
 
-// ===== 2 MẮT BÊN (đo lại 01/12/2026 sau khi đổi LED) =====
-// Tường bên song song với xe, khoảng cách từ MÉP THÂN xe tới tường 10..100 mm (bước 5 mm). Mắt phải sáng hơn ~2 lần
-// (IRR/IRL 1.5-2.2) và bão hòa ~3700-3900 khi mép thân < ~30 mm. Xe giữa ô (mép thân cách tường 44 mm): IRL ~1510,
-// IRR ~2774. IRR làm CHUẨN, IRL quy đổi về thang IRR theo cùng bảng (Lq của print_LED)
-uint16_t IR_L_ToRef(uint16_t l_raw);      // Quy đổi 1 giá trị IRL thô về thang IRR
+// ===== 2 MẮT BÊN (LED mới 01/12/2026) =====
+// Tường bên song song với xe, khoảng cách từ MÉP THÂN xe tới tường; mỗi mắt 1 bảng (adc.c). Trái IRL: 10..100 mm bước 5,
+// bão hòa ~3850 ở 10 mm. Phải IRR (đo lại lần 2 cùng ngày): 10..140 mm bước 5, 1920 ở 10 mm, không bão hòa. Xe giữa ô
+// (mép thân cách tường 44 mm): IRL ~1510, IRR ~994. IRR làm CHUẨN: Lq của print_LED = IRR ở cùng khoảng cách với IRL
+uint16_t IR_L_ToRef(uint16_t l_raw);      // Quy đổi 1 giá trị IRL thô về thang IRR (qua mm)
 // Khoảng cách MÉP THÂN - tường bên (mm) theo bảng: điều khiển (cân giữa ô, né tường, có / không có vách) dùng số này.
-// Ngoài bảng (> 100 mm) chỉ là ước lượng "xa" theo 1/d^2, kẹp IR_SIDE_FAR_MM; gần hơn 10 mm trả IR_SIDE_NEAR_MM
+// Ngoài bảng (trái > 100, phải > 140 mm) chỉ là ước lượng "xa" theo 1/d^2, kẹp IR_SIDE_FAR_MM; gần hơn 10 mm trả
+// IR_SIDE_NEAR_MM
 #define IR_SIDE_NEAR_MM       10.0f
 #define IR_SIDE_FAR_MM        250.0f
 float IR_L_RawToMM(uint16_t raw);         // 1 giá trị IRL thô -> mm

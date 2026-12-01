@@ -32,7 +32,11 @@
 #endif
 #define FLASH_MAP_BYTES           (128UL * 1024UL)
 #define FLASH_MAP_MAGIC           0xA5A5B6B6UL  /* Có bản đồ hợp lệ (Flash trống đọc ra 0xFFFFFFFF) */
-#define FLASH_MAP_VERSION         1U            /* Đổi cấu trúc FlashMapData thì tăng -> bản cũ bị bỏ qua */
+#define FLASH_MAP_VERSION         2U            /* Đổi cấu trúc FlashMapData thì tăng. 2 (01/12/2026): thêm mốc LED giữa ô.
+                                                   Bản ghi v1 (280 byte) vẫn ĐỌC được (Flash_LoadMap, không có mốc LED); lần
+                                                   GHI đầu tiên lên sector còn dữ liệu v1 thì xóa sector rồi ghi v2 (bản đồ
+                                                   hiện tại nằm trong bản ghi mới, chỉ mất lịch sử v1) */
+#define FLASH_MAP_V1_BYTES        280U          /* Kích thước bản ghi v1 (đến hết 'reserved' + checksum) */
 #ifndef FLASH_ERASE_EVERY_SAVE
 #define FLASH_ERASE_EVERY_SAVE    0             /* 1: xóa sector trước mỗi lần ghi (chậm, mòn Flash nhanh hơn) */
 #endif
@@ -47,6 +51,7 @@
 /* Cờ (FlashMapData.flags), tính lúc lưu */
 #define FLASH_MAP_HAS_PATH        0x01U         /* Đã có đường xuất phát -> đích chỉ qua cạnh đã biết (chạy MODE 2 được) */
 #define FLASH_MAP_EXPLORED        0x02U         /* Đường đó đã chắc chắn ngắn nhất (dò xong) */
+#define FLASH_MAP_LEDCAL          0x04U         /* led_ctr_* hợp lệ: mốc LED giữa ô đo lúc bắt đầu MODE 3 (01/12/2026) */
 
 /* Bản ghi lưu trong Flash. Kích thước bội số 4 (ghi theo word 32 bit) */
 typedef struct
@@ -64,6 +69,12 @@ typedef struct
     uint8_t  reason;                            /* FLASH_SAVE_* */
     uint8_t  flags;                             /* FLASH_MAP_* */
     uint8_t  reserved;
+    /* v2 (01/12/2026): MỐC LED GIỮA Ô, đo lúc bắt đầu MODE 3 ở ô xuất phát (2 bên có vách), chỉ MODE 3 đổi. MODE 1 / 2
+     * dùng lại (mode_manager.c MM_LedCal_*). Hợp lệ khi flags có FLASH_MAP_LEDCAL */
+    int16_t  led_ctr_l_x10;                     /* Mép thân trái - vách khi xe ở giữa ô (mm x 10, theo mắt bên trái) */
+    int16_t  led_ctr_r_x10;                     /* Mép thân phải - vách (mm x 10) */
+    uint16_t led_raw_l;                         /* IR trái / phải thô trung bình lúc đo (để đối chiếu print_LED) */
+    uint16_t led_raw_r;
     uint32_t checksum;                          /* CRC32 của mọi byte phía trước (phát hiện ghi dở / hỏng) */
 } FlashMapData;
 

@@ -40,9 +40,10 @@
 
 /* ===== TỐC ĐỘ / VÒNG KHÁM PHÁ ===== */
 #ifndef MAZE_SEARCH_SPEED_MMS
-#define MAZE_SEARCH_SPEED_MMS     800.0f     /* Tốc độ khi khám phá (người dùng 01/12/2026: 0.8 m/s; trước 500). Chỉ đạt trên
-                                                các ô đã biết tường trước; ô chưa biết chạy ở tốc độ vào cua của hồ sơ
-                                                MPROF_SEARCH (480 mm/s, pid.h) */
+#define MAZE_SEARCH_SPEED_MMS     400.0f     /* Tốc độ khi khám phá (người dùng 01/12/2026: 0.4 m/s; cùng ngày trước đó 0.8,
+                                                trước nữa 500). Ô đã biết chạy 400; ô có thể phải rẽ (tường trước chưa biết)
+                                                chạy ở tốc độ vào cua của hồ sơ MPROF_SEARCH (339 mm/s, giữa cung 243;
+                                                pid.h MP_SEARCH_*) */
 #endif
 #ifndef MAZE_RUN_SPEED_MMS
 #define MAZE_RUN_SPEED_MMS        2000.0f    /* Tốc độ chạy nhanh tới đích (người dùng 01/12/2026: 2 m/s; trước 1000). Hồ sơ
@@ -54,8 +55,8 @@
 #define MAZE_MAX_ROUNDS           3U         /* Số vòng khám phá tối đa (đi tâm + về) trước khi chạy nhanh */
 #endif
 #ifndef MAZE_RETURN_SPEED_MMS
-#define MAZE_RETURN_SPEED_MMS     MAZE_SEARCH_SPEED_MMS   /* Tốc độ quay về ô xuất phát sau khi chạy nhanh (01/12/2026:
-                                                bằng tốc độ dò map 0.8 m/s, hồ sơ MPROF_SEARCH; trước 400) */
+#define MAZE_RETURN_SPEED_MMS     MAZE_SEARCH_SPEED_MMS   /* Tốc độ quay về ô xuất phát sau khi chạy nhanh: bằng tốc độ
+                                                dò map (0.4 m/s từ 01/12/2026), hồ sơ MPROF_SEARCH */
 #endif
 #ifndef MAZE_STOP_SHORT_MM
 #define MAZE_STOP_SHORT_MM        10.0f      /* Đoạn thẳng DỪNG ở ô có tường trước đã biết (ngõ cụt / quay đầu / không kịp cua):
@@ -114,6 +115,31 @@
 #endif
 #ifndef MAZE_FRONT_NEAR_IR
 #define MAZE_FRONT_NEAR_IR        700.0f     /* TB 2 mắt trước lúc đứng ở tâm ô: trên mức này = có tường trước */
+#endif
+/* GỠ LỖI Ở MODE 1 (01/12/2026, người dùng: "khi lỗi ... xóa dữ liệu 5 ô đã ghi gần nhất, quên tường 5 ô đó, dò tiếp").
+ * Lỗi lệch hướng > 30 độ / quá giờ chuyển động / không còn đường trong MODE 1 không về ERROR nữa: xe phanh, chốt ô theo
+ * quãng đã đi (như tạm dừng), xóa mọi tường đã ghi của MAZE_RECOVER_CELLS ô ghi gần nhất (trừ biên ngoài và tường Đông ô
+ * xuất phát), quay lại đúng hướng lưới nếu lệch, rồi quyết định lại. Tối đa MAZE_RECOVER_MAX lần mỗi lượt, quá thì báo lỗi
+ * như cũ. MODE 2 / 3 không đổi */
+#ifndef MAZE_RECOVER_MAX
+#define MAZE_RECOVER_MAX          3U
+#endif
+#ifndef MAZE_RECOVER_CELLS
+#define MAZE_RECOVER_CELLS        5U         /* Số ô ghi gần nhất bị xóa (ô ghi = ô vừa đọc tường lúc chạy / đứng) */
+#endif
+#ifndef MAZE_RECOVER_TURN_MIN_DEG
+#define MAZE_RECOVER_TURN_MIN_DEG 5.0f       /* Sau lỗi lệch hướng hơn mức này so với hướng lưới thì quay tại chỗ lại trước */
+#endif
+/* LÙI ÉP TƯỜNG SAU ĐỊNH KỲ (01/12/2026, người dùng: "khi cua 3 lần thì tự áp tường căn lại một lần nếu có tường ở ô tiếp
+ * theo"). Đếm mọi lần rẽ 90 độ (cua cong nối + quay 90 tại chỗ; quay đầu không tính). Đủ MAZE_ALIGN_EVERY_TURNS lần: ô kế
+ * tiếp trên đường có tường trước đã biết -> dừng ở tâm ô đó (không cua), quay đầu, lùi ép đuôi vào tường (Back_Align: sửa
+ * hướng gyro + vị trí dọc trong ô), rồi quyết định tiếp. Ô không có tường trước: đi tiếp, chờ ô có tường. Mọi lần lùi ép
+ * (kể cả ở ngõ cụt) đếm lại từ 0. 0 = tắt */
+#ifndef MAZE_ALIGN_EVERY_TURNS
+#define MAZE_ALIGN_EVERY_TURNS    3U
+#endif
+#ifndef MAZE_ALIGN_TURNS_IN_SPEED_RUN
+#define MAZE_ALIGN_TURNS_IN_SPEED_RUN 0     /* 0: không dừng căn khi chạy nhanh tới đích (MODE 2, 2 m/s); về nhà vẫn căn */
 #endif
 #ifndef MAZE_ALIGN_ON_FRONT_WALL
 #define MAZE_ALIGN_ON_FRONT_WALL  0          /* 1: khi xe vào ngõ cụt (U-turn) có tường trước thì Wall_Align (sửa hướng gyro + khoảng

@@ -19,7 +19,7 @@
       Check_Robot_Picked_Up trong ngắt TIM9) và lưu bản đồ Flash sector 7 (flash_storage.c).
    0: 3 file đó dịch thành rỗng; main.c không gọi ModeManager_* / Check_Robot_Picked_Up. Header (.h) vẫn giữ: pid.c dùng
       BUZZER_* / UI_IR_* của mode_manager.h. Bật lại: đặt 1 + bỏ chú thích ModeManager_Init / Update trong main.c */
-#define APP_MAZE          0
+#define APP_MAZE          1
 
 /* 1: các bài test của động cơ CŨ (700 đếm / vòng), đã có bài mới thay:
       PID_Test + print_SpeedPID (thay bằng motor_char bài 5), Smooth_Turn_Test (thay bằng Curve_Test),

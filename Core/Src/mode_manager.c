@@ -23,7 +23,13 @@
 #define COUNT_OF(a)         (sizeof(a) / sizeof((a)[0]))
 
 static char         mm_msg[128];                   /* Bộ đệm in UART của module này */
-static FlashMapData mm_rec;                        /* Bản ghi Flash (static: 280 byte, không để trên stack) */
+static FlashMapData mm_rec;                        /* Bản ghi Flash (static: 288 byte, không để trên stack) */
+/* Mốc LED giữa ô đang dùng (pid.h LEDCAL_*): MODE 3 đo, mọi lần MM_Save_Map ghi kèm, MODE 1 / 2 / bật nguồn nạp lại */
+static struct {
+    uint8_t  valid;
+    int16_t  l_x10, r_x10;                         /* mm x 10 */
+    uint16_t raw_l, raw_r;
+} mm_ledcal;
 
 void MM_Print(const char *s)
 {
@@ -137,6 +143,7 @@ const char *MM_Mode_Validate(uint8_t count)
         err = "map do, chua co duong toi dich (che 1 lan = do tiep)";
     } else {
         err = NULL;
+        MM_LedCal_FromRecord();                    /* MODE 1 / 2: mốc LED giữa ô của lần MODE 3 trước (không đo lại) */
     }
     return err;
 }
@@ -160,8 +167,13 @@ void MM_Save_Map(uint8_t reason)
     mm_rec.phase        = (uint8_t)Maze_GetPhase();
     mm_rec.rounds       = st->rounds;
     mm_rec.reason       = reason;
-    mm_rec.flags        = (uint8_t)((Maze_HasPath() ? FLASH_MAP_HAS_PATH : 0U) | (Maze_IsExplored() ? FLASH_MAP_EXPLORED : 0U));
+    mm_rec.flags        = (uint8_t)((Maze_HasPath() ? FLASH_MAP_HAS_PATH : 0U) | (Maze_IsExplored() ? FLASH_MAP_EXPLORED : 0U) |
+                                    ((mm_ledcal.valid != 0U) ? FLASH_MAP_LEDCAL : 0U));
     mm_rec.reserved     = 0U;
+    mm_rec.led_ctr_l_x10 = (mm_ledcal.valid != 0U) ? mm_ledcal.l_x10 : 0;   /* Mốc LED: giữ nguyên qua mọi lần lưu */
+    mm_rec.led_ctr_r_x10 = (mm_ledcal.valid != 0U) ? mm_ledcal.r_x10 : 0;
+    mm_rec.led_raw_l     = (mm_ledcal.valid != 0U) ? mm_ledcal.raw_l : 0U;
+    mm_rec.led_raw_r     = (mm_ledcal.valid != 0U) ? mm_ledcal.raw_r : 0U;
     r = Flash_SaveMap(&mm_rec);
     snprintf(mm_msg, sizeof(mm_msg), "LUU FLASH (%s) lan #%lu: o (%u,%u) huong %s, %s%s -> %s\r\n",
              (reason < 5U) ? why[reason] : "?", (unsigned long)mm_rec.sequence, (unsigned)x, (unsigned)y, MM_DirName(h),
@@ -169,6 +181,62 @@ void MM_Save_Map(uint8_t reason)
              ((mm_rec.flags & FLASH_MAP_EXPLORED) != 0U) ? " (do xong)" : "", Flash_ResultName(r));
     MM_Print(mm_msg);
 }
+/* ----- MỐC LED GIỮA Ô (pid.h LEDCAL_*) ----- */
+static void LedCal_Apply(void)
+{
+    if (mm_ledcal.valid != 0U) {
+        Wall_CenterRef_Set(0.1f * (float)mm_ledcal.l_x10, 0.1f * (float)mm_ledcal.r_x10);
+    } else {
+        Wall_CenterRef_Default();
+    }
+}
+static void LedCal_PrintActive(const char *src)
+{
+    if (mm_ledcal.valid != 0U) {
+        snprintf(mm_msg, sizeof(mm_msg), "LED CAL (%s): moc giua o trai %.1f mm (IR %u), phai %.1f mm (IR %u)\r\n", src,
+                 (double)(0.1f * (float)mm_ledcal.l_x10), (unsigned)mm_ledcal.raw_l,
+                 (double)(0.1f * (float)mm_ledcal.r_x10), (unsigned)mm_ledcal.raw_r);
+    } else {
+        snprintf(mm_msg, sizeof(mm_msg), "LED CAL (%s): chua co moc -> dung mac dinh %.0f mm (che 3 lan = MODE 3 de do)\r\n",
+                 src, (double)SIDE_WALL_EDGE_MM);
+    }
+    MM_Print(mm_msg);
+}
+/* MODE 3, xe vừa đứng yên 0.5 s giữa ô xuất phát: trung bình mép thân - vách 2 bên (mm) + IR thô, n mẫu 2 ms */
+void MM_LedCal_FromStart(float l_mm, float r_mm, uint16_t raw_l, uint16_t raw_r, uint16_t n)
+{
+    const bool ok = (n >= LEDCAL_MIN_SAMPLES) &&
+                    (l_mm >= LEDCAL_MIN_MM) && (l_mm <= LEDCAL_MAX_MM) &&
+                    (r_mm >= LEDCAL_MIN_MM) && (r_mm <= LEDCAL_MAX_MM) &&
+                    (fabsf(l_mm + r_mm - 2.0f * SIDE_WALL_EDGE_MM) <= LEDCAL_SUM_TOL_MM);
+    if (ok) {
+        mm_ledcal.valid = 1U;
+        mm_ledcal.l_x10 = (int16_t)(l_mm * 10.0f + 0.5f);
+        mm_ledcal.r_x10 = (int16_t)(r_mm * 10.0f + 0.5f);
+        mm_ledcal.raw_l = raw_l;
+        mm_ledcal.raw_r = raw_r;
+        LedCal_Apply();
+        LedCal_PrintActive("MODE 3 do moi, luu Flash cung ban do");
+    } else {
+        snprintf(mm_msg, sizeof(mm_msg), "LED CAL MODE 3 KHONG HOP LE: trai %.1f phai %.1f mm (%u mau). Can vach 2 ben, "
+                 "xe giua o -> giu moc cu\r\n", (double)l_mm, (double)r_mm, (unsigned)n);
+        MM_Print(mm_msg);
+        LedCal_Apply();
+        LedCal_PrintActive("dang dung");
+    }
+}
+/* Từ mm_rec vừa đọc Flash: bản ghi v2 có FLASH_MAP_LEDCAL thì dùng, không thì mặc định */
+void MM_LedCal_FromRecord(void)
+{
+    mm_ledcal.valid = (uint8_t)((mm_rec.version >= 2U) && ((mm_rec.flags & FLASH_MAP_LEDCAL) != 0U));
+    mm_ledcal.l_x10 = mm_rec.led_ctr_l_x10;
+    mm_ledcal.r_x10 = mm_rec.led_ctr_r_x10;
+    mm_ledcal.raw_l = mm_rec.led_raw_l;
+    mm_ledcal.raw_r = mm_rec.led_raw_r;
+    LedCal_Apply();
+    LedCal_PrintActive("tu Flash");
+}
+
 uint8_t MM_Mode_Start(uint8_t mode)
 {
     uint8_t ok = 1U;
@@ -210,12 +278,16 @@ void MM_PrintBootInfo(void)
         /* IMU hiệu chỉnh xong, xe nằm trên sàn */
     }
     if (Flash_LoadMap(&mm_rec) == FLASH_OK) {
-        snprintf(mm_msg, sizeof(mm_msg), "Flash: co map (lan luu #%lu, %s%s)\r\n", (unsigned long)mm_rec.sequence,
+        snprintf(mm_msg, sizeof(mm_msg), "Flash: co map (lan luu #%lu, %s%s%s)\r\n", (unsigned long)mm_rec.sequence,
                  ((mm_rec.flags & FLASH_MAP_HAS_PATH) != 0U) ? "co duong toi dich" : "chua co duong",
-                 ((mm_rec.flags & FLASH_MAP_EXPLORED) != 0U) ? ", do xong" : "");
+                 ((mm_rec.flags & FLASH_MAP_EXPLORED) != 0U) ? ", do xong" : "",
+                 (mm_rec.version < 2U) ? ", ban ghi cu v1: lan luu sau se chuyen sang v2" : "");
         MM_Print(mm_msg);
+        MM_LedCal_FromRecord();                    /* Mốc LED giữa ô có sẵn ngay khi bật nguồn */
     } else {
         MM_Print("Flash: trong (chua co map)\r\n");
+        mm_ledcal.valid = 0U;
+        LedCal_Apply();
     }
 }
 

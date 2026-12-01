@@ -53,21 +53,28 @@ static const uint16_t ir_fl_ref[] = {  524,  572,  618,  677,  759,  866,  944, 
                                       1540, 1711, 1946, 2214, 2500, 3098, 3621 };
 #define IR_FL_TAB_N  (sizeof(ir_fl_raw) / sizeof(ir_fl_raw[0]))
 
-// ===== 2 MẮT BÊN (đo lại 01/12/2026, LED mới) =====
-// Người dùng đặt tường bên song song với xe, khoảng cách từ MÉP THÂN xe tới tường 1.0 .. 10.0 cm (bước 0.5 cm), đọc IRL
-// và IRR. Mắt phải sáng hơn ~2 lần (IRR/IRL 1.0 ở 1 cm, 1.5-2.2 từ 2.5 cm) và BÃO HÒA ~3700-3900 khi mép thân < ~3 cm.
-// Cùng chỉ số i: ir_side_l[i] / ir_side_r[i] là số đọc khi mép thân cách tường ir_side_mm[i] (IR tăng dần, mm giảm dần)
-static const uint16_t ir_side_l[]  = {  530,  576,  625,  675,  747,  810,  880,  989, 1100, 1180,
-                                       1300, 1470, 1670, 1890, 2170, 2520, 2950, 3500, 3850 };
-static const uint16_t ir_side_r[]  = { 1147, 1240, 1390, 1430, 1500, 1614, 1763, 1892, 2066, 2215,
-                                       2454, 2700, 3071, 3298, 3705, 3821, 3861, 3879, 3895 };
-static const uint16_t ir_side_mm[] = {  100,   95,   90,   85,   80,   75,   70,   65,   60,   55,
-                                         50,   45,   40,   35,   30,   25,   20,   15,   10 };
-#define IR_SIDE_TAB_N  (sizeof(ir_side_mm) / sizeof(ir_side_mm[0]))
-// Bảng IRL thô -> IRR cùng khoảng cách = 2 cột của bảng trên (Lq trong print_LED)
-#define ir_l_raw     ir_side_l
-#define ir_l_ref     ir_side_r
-#define IR_L_TAB_N   IR_SIDE_TAB_N
+// ===== 2 MẮT BÊN (LED mới 01/12/2026) =====
+// Người dùng đặt tường bên song song với xe, đo khoảng cách từ MÉP THÂN xe tới tường. Mỗi mắt 1 bảng riêng (IR tăng dần,
+// mm giảm dần; cùng chỉ số i: ir_side_x[i] đọc khi mép thân cách tường ir_side_x_mm[i]).
+// MẮT TRÁI (IRL, lần đo 1): 1.0 .. 10.0 cm bước 0.5 cm, 19 điểm. Bão hòa ~3850 ở 1 cm
+static const uint16_t ir_side_l[]    = {  530,  576,  625,  675,  747,  810,  880,  989, 1100, 1180,
+                                         1300, 1470, 1670, 1890, 2170, 2520, 2950, 3500, 3850 };
+static const uint16_t ir_side_l_mm[] = {  100,   95,   90,   85,   80,   75,   70,   65,   60,   55,
+                                           50,   45,   40,   35,   30,   25,   20,   15,   10 };
+// MẮT PHẢI (IRR, đo lại 01/12/2026 lần 2, người dùng chỉnh lại LED phải): 1.0 .. 14.0 cm bước 0.5 cm, 27 điểm. Tối hơn
+// bảng trước nhiều (1 cm: 1920, trước ~3900 bão hòa; giữa ô 44 mm ~994, trước 2774), không còn bão hòa trong bảng
+static const uint16_t ir_side_r[]    = {  360,  370,  390,  400,  410,  440,  460,  500,  510,  540,
+                                          570,  600,  650,  700,  720,  760,  800,  860,  910,  980,
+                                         1050, 1130, 1220, 1400, 1500, 1640, 1920 };
+static const uint16_t ir_side_r_mm[] = {  140,  135,  130,  125,  120,  115,  110,  105,  100,   95,
+                                           90,   85,   80,   75,   70,   65,   60,   55,   50,   45,
+                                           40,   35,   30,   25,   20,   15,   10 };
+#define IR_SIDE_L_N  (sizeof(ir_side_l_mm) / sizeof(ir_side_l_mm[0]))
+#define IR_SIDE_R_N  (sizeof(ir_side_r_mm) / sizeof(ir_side_r_mm[0]))
+_Static_assert(sizeof(ir_side_l) == sizeof(ir_side_l_mm), "bang mat trai: so diem IR != so diem mm");
+_Static_assert(sizeof(ir_side_r) == sizeof(ir_side_r_mm), "bang mat phai: so diem IR != so diem mm");
+static float IR_SideMM(const uint16_t *ir, const uint16_t *mm, uint32_t n, uint16_t raw);
+static uint16_t IR_SideIRAt(const uint16_t *ir, const uint16_t *mm, uint32_t n, float d);
 
 // Nội suy tuyến tính từng đoạn trong bảng x -> y (x tăng dần, n >= 2).
 // Dưới bảng (xa hơn điểm xa nhất đã đo): tỉ lệ y0/x0. Trên bảng: kéo dài đoạn cuối, tối đa 4095
@@ -85,7 +92,11 @@ uint16_t IR_FL_ToRef(uint16_t fl_raw)
     if (fl_raw > IR_FL_SAT) fl_raw = IR_FL_SAT;       // Bão hòa: không biết gần hơn bao nhiêu
     return IR_Interp(ir_fl_raw, ir_fl_ref, IR_FL_TAB_N, fl_raw);
 }
-uint16_t IR_L_ToRef(uint16_t l_raw)  { return IR_Interp(ir_l_raw, ir_l_ref, IR_L_TAB_N, l_raw); }
+// IRL thô -> IRR cùng khoảng cách (Lq trong print_LED): IRL -> mm theo bảng trái -> IRR theo bảng phải (2 bảng khác lưới)
+uint16_t IR_L_ToRef(uint16_t l_raw)
+{
+    return IR_SideIRAt(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, l_raw));
+}
 
 // ===== LỌC NHIỄU IR (cho điều khiển theo tường) =====
 // Mỗi 2ms (ngắt TIM9, pid.c gọi IR_Tick): trung vị 3 mẫu gần nhất (bỏ gai / mẫu tụt về 0) rồi lọc thông thấp
@@ -121,28 +132,43 @@ float IR_L_Filt(void)  { return IR_L_ToRef((uint16_t)ir_filt[1]); }
 float IR_R_Filt(void)  { return ir_filt[2]; }
 
 // ===== ĐỔI ADC MẮT BÊN -> KHOẢNG CÁCH MÉP THÂN - TƯỜNG (mm) =====
-// Nội suy ngược trong bảng đo (IR tăng dần). Gần hơn điểm 10 mm: trả IR_SIDE_NEAR_MM. Xa hơn điểm 100 mm (IR nhỏ hơn
-// điểm xa nhất): kéo dài theo IR ~ 1/d^2 từ điểm đó, kẹp IR_SIDE_FAR_MM (chỉ dùng để biết "xa / không có tường")
-static float IR_SideMM(const uint16_t *ir, uint16_t raw)
+// Nội suy ngược trong bảng đo (IR tăng dần). Gần hơn điểm gần nhất (10 mm): trả IR_SIDE_NEAR_MM. Xa hơn điểm xa nhất
+// (trái 100 mm, phải 140 mm): kéo dài theo IR ~ 1/d^2 từ điểm đó, kẹp IR_SIDE_FAR_MM (chỉ để biết "xa / không có tường")
+static float IR_SideMM(const uint16_t *ir, const uint16_t *mm, uint32_t n, uint16_t raw)
 {
     uint32_t i = 1U;
     if (raw <= ir[0]) {
-        const float d = (float)ir_side_mm[0] * sqrtf((float)ir[0] / (float)((raw > 0U) ? raw : 1U));
+        const float d = (float)mm[0] * sqrtf((float)ir[0] / (float)((raw > 0U) ? raw : 1U));
         return (d < IR_SIDE_FAR_MM) ? d : IR_SIDE_FAR_MM;
     }
-    if (raw >= ir[IR_SIDE_TAB_N - 1U]) {
+    if (raw >= ir[n - 1U]) {
         return IR_SIDE_NEAR_MM;
     }
     while (raw > ir[i]) {
         i++;
     }
-    return (float)ir_side_mm[i - 1U] - ((float)ir_side_mm[i - 1U] - (float)ir_side_mm[i]) *
-           (float)(raw - ir[i - 1U]) / (float)(ir[i] - ir[i - 1U]);
+    return (float)mm[i - 1U] - ((float)mm[i - 1U] - (float)mm[i]) * (float)(raw - ir[i - 1U]) / (float)(ir[i] - ir[i - 1U]);
 }
-float IR_L_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_l, raw); }
-float IR_R_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_r, raw); }
-float IR_L_MM(void) { return IR_SideMM(ir_side_l, (uint16_t)ir_filt[1]); }
-float IR_R_MM(void) { return IR_SideMM(ir_side_r, (uint16_t)ir_filt[2]); }
+// Ngược lại: IR của 1 mắt khi mép thân cách tường d mm (cho IR_L_ToRef). Xa hơn bảng: IR ~ 1/d^2; gần hơn: điểm gần nhất
+static uint16_t IR_SideIRAt(const uint16_t *ir, const uint16_t *mm, uint32_t n, float d)
+{
+    uint32_t i = 1U;
+    if (d >= (float)mm[0]) {
+        return (uint16_t)((float)ir[0] * ((float)mm[0] / d) * ((float)mm[0] / d));
+    }
+    if (d <= (float)mm[n - 1U]) {
+        return ir[n - 1U];
+    }
+    while (d < (float)mm[i]) {
+        i++;
+    }
+    return (uint16_t)((float)ir[i - 1U] + ((float)ir[i] - (float)ir[i - 1U]) * ((float)mm[i - 1U] - d) /
+                      ((float)mm[i - 1U] - (float)mm[i]));
+}
+float IR_L_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, raw); }
+float IR_R_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, raw); }
+float IR_L_MM(void) { return IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, (uint16_t)ir_filt[1]); }
+float IR_R_MM(void) { return IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, (uint16_t)ir_filt[2]); }
 // Mắt trước (thang IRFR) -> mm mũi xe - tường, bảng người dùng 01/12/2026 (adc.h IR_F_*). Nội suy tuyến tính giữa 2 điểm
 static const uint16_t ir_front_ir[] = { 400, 440, 470, 500, 530, 570, 620, 650, 670, 700, 760, 840, 900, 970, 1026, 1160,
                                         1250, 1417, 1580, 1759, 1950, 2420, 3090, 3620 };
