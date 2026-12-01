@@ -687,6 +687,17 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #ifndef MP_RUN_A_WHEEL_MMS2
 #define MP_RUN_A_WHEEL_MMS2       3500.0f
 #endif
+// CUNG RỘNG CHỈ CHO CHẠY NHANH TỚI ĐÍCH (01/12/2026, người dùng: "tách biệt cua lúc dò map với cua lúc đi nhanh, tăng tốc độ
+// cua cho phù hợp 2 m/s"). Cùng dạng sin^2 nhưng dài CURVE_WIDE_LEN_MM: bán kính nhỏ nhất 70 mm (cung 140: 45), đầu cung
+// cách tâm ô góc D 128.6 mm (cung 140: 81.8). Giới hạn = hồ sơ RUN, riêng gia tốc bánh MP_WIDE_A_WHEEL_MMS2 để PWM không
+// cao hơn cung nhỏ: vào 710 / giữa cung 561 / ra 710 mm/s, cung 354 ms, ngang 4500 mm/s^2, PWM mô hình ~1780 (cung nhỏ
+// RUN: 518 / 428, PWM ~1820). Khe hở thân - tường / cột trong ô góc đủ tường 27.5 mm (cung nhỏ 21.3). Tính bằng
+// scratchpad curve2/wide.py + prof.py. Bộ giải chỉ dùng khi chạy nhanh, ô góc là ô thứ >= 2 của đoạn thẳng và sau góc còn
+// >= 2 ô thẳng (zíc-zắc / ô góc ngay sau cua trước: cung nhỏ); nối cua từ điểm đọc của ô TRƯỚC ô góc (271.5 mm trước tâm)
+#define CURVE_WIDE_LEN_MM         220.0f
+#ifndef MP_WIDE_A_WHEEL_MMS2
+#define MP_WIDE_A_WHEEL_MMS2      3000.0f
+#endif
 #ifndef MP_RUN_EXIT_ACCEL_MMS2
 #define MP_RUN_EXIT_ACCEL_MMS2    3500.0f
 #endif
@@ -710,6 +721,8 @@ uint8_t Motion_GetProfile(void);
 const MotionProfile *Motion_ProfileOf(uint8_t p);
 float   Smooth_Turn_SpeedOf(uint8_t p);     // Tốc độ vào cua của hồ sơ p (Smooth_Turn_Speed = của hồ sơ đang chọn)
 float   Smooth_Turn_MidSpeedOf(uint8_t p);  // Tốc độ giữa cung (chậm nhất) của hồ sơ p
+float   Smooth_Turn_WideSpeed(void);        // Cung rộng (chạy nhanh): tốc độ vào cung (mm/s)
+float   Curve_WideD(void);                  // Cung rộng: đầu cung cách tâm ô góc (mm)
 // dir: +1 trái, -1 phải. approach_mm: trục -> tâm ô góc; exit_mm: tâm ô góc -> điểm dừng trên hướng mới (đều >= D).
 // v_turn_mms <= 0: tự tính. Theo dõi bằng Motion_Status(): RUNNING -> DONE / WALL / FAIL (phía rẽ có tường, lệch hướng
 // > MOTION_ABORT_DEG, bị nhấc...). 0: không bắt đầu được
@@ -738,7 +751,7 @@ uint32_t Motion_LoadStraight(float dist_mm, float speed_mms, float slow_mm, floa
 void     Motion_UpdateStraight(float dist_mm, float slow_mm, float slow_v);
 void     Motion_LoadBrake(uint8_t now);
 void     Motion_LoadBrakeFromCurve(uint8_t now);
-uint8_t  Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm);   // dir +1 trái, -1 phải
+uint8_t  Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm, uint8_t wide);   // dir +1 trái, -1 phải; wide: cung rộng
 uint8_t  Motion_LoadCurve(int8_t dir, float approach_mm, float exit_mm, float v_turn_mms, float v_max_mms);
 void     Motion_LoadChainExit(void);
 void     Motion_LoadPivot(float deg);           // Dương = trái

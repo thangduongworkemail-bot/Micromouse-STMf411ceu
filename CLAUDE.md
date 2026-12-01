@@ -744,6 +744,26 @@ How it works:
     - A TCP fake robot appearing 5 s late, sending a corrupt block, then a good one, then dropping: max gap 85 ms; the map was drawn and the drop was detected and reconnected.
     - Real COM8 with the robot off: max gap 97 ms, clear "HC-05 không trả lời" message, retries.
 
+**Wide arc for the fast run (2026-12-01, user: "tách biệt cua lúc dò map với cua lúc đi nhanh, tăng tốc độ cua cho phù hợp 2 m/s"; the user chose a separate wide arc over raising limits on the 140 mm arc).**
+- **Geometry** (`pid.h` `CURVE_WIDE_LEN_MM` 220, `MP_WIDE_A_WHEEL_MMS2` 3000, other limits = RUN). The same sin² arc, but longer:
+  - D 128.6 mm (the 140 mm arc: 81.8) and R_min 70 mm (45).
+  - Entry / middle / exit 710 / 561 / 710 mm/s, against 518 / 428 for the RUN small arc. Arc time 354 ms, lateral 4500 mm/s², model PWM ~1780 (RUN small arc ~1820).
+  - Worst-case body clearance in a fully walled corner: 27.5 mm (the small arc: 21.3).
+  - Computed with `scratchpad/curve2/wide.py`, which reproduces the 21.3 mm of the old `geom.py` for L 140, together with `prof.py`.
+- **pid.c:** an extra speed table, `cv_vprof_wide`/`cv_vt_wide`/`cv_D_wide`, built in `Curve_Params` from RUN with the wide a_wheel. `Curve_Profile` takes L (`cvp_L` drives `Curve_KDK`). `Curve_Setup(…, wide)` selects L, D and the table (`cv_tab`/`cv_tab_vt`); `Curve_EntrySpeed(…, wide)` does the same. `Motion_ChainCurve(…, wide)`, `Smooth_Turn_WideSpeed()`, `Curve_WideD()`.
+- **HSM:** `MotionGoal_t.wide_arc`. A refused wide chain does **not** retarget the straight to the corner (`CHAIN_REFUSED` only).
+- **Solver** (`MAZE_WIDE_TURN` 1). `Turn_Wide(k, d)` holds only when all of these do: `MAZE_PHASE_SPEED_RUN`, corner index k ≥ 2 in the segment, at least 2 straight cells after the corner (`Plan_StraightCells`), and k ≠ `wide_block_k`.
+  - `Straight_SetSlow`: the slow point for a wide corner is its arc start (k·180 − D_w) at the wide entry speed.
+  - `Straight_Replan(k)`: if the plan turns at k + 1 and it qualifies, the solver chains the wide arc from cell k's sense point, 271.5 mm before the corner centre.
+  - On refusal: `wide_block_k` = k, the slow point is reset for the small arc, and the small chain is tried at the corner's own sense point (which stops at the corner if it is too fast).
+  - Exploration and the return home are unchanged: SEARCH profile, 140 mm arc.
+- **hsmsim** (13 mazes, MODE 3 + MODE 2; the sim prints `CHAY NHANH TOI DICH: t s, cung rong n`):
+  - 53 wide arcs used (1–8 per maze); no extra pivots, 0 contacts, 0 errors.
+  - Fast run to the goal, total 234.9 → 228.8 s (−2.6 %), per maze −14 % (c00d1p 11.0 → 9.5 s, eastjapan-014 15.3 → 13.8 s) to +1 % (alljapan-007).
+  - The gain is small because most corners in competition mazes are zigzags or too close together for the wide arc.
+  - HSM checklist scenarios, front IR ×0.9/1.1 and right eye ×0.9/1.1 all complete with no contacts; `curve_off` falls back to pivots.
+  - Full build text 148,132 B, 0 warnings; the test-build modules compile cleanly. Not run on hardware: grip at 0.46 g and the wide-arc clearance are unmeasured. Backup before the change: scratchpad `backup_pre_wide`.
+
 **MODE 1 error recovery + periodic back-align (2026-12-01, user: "when an error happens in MODE 1, erase the data of the 5 most recently recorded cells (forget their walls) and keep exploring"; "after 3 turns, press against the wall once to realign if the next cell has a wall"; back push chosen).**
 - **Recovery** (`MAZE_RECOVER_MAX` 3 per run, `MAZE_RECOVER_CELLS` 5, `MAZE_RECOVER_TURN_MIN_DEG` 5; MODE 1 only).
   - Triggers: `ERR_MOTION_ABORT`, `ERR_MOTION_TIMEOUT` and `ERR_NO_PATH`.

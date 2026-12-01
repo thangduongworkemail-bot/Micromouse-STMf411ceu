@@ -461,14 +461,17 @@ static void Robot_DecideNextState(void)
         } else if ((cmd & CMD_REQ_CURVE) != 0U) {
             const MotionGoal_t *g = &g_robot.goal;
             const int8_t dir = (g->turn_dir < 0) ? (int8_t)1 : (int8_t)-1;
-            if (FEAT_IS_ON(FEAT_SMOOTH_CURVE) && (Motion_ChainCurve(dir, g->target_dist_mm, g->exit_dist_mm) != 0U)) {
+            if (FEAT_IS_ON(FEAT_SMOOTH_CURVE) &&
+                (Motion_ChainCurve(dir, g->target_dist_mm, g->exit_dist_mm, g->wide_arc) != 0U)) {
                 g_robot.chain_status = CHAIN_ACCEPTED;
                 curve_chained = 1U;
                 HSM_Transition(ST_CURVE_ENTRY);
             } else {
                 /* Không kịp cua / cua cong tắt: dừng ở tâm ô góc, main quay tại chỗ ở lần quyết định sau */
                 g_robot.chain_status = CHAIN_REFUSED;
-                Motion_UpdateStraight(g->target_dist_mm, 0.0f, 0.0f);
+                if (g->wide_arc == 0U) {
+                    Motion_UpdateStraight(g->target_dist_mm, 0.0f, 0.0f);
+                }
             }
         } else if ((evt & EVT_PHASE_DONE) != 0U) { /* Tới đích đoạn */
             brake_reason = MRES_DONE;

@@ -215,6 +215,8 @@ typedef struct {
     float   exit_dist_mm;      /* Cua: đoạn thẳng sau cua tính từ tâm ô góc - thêm ngoài đặc tả */
     int8_t  turn_dir;          /* Cua: -1 TRÁI, +1 PHẢI (theo đặc tả; nội bộ pid.c dương = trái) */
     uint8_t chain_straight;    /* 1: sau cua nối thẳng luôn (cua nối từ đoạn thẳng đang chạy) */
+    uint8_t wide_arc;          /* Cua nối: 1 = cung rộng (chỉ chạy nhanh, pid.h CURVE_WIDE_LEN_MM). Không nhận thì đoạn thẳng
+                                  chạy tiếp như cũ (bộ giải thử cung thường ở điểm đọc ô góc) */
 } MotionGoal_t;
 
 typedef struct {

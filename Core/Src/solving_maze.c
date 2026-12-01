@@ -97,6 +97,8 @@ static uint8_t  ch_h = DIR_N;         /* Hướng sau cua */
 static uint8_t  ch_cells = 0U;        /* Đích đoạn thẳng sau cua: số ô tính từ ô góc */
 static uint8_t  ch_exits = 0U;        /* HW_CurveExits() lúc gửi lệnh nối cua */
 static bool     ch_counted = false;   /* Đã đếm lần rẽ này (khi bộ phân xử nhận cua) */
+static bool     ch_wide = false;      /* Lệnh nối cua đang chờ / đang chạy là cung rộng */
+static int16_t  wide_block_k = -1;    /* Ô góc (chỉ số trong đoạn) vừa bị từ chối cung rộng: chỉ thử cung thường */
 #if (MAZE_ALIGN_ON_FRONT_WALL != 0)
 static uint32_t  align_t = 0U;        /* Lúc căn tường gần nhất */
 static bool      align_done = false;  /* Đã căn lần nào chưa */
@@ -406,6 +408,13 @@ static bool     HW_RightWall(void)      { return IR_R_MM() <= MAZE_SIDE_WALL_MM;
 static float    HW_Traveled(void)       { return Move_Straight_Traveled(); }   /* Quãng đã đi từ gốc đoạn thẳng / cua */
 static uint8_t  HW_CurveExits(void)     { return Motion_CurveExits(); }        /* Đổi = cua nối đã ra cung (đoạn mới) */
 static float    HW_Speed(void)          { return 0.5f * (ref_speed_left + ref_speed_right); }  /* Vận tốc đặt (sau ramp) */
+/* Cung rộng (chỉ chạy nhanh): tốc độ vào cung, đầu cung cách tâm ô góc */
+static float    HW_WideTurnSpeed(float v_max)
+{
+    const float vt = Smooth_Turn_WideSpeed();
+    return (vt < v_max) ? vt : v_max;
+}
+static float    HW_WideD(void)          { return Curve_WideD(); }
 /* Tốc độ vào cua (đầu cung): tự tính theo hình học cua (pid.c), không quá tốc độ của giai đoạn */
 static float    HW_TurnSpeed(float v_max)
 {
@@ -430,9 +439,10 @@ static void     HW_Straight(float dist_mm, float speed_mms, float slow_mm, float
 }
 /* Đang chạy thẳng: nối cua cong (dir +1 trái, -1 phải), tâm ô góc cách gốc đoạn corner_mm, ra cua đi thẳng tiếp exit_mm
  * (từ tâm ô góc). Bộ phân xử trả chain_status ACCEPTED (-> ST_CURVE_ENTRY) / REFUSED (đoạn thẳng dừng ở tâm ô góc) */
-static void     HW_ChainCurve(int8_t dir, float corner_mm, float exit_mm)
+static void     HW_ChainCurve(int8_t dir, float corner_mm, float exit_mm, bool wide)
 {
     MotionGoal_t g = { 0 };
+    g.wide_arc       = wide ? 1U : 0U;
     g.target_dist_mm = corner_mm;
     g.exit_dist_mm   = exit_mm;
     g.turn_dir       = (dir > 0) ? (int8_t)-1 : (int8_t)1;     /* Đặc tả HSM: -1 trái, +1 phải */
@@ -563,10 +573,12 @@ static bool Cell_Undecided(uint8_t x, uint8_t y, uint8_t h)
  * lệnh đoạn thẳng (Straight_Send).
  * Ô đó gần hơn MAZE_FAST_MIN_CELLS ô mà xe không nhanh hơn tốc độ vào cua: giữ đều tốc độ vào cua (tăng tốc rồi hãm
  * lại trong 1 ô chỉ làm xe khựng theo từng ô, gần như không nhanh hơn) */
+static bool Turn_Wide(uint8_t k, uint8_t d);
 static void Straight_SetSlow(uint8_t k, uint8_t want)
 {
     const bool  opt = Phase_Optimistic(maze_phase);
-    const float vt = HW_TurnSpeed(st_speed);
+    float       vt = HW_TurnSpeed(st_speed);
+    float       slow_before = MAZE_SENSE_BEFORE_MM;   /* Điểm hãm: điểm đọc ô rẽ (cung thường) / đầu cung rộng */
     uint8_t     j = (uint8_t)(k + 1U);
     bool        found = false;
     while ((!found) && (j <= want))
@@ -575,7 +587,13 @@ static void Straight_SetSlow(uint8_t k, uint8_t want)
         const uint8_t y = Cell_StepY(st_y0, st_h, j);
         if (j == want)
         {
-            found = (Plan_CornerTurnDir(x, y, st_h, maze_phase, opt) != DIR_NONE);
+            const uint8_t td = Plan_CornerTurnDir(x, y, st_h, maze_phase, opt);
+            found = (td != DIR_NONE);
+            if (found && Turn_Wide(j, td))
+            {
+                vt = HW_WideTurnSpeed(st_speed);       /* Rẽ bằng cung rộng: tới đầu cung đúng tốc độ vào cung rộng */
+                slow_before = HW_WideD();
+            }
         }
         else
         {
@@ -597,7 +615,7 @@ static void Straight_SetSlow(uint8_t k, uint8_t want)
     }
     else if (found)
     {
-        st_slow_mm = ((float)j * MAZE_CELL_MM) - MAZE_SENSE_BEFORE_MM;
+        st_slow_mm = ((float)j * MAZE_CELL_MM) - slow_before;
         st_slow_v  = vt;
     }
     else
@@ -630,6 +648,7 @@ static void Straight_Start(uint8_t n)
     st_cells = n;
     st_sensed = 0U;
     st_curving = false;
+    wide_block_k = -1;
     st_speed = Phase_Speed(maze_phase);
     act = ACT_STRAIGHT;
     maze_report = MAZE_STATE_MOVE_STRAIGHT;
@@ -638,9 +657,30 @@ static void Straight_Start(uint8_t n)
     Straight_Send();
 }
 
+/* Rẽ ở ô k của đoạn đang chạy theo hướng d bằng CUNG RỘNG được không (solving_maze.h MAZE_WIDE_TURN): chỉ khi chạy nhanh,
+ * k >= 2 (đầu cung rộng cách tâm ô góc 128.6 mm phải sau gốc đoạn / sau cung trước) và sau góc còn >= 2 ô thẳng (cung rộng
+ * ra cách tâm ô góc 128.6 mm, cua kế tiếp phải còn chỗ). Cần Flood_Fill hiện hành */
+static bool Turn_Wide(uint8_t k, uint8_t d)
+{
+    bool ok = false;
+#if (MAZE_WIDE_TURN != 0)
+    if ((maze_phase == MAZE_PHASE_SPEED_RUN) && (k >= 2U) && ((int16_t)k != wide_block_k) && (d != DIR_NONE))
+    {
+        const uint8_t cx = Cell_StepX(st_x0, st_h, k);
+        const uint8_t cy = Cell_StepY(st_y0, st_h, k);
+        ok = (Plan_StraightCells(cx, cy, d, maze_phase, Phase_Optimistic(maze_phase)) >= 2U);
+    }
+#else
+    (void)k;
+    (void)d;
+#endif
+    return ok;
+}
+
 /* Đang chạy, vừa đọc ô k và kế hoạch rẽ sang hướng d ở ô k: gửi lệnh nối cua cong (xe không dừng). Đoạn sau cua đi tiếp
- * theo kế hoạch hiện tại từ ô góc (tới điểm đọc của ô đầu tiên sau cua sẽ tính lại). false: sau cua không có ô nào */
-static bool Straight_ChainTurn(uint8_t k, uint8_t d)
+ * theo kế hoạch hiện tại từ ô góc (tới điểm đọc của ô đầu tiên sau cua sẽ tính lại). false: sau cua không có ô nào.
+ * wide: cung rộng (gửi từ điểm đọc của ô TRƯỚC ô góc) */
+static bool Straight_ChainTurn(uint8_t k, uint8_t d, bool wide)
 {
     const uint8_t cx = Cell_StepX(st_x0, st_h, k);
     const uint8_t cy = Cell_StepY(st_y0, st_h, k);
@@ -655,7 +695,8 @@ static bool Straight_ChainTurn(uint8_t k, uint8_t d)
         ch_h = d;
         ch_cells = m;
         ch_counted = false;
-        HW_ChainCurve(dir, (float)k * MAZE_CELL_MM, (float)m * MAZE_CELL_MM);
+        ch_wide = wide;
+        HW_ChainCurve(dir, (float)k * MAZE_CELL_MM, (float)m * MAZE_CELL_MM, wide);
         ok = true;
     }
     return ok;
@@ -682,10 +723,23 @@ static void Straight_Replan(uint8_t k)
         if (d == st_h)
         {
             want = (uint8_t)(k + Plan_StraightCells(x, y, st_h, maze_phase, opt));
+            if (want == (uint8_t)(k + 1U))
+            {
+                /* Chạy nhanh: rẽ ở ô kế tiếp bằng cung rộng -> nối cua ngay từ điểm đọc này (đầu cung rộng 128.6 mm trước tâm
+                 * ô góc, đã qua điểm đọc của chính ô góc) */
+                const uint8_t nx = Cell_StepX(st_x0, st_h, want);
+                const uint8_t ny = Cell_StepY(st_y0, st_h, want);
+                const uint8_t d2 = Plan_CornerTurnDir(nx, ny, st_h, maze_phase, opt);
+                if (Turn_Wide(want, d2) && Straight_ChainTurn(want, d2, true))
+                {
+                    st_cells = want;
+                    return;
+                }
+            }
         }
         else if ((d == Dir_Left(st_h)) || (d == Dir_Right(st_h)))
         {
-            if (Straight_ChainTurn(k, d))
+            if (Straight_ChainTurn(k, d, false))
             {
                 return;                 /* Không kịp cua: bộ phân xử tự đặt đích = tâm ô góc (CHAIN_REFUSED) */
             }
@@ -742,6 +796,7 @@ static void Straight_FromCorner(bool send)
     st_x0 = cx;
     st_y0 = cy;
     st_h = ch_h;
+    wide_block_k = -1;
     rob_x = cx;
     rob_y = cy;
     rob_h = ch_h;
@@ -1098,10 +1153,18 @@ void Maze_SenseWalls_OnStraight(void)
         }
         else if (g_robot.chain_status == CHAIN_REFUSED)
         {
-            /* Không kịp cua / cua cong tắt: bộ phân xử đã đặt đích = tâm ô góc, xe dừng ở đó rồi quay tại chỗ */
+            /* Không kịp cua / cua cong tắt: bộ phân xử đã đặt đích = tâm ô góc, xe dừng ở đó rồi quay tại chỗ.
+             * Cung rộng bị từ chối: đoạn thẳng vẫn chạy, hãm theo cung thường rồi thử cung thường ở điểm đọc ô góc */
             g_robot.chain_status = CHAIN_IDLE;
             st_curving = false;
             st_cells = ch_k;
+            if (ch_wide)
+            {
+                ch_wide = false;
+                wide_block_k = (int16_t)ch_k;
+                Straight_SetSlow(st_sensed, st_cells);
+                Straight_Send();
+            }
         }
         else
         {

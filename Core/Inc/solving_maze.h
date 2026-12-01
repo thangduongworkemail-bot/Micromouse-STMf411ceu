@@ -121,6 +121,11 @@
  * quãng đã đi (như tạm dừng), xóa mọi tường đã ghi của MAZE_RECOVER_CELLS ô ghi gần nhất (trừ biên ngoài và tường Đông ô
  * xuất phát), quay lại đúng hướng lưới nếu lệch, rồi quyết định lại. Tối đa MAZE_RECOVER_MAX lần mỗi lượt, quá thì báo lỗi
  * như cũ. MODE 2 / 3 không đổi */
+/* CUNG RỘNG KHI CHẠY NHANH (01/12/2026, pid.h CURVE_WIDE_LEN_MM): 1 = rẽ bằng cung rộng (vào ~710 mm/s) ở ô góc là ô thứ
+ * >= 2 của đoạn thẳng và sau góc còn >= 2 ô thẳng; còn lại cung thường. Chỉ MAZE_PHASE_SPEED_RUN */
+#ifndef MAZE_WIDE_TURN
+#define MAZE_WIDE_TURN            1
+#endif
 #ifndef MAZE_RECOVER_MAX
 #define MAZE_RECOVER_MAX          3U
 #endif
