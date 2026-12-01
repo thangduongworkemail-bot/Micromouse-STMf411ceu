@@ -1,3 +1,5 @@
+#include "app_config.h"
+#if APP_MAZE   /* Giải mê cung / Mode Manager / lưu map: tắt ở bản chỉ để test (app_config.h) */
 /**
   ******************************************************************************
   * @file    flash_storage.c
@@ -182,3 +184,4 @@ const char *Flash_ResultName(FlashResult r)
     static const char *const names[] = { "OK", "TRONG", "LOI XOA", "LOI GHI", "LOI DOC LAI" };
     return ((uint32_t)r < (sizeof(names) / sizeof(names[0]))) ? names[r] : "?";
 }
+#endif /* APP_MAZE */

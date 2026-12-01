@@ -35,6 +35,7 @@
 
 #include <stdint.h>
 #include "main.h"
+#include "app_config.h"
 
 /* ===== CÒI (PB8, CubeMX: GPIO_Output) ===== */
 #define BUZZ_ON_MS               250U      /* MỖI LẦN còi kêu dài chừng này (người dùng đặt 15/10/2026, trước: 2s / 150ms) */
@@ -44,8 +45,11 @@
 #define BUZZER_OFF               GPIO_PIN_RESET
 
 /* ===== NÚT ẢO = MẮT IR TRÁI (adc_value[1], số thô như cột IRL của print_LED) ===== */
-#define UI_IR_PRESS_RAW          2000U     /* > mức này = đang nhấn (đưa tay sát mắt trái) */
-#define UI_IR_RELEASE_RAW        1500U     /* < mức này = đã bỏ tay; phải bỏ tay rồi mới nhận lần nhấn tiếp */
+/* 01/12/2026 (LED mới): xe giữa ô có vách trái đọc IRL ~1510 (lệch 20 mm về vách ~2600) -> ngưỡng bỏ tay cũ 1500 làm xe
+ * ở ô xuất phát (luôn có vách trái) tưởng tay còn che: không chọn được mode, ST_PREP_WAIT_SAFE chờ tới lỗi 20 s.
+ * Tay sát mắt (< 1 cm) đọc >= ~3850 */
+#define UI_IR_PRESS_RAW          3300U     /* > mức này = đang nhấn (đưa tay sát mắt trái, mép thân ~1.4 cm) */
+#define UI_IR_RELEASE_RAW        2700U     /* < mức này = đã bỏ tay (mép thân > ~2.2 cm); bỏ tay rồi mới nhận lần nhấn tiếp */
 #define UI_DEBOUNCE_MS           30U       /* Trên ngưỡng liên tục chừng này mới tính 1 lần nhấn (chống nhiễu) */
 #define UI_BEEP_MS               BUZZ_ON_MS /* Mỗi lần che: còi kêu 1 tiếng chừng này */
 #define UI_BEEP_GAP_MS           300U      /* Che lúc còi đang kêu: lặng chừng này rồi mới kêu tiếng mới (đếm được) */
@@ -84,7 +88,7 @@
  *    bị nhấc khỏi mê cung (tường không tự biến mất). Lúc đang chạy thì không dùng: đi ra chỗ trống cũng tụt */
 #define PICKUP_IR_ENABLE         0
 #define PICKUP_IR_SEEN_FRONT     300.0f    /* "Thấy tường rõ": mắt trước >= mức này ... */
-#define PICKUP_IR_SEEN_SIDE      170.0f    /* ... hoặc mắt bên >= mức này (= WALL_SIDE_PRESENT_IR) */
+#define PICKUP_IR_SEEN_SIDE      170.0f    /* ... hoặc mắt bên >= mức này (KHÔNG DÙNG: nhánh IR bỏ từ HSM; số LED cũ) */
 #define PICKUP_IR_LOST_FRONT     130.0f    /* "Mất hết": cả 2 mắt trước < mức này VÀ ... */
 #define PICKUP_IR_LOST_SIDE      110.0f    /* ... cả 2 mắt bên < mức này (không tường: ~40-110) */
 #define PICKUP_IR_RECENT_MS      300U      /* Lúc bắt đầu mất, tường phải vừa thấy trong khoảng này (mất đột ngột) */
@@ -97,22 +101,6 @@
 #define PICKUP_BY_IR             0x04U
 #define PICKUP_BY_CRASH          0x08U     /* IMU báo va chạm (độ giật, mpu6500.c) - xử lý như bị nhấc */
 
-/* ===== TRẠNG THÁI ===== */
-typedef enum
-{
-    STATE_IDLE = 0,       /* Đứng yên, động cơ tắt, chờ che mắt IR trái */
-    STATE_UI_BEEP,        /* Còi kêu 1 tiếng cho lần che vừa nhận (che nữa = đếm thêm 1) */
-    STATE_UI_WINDOW,      /* Hết còi: UI_WINDOW_MS không che -> số lần che = số mode, kiểm tra an toàn */
-    STATE_START,          /* Mode hợp lệ: chờ còi xong + bỏ tay + xe nằm trên sàn, đo lại gyro (không chặn), chạy */
-    STATE_EXPLORE,        /* MODE 1 (dò tiếp) / MODE 3 (dò mới): dò map */
-    STATE_MODE2_RUN,      /* MODE 2: chạy nhanh xuất phát -> đích */
-    STATE_GOAL_BEEP,      /* MODE 2 tới đích: còi 2 nhịp */
-    STATE_RETURN_HOME,    /* Quay 180 độ, chạy đường ngắn nhất về ô xuất phát */
-    STATE_PAUSED,         /* Bị nhấc: động cơ tắt, giữ vị trí trong map, chờ đặt xuống + đứng im 5s */
-    STATE_RESUME,         /* Phục hồi rồi quay lại trạng thái đang chạy dở */
-    STATE_ERROR           /* Lỗi (chọn mode không hợp lệ / lỗi lúc chạy): 3 bíp rồi về IDLE */
-} RobotState;
-
 typedef enum
 {
     MODE_NONE = 0,        /* Chưa chọn mode nào từ lúc bật nguồn */
@@ -121,11 +109,31 @@ typedef enum
     MODE_3 = 3            /* Dò map mới tinh */
 } RunMode;
 
-/* ===== API ===== */
-void       ModeManager_Init(void);        /* Gọi 1 lần trước while(1), sau MPU6500_Setup() */
-void       ModeManager_Update(void);      /* Gọi liên tục trong while(1). Không chặn */
-uint8_t    Check_Robot_Picked_Up(void);   /* Ngắt TIM9 sau Motor_Speed_Tick: PICKUP_BY_* đang bị nhấc, 0 = trên sàn */
-RobotState ModeManager_GetState(void);
-RunMode    ModeManager_GetMode(void);     /* Mode chọn hợp lệ gần nhất (đang / vừa chạy), MODE_NONE: chưa chọn */
+/* ===== DỊCH VỤ CHO HSM (robot_hsm.c) - 30/11/2026: máy trạng thái của Mode Manager đã gộp vào robot_hsm.c, ở đây chỉ còn
+ * các việc thực thi. LUỒNG CHÍNH (MM_*): còi không chặn, kiểm tra / bắt đầu mode, lưu Flash, in UART.
+ * NGẮT TIM9 (MM_*_ISR): hàm kiểm tra THUẦN, chỉ trả kết quả / bật bit sự kiện, không đổi trạng thái, không khóa IMU ===== */
+#if APP_MAZE
+void        MM_Print(const char *s);            /* UART_Print nếu FEAT_UART_TELEMETRY bật */
+void        MM_Buzzer_Update(void);             /* Mỗi vòng lặp: phát mẫu còi (HAL_GetTick) */
+uint8_t     MM_Buzzer_Busy(void);               /* 1: đang kêu (FEAT_BUZZER tắt: luôn 0) */
+void        MM_Beep_Press(void);                /* 1 tiếng đếm che mắt trái, cách tiếng trước >= UI_BEEP_GAP_MS */
+void        MM_Beep_Confirm(void);              /* MODE 3: 1 tiếng dài */
+void        MM_Beep_Goal(void);                 /* MODE 2 tới đích: 2 nhịp */
+void        MM_Beep_Error(void);                /* "tít tít tít" */
+const char *MM_Mode_Validate(uint8_t count);    /* Kiểm tra an toàn số lần che (xe đứng yên). NULL = hợp lệ (MODE 1/2: map
+                                                   Flash đã chép vào RAM), khác NULL = lý do không chạy */
+uint8_t     MM_Mode_Start(uint8_t mode);        /* Bắt đầu lượt (Maze_Init / StartContinue / StartSpeedRun; MODE 3 ghi map
+                                                   trống vào Flash). 0: MODE 2 không có đường */
+void        MM_Save_Map(uint8_t reason);        /* FLASH_SAVE_*, chỉ khi xe đứng yên; FEAT_FLASH_AUTOSAVE tắt: bỏ qua */
+void        MM_PrintBootInfo(void);             /* Lỗi phần cứng + Flash có map không (lúc khởi động) */
+const char *MM_DirName(uint8_t h);
+const char *MM_ModeName(uint8_t m);
+void        MM_UI_Debounce_ISR(uint32_t tick, uint32_t *evt);   /* Mắt IR trái -> EVT_UI_IR_PRESSED / _RELEASED */
+uint8_t     MM_EncSlip_ISR(uint8_t active);     /* 1: bánh nhanh hơn vận tốc đặt quá PICKUP_ENC_OVERSPEED_MMS liên tục
+                                                   PICKUP_ENC_MS (mất tải). active = 0: xóa bộ đếm */
+void        MM_Still_Restart_ISR(void);         /* Chụp mốc IR / encoder cho kiểm tra đứng yên */
+uint8_t     MM_Still_Holding_ISR(void);         /* 1: vẫn đứng yên so với mốc (IR, bánh, rung gia tốc, gyro) */
+uint8_t     MM_HandOnLeftEye(void);             /* 1: tay còn che mắt IR trái (>= UI_IR_RELEASE_RAW) */
+#endif
 
 #endif /* MODE_MANAGER_H */

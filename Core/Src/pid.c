@@ -17,6 +17,16 @@
 #include "adc.h"            // adc_value[]: IR trước làm mốc cho Gyro_Spin_Calibrate
 #include <math.h>           // sqrtf, fabsf, sinf, cosf
 #include <stdio.h>          // snprintf
+#include <string.h>         // memset, strlen, memcpy (Straight_Test)
+#include <stdarg.h>         // va_list (Straight_Test in qua USB)
+#include "mode_manager.h"   // BUZZER_PORT / BUZZER_PIN, UI_IR_* (còi, nút IR trái của Straight_Test / Curve_Test)
+#include "motor_char.h"     // Motor_Char_BorrowBuffer (Curve_Test mượn thêm bộ đệm)
+#if APP_MAZE
+#include "robot_hsm.h"      // HSM: trạng thái xe (g_robot.state) chọn cơ chế chuyển động, xong pha chỉ báo sự kiện
+#define MOTION_HSM 1
+#else
+#define MOTION_HSM 0        // Bản test: API chặn cũ (Move_Straight, Turn_Angle...) tự quản lý motion_mode
+#endif
 
 #define DEG2RAD               (3.14159265f / 180.0f)
 
@@ -31,6 +41,62 @@ static uint16_t prev_cnt_right = 0;
 //
 // PID VẬN TỐC
 // Feedforward PWM = Ks (theo chiều) + Kf * vận tốc đặt + Ka * gia tốc đặt
+// ===== ĐỘNG CƠ MỚI 6V, 70 đếm/vòng (29/11/2026): đo bằng motor_char.c, xe trên GIÁ KÊ (KHÔNG TẢI) =====
+// Dữ liệu: docs/motor-data/2026-11-29_lan2_ke-banh.txt + _lan3_ke-banh.txt (bài 2 quét PWM, bài 3 bước PWM). Mức
+// đứng yên còn kẹt (|v| < 100 mm/s) không đưa vào khớp. Khớp duty = Ks + Kf x |v| trên các mức xác lập, TB 2 lần:
+//   trái: tới 178 + 0.607 v (lần 2: 191, lần 3: 165), lùi 334 + 0.570 v (339 / 329): chiều lùi cần thêm ~150 PWM,
+//         lặp lại ở cả 2 lần; từ đứng yên chiều lùi kẹt tới duty -433 .. -650
+//   phải: tới  88 + 0.554 v, lùi 93 + 0.554 v (2 lần lệch < 1%)
+//   tau không tải (bước PWM, khớp quãng đường): trái 56-59 ms -> 57, phải 66-67 ms -> 66
+// Chọn (29/11/2026, so 9 + 5 bộ trên mô phỏng có mô hình bánh lấy từ số đo trên, kể cả chiều lùi bánh trái):
+//   Ks trái 220 (giữa 2 chiều: theo chiều tới thì vọt lố ít nhất khi nhẹ tải, theo TB 2 chiều thì tốt hơn khi nặng)
+//   Kf: trái 0.597, phải 0.554;  Ka = Kf x tau
+//   Kp = 3 x Kf, Ki = Kf / tau (= Ki của quy tắc cũ Kp = Kf, Ki = Kp / tau; chỉ tăng Kp)
+//   Sai số RMS bài 5 (trái) khi tải trên sàn = kê bánh / tau x2 / tau x3: 20 / 21 / 35 mm/s, mọi mức vào ổn định
+//   (Kp = Kf: 24 / 36 / 61, 0 / 2 / 5 mức không ổn định). PWM rung TB 10-11 / chu kỳ (Kp = Kf: 4.5; động cơ cũ
+//   chạy tốt với 11-57). Kp tới 6 x Kf vẫn ổn định trên mô phỏng -> dư ~2 lần. Mô phỏng không có rơ bánh răng /
+//   xung encoder lệch: bánh rít hoặc rung trên xe thật thì hạ Kp về 2 x Kf (trái 1.19, phải 1.11)
+// ===== TRÊN SÀN (30/11/2026, docs/motor-data/2026-11-30_lan4_san.txt, CHAR_RUN_FLOOR, chạy với bộ kê bánh ở trên) =====
+//   Bài 4 bước 1 (duty 458 / 312) bánh KHÔNG quay. Bước 2 (757 / 589), khớp bậc 1 + trễ lên quãng đường 800 ms:
+//     trái v_ss ~621 mm/s, tau ~820 ms, trễ 24 ms; phải v_ss ~537, tau ~630 ms, trễ 44 ms (lệch RMS 1.0 / 0.8 mm)
+//     -> tau sàn ~10-14 lần kê bánh (khối lượng xe qua hộp số tỉ số thấp), Ks sàn = duty - Kf v_ss ~384 / 292
+//   Bài 5 với bộ kê bánh: RMS 100 / 100 mm/s, vọt lố 44-46 % ở 400->600, nhiều mức không ổn định, trái không
+//   tới -300. Mô phỏng bộ đó trên mô hình sàn này: 115 / 98 (khớp xe thật) -> mô hình dùng được để chọn hệ số.
+// Chọn (30/11/2026, mô phỏng: mô hình sàn trên + tau x0.6 / x1.4 + Ks -20 / +20 %, chiều lùi trái = Ks lùi kê + phần
+// tăng trên sàn): Ks 384 / 292, Kf 0.607 / 0.554, Kp = 6 Kf, Ki = Kp / tau sàn, Ka = 0.85 Kf tau sàn
+//   RMS trái / phải: danh định 13 / 8, xấu nhất (tau x0.6) 40 / 37 mm/s; PWM rung TB 21-30 / chu kỳ
+//   (bộ kê bánh: 115 / 98, xấu nhất 143; Kp 3 Kf, Ki Kf / tau: 20 / 9, xấu nhất 67; Kp 10 Kf, Ka x0.7: xấu nhất 35
+//   nhưng rung 32-41; Ka = 1.0 Kf tau: xấu nhất 56 khi tau thật nhỏ hơn, 0.7: 52 khi lớn hơn -> lấy 0.85)
+//   Ka gấp ~12 lần không tải -> chạy bài 5 trên GIÁ KÊ sẽ vọt lố nhiều; bộ này chỉ dành cho xe trên sàn.
+//   tau sàn chỉ từ 1 bước chưa ổn định (sai ~+-30 %): chạy lại CHAR_RUN_FLOOR để kiểm (bài 5 dùng bộ này).
+// Bộ kê bánh trước đó (29/11): trái 220 / 0.597 / 0.0340 / 1.79 / 10.5, phải 91 / 0.554 / 0.0366 / 1.66 / 8.4.
+// Các bộ trên đo lúc encoder TI1 + ENCODER_CPR 70. 01/12/2026: TI12 + ENCODER_CPR 140 = cùng mm/s thật -> hệ số GIỮ
+// NGUYÊN (kê bánh cùng ngày, đã quy về 140: trái tới 148 + 0.594 v, phải 80 + 0.546 v, tau 60 / 66 ms - khớp lần 2, 3).
+// Nếu đổi lại TI1 mà quên ENCODER_CPR 70 thì vận tốc đo chỉ còn 1/2 -> vòng vận tốc chạy gấp đôi tốc độ đặt.
+// ===== BỘ HIỆN TẠI (01/12/2026, người dùng: "điều chỉnh thông số pid cho phù hợp dữ liệu") =====
+// Dữ liệu: 2 lần kê bánh CHAR_RUN_STAND cùng ngày (tools/logs/char_20261201_093054 + _094105, firmware còn 70 -> quy
+// về 140 bằng cách chia vận tốc 2). Khớp duty = Ks + Kf |v| (|v| >= 100), TB 2 lần:
+//   trái tới 152 + 0.602 v (148 / 157), LÙI 504 + 0.485 v (486 / 522): chiều lùi cần thêm ~350 PWM ở tốc độ thấp,
+//         từ đứng yên kẹt tới duty -650 (lùi 13 mm/s). Lần 2, 3 (29/11) chỉ thêm ~150 -> bánh trái lùi đang KẸT DẦN
+//   phải tới 119 + 0.549 v (80 / 158, 2 lần cách 10 phút lệch nhiều), lùi 119 + 0.540 v
+//   tau kê bánh 54-60 / 66-69 ms (như cũ). Kf khớp bộ cũ trong 1% -> Kf giữ nguyên
+// Mô phỏng (scratchpad charsim tune3.py, bài 5 trên sàn: kê bánh như trên + sàn 30/11 tau 0.82 / 0.63 s, Ks sàn 384 / 292,
+// chiều lùi trái = Ks lùi kê + phần tăng trên sàn = 736; biến thể tau x0.6 / x1.4, Ks sàn -20 / +20 %, Ks theo kê 01/12):
+//   bộ cũ (Kp 6 Kf, Ka 0.85 Kf tau, Ks 1 chiều): RMS trái danh định 25 mm/s, bước 0 -> -300 trái KHÔNG ổn định
+//     (sai số 51 mm/s), xấu nhất 47
+//   + Ks_rev trái 660 (736 / 600 cũng thử; 660 cân giữa các biến thể): danh định 11, lùi trái sai -5 mm/s, xấu nhất 45
+//   + Kp 10 Kf, Ki = Kp / tau sàn, Ka 0.7 Kf tau sàn (CHỌN): danh định 9.9 / 8.2, xấu nhất 30 / 26 (tau x1.4), vọt lố
+//     <= 19 %, PWM rung TB 21-25 / chu kỳ. Trước đây (70 đếm/vòng) bộ này rung 32-41 nên chưa dùng; 140 đếm/vòng
+//     nhiễu lượng tử còn 1/2 -> rung bằng bộ cũ lúc 70 (21-30). Kp 8 Kf: xấu nhất 37-42
+//   Bánh rít / rung trên xe thật: về Kp 6 Kf (trái 3.64 / Ki 4.44 / Ka 0.423, phải 3.32 / 5.27 / 0.297), giữ Ks_rev.
+//   Chưa chạy trên xe; tau sàn vẫn từ 1 bước chưa ổn định (30/11). Bánh trái lùi kẹt là lỗi CƠ KHÍ, Ks_rev chỉ bù.
+//   Lần kê bánh 09:59 (firmware 140 + bộ này): trái lùi chỉ còn 302 + 0.587 v (thêm ~145 như 29/11, sáng nay ~350)
+//   -> ma sát lùi trái THAY ĐỔI giữa các lần. Mô phỏng 2 mức (thêm 145 / 350): Ks_rev 530 / 600 / 660 cho RMS trái
+//   danh định 11.1 / 12.6 / 14.5 và 12.5 / 10.6 / 9.9, sai lùi -5 / -13 / -24 và +13 / +6 / -2 mm/s -> lấy 600 (giữa)
+//   Dự trữ ổn định tuyến tính (scratchpad charsim margins.py: PI rời rạc + ZOH + bậc 1 + cửa sổ 10 + lọc 0.3): trên SÀN
+//   PM 69-80 độ, GM 15-24 dB (tau sàn x0.6 .. x1.4); trên GIÁ KÊ (tau 60 / 71 ms) PM 0-8 độ, GM 0.1-1.3 dB = gần dao
+//   động (mô phỏng bài 5 kê bánh: vọt 53-82 %, có mức không ổn định) -> KHÔNG chạy bài 5 / PID trên giá kê với bộ này
+// ===== Động cơ CŨ (700 đếm/vòng, tới 10/2026), giữ để đối chiếu: Ks 80/85, Kf 4.98/5.12, Ka 0.174/0.176, Kp 5, Ki 150 =====
 // Lấy từ PID_Test kiểu đẩy/phanh (6 lần chạy, PWM khi đã ổn định):
 //   trái: ~832 @155, ~1058 @200, ~1523 @297 mm/s -> Ks ~ 80, Kf ~ 4.85
 //   phải: ~852 @155, ~1070 @200, ~1555 @297 mm/s -> Ks ~ 85, Kf ~ 4.95  (chiều lùi đối xứng)
@@ -49,8 +115,8 @@ static uint16_t prev_cnt_right = 0;
 //   (~1.4% duty, động cơ lọc mất). Chỗ kẹt phải sửa cơ khí, PID chỉ giảm được ảnh hưởng.
 // Đã sửa cơ khí bánh trái, đo lại 24 lần với 5/150: cả 2 bánh RMS 6.1-6.6 mm/s (chỉ còn nhiễu lượng tử),
 //   0 mẫu lệch > 35 mm/s, sai số xác lập |TB| < 2.6 mm/s, Bam_max 18-32, 2 bánh như nhau -> giữ 5/150.
-PID_TypeDef pid_speed_left  = { .Ks = 80.0f, .Kf = 4.98f, .Ka = 0.174f, .Kp = 5.0f, .Ki = 150.0f, .Kd = 0.0f, .out_min = -PWM_MAX, .out_max = PWM_MAX };
-PID_TypeDef pid_speed_right = { .Ks = 85.0f, .Kf = 5.12f, .Ka = 0.176f, .Kp = 5.0f, .Ki = 150.0f, .Kd = 0.0f, .out_min = -PWM_MAX, .out_max = PWM_MAX };
+PID_TypeDef pid_speed_left  = { .Ks = 384.0f, .Ks_rev = 600.0f, .Kf = 0.607f, .Ka = 0.349f, .Kp = 6.07f, .Ki = 7.40f, .Kd = 0.0f, .out_min = -PWM_MAX, .out_max = PWM_MAX };
+PID_TypeDef pid_speed_right = { .Ks = 292.0f, .Ks_rev = 0.0f,   .Kf = 0.554f, .Ka = 0.244f, .Kp = 5.54f, .Ki = 8.79f, .Kd = 0.0f, .out_min = -PWM_MAX, .out_max = PWM_MAX };
 uint8_t motor_hw_ok = 0;                   // 1: PB0/PA3 đã là chân PWM (CubeMX), 0: khóa động cơ
 volatile float target_speed_left  = 0.0f;  // Vận tốc mong muốn (mm/s), đặt bằng Motor_SetSpeed()
 volatile float target_speed_right = 0.0f;
@@ -60,21 +126,23 @@ volatile uint8_t motor_pid_enable = 0;     // 1: chạy vòng PID, 0: tắt PID 
 float speed_left_mms  = 0.0f;              // Vận tốc đo đã lọc (mm/s)
 float speed_right_mms = 0.0f;
 int32_t pwm_left = 0, pwm_right = 0;       // Duty đang xuất (-PWM_MAX..PWM_MAX)
+#if APP_OLD_TESTS   /* bài test động cơ cũ (app_config.h) */
 // Ghi đáp ứng cho PID_Test(): ngắt TIM9 ghi 1 mẫu / 2ms khi pid_log_count < PID_LOG_SIZE
 static PIDLog_TypeDef pid_log[PID_LOG_SIZE];
 static volatile uint16_t pid_log_count = PID_LOG_SIZE;  // = PID_LOG_SIZE: không ghi
 // Vận tốc đặt của từng bước thử (mm/s): tăng tốc, tăng khi đang chạy, giảm, đảo chiều, dừng
 static const float pid_test_speeds[PID_TEST_STAGES] = { 200.0f, 300.0f, 150.0f, -150.0f, 0.0f };
+#endif /* APP_OLD_TESTS */
 
 // Vòng ngoài (ngắt TIM9 ghi, luồng chính đọc)
 float dist_left_mm = 0.0f, dist_right_mm = 0.0f;
 float odo_x_mm = 0.0f, odo_y_mm = 0.0f;
 // MOTION_HOLD: đứng giữ hướng + lùi khỏi tường quá gần + tự căn vuông góc với tường trước (Hold_Update)
-typedef enum { MOTION_IDLE, MOTION_STRAIGHT, MOTION_TURN, MOTION_HOLD, MOTION_CURVE } MotionMode;
+typedef enum { MOTION_IDLE, MOTION_STRAIGHT, MOTION_TURN, MOTION_HOLD, MOTION_CURVE, MOTION_BACK } MotionMode;
 // MOTION_WALL: đi thẳng bị tường trước chặn (ngắt đặt) / đã căn xong (Wall_Align đặt)
 // MOTION_CURVE_BLOCKED: cua cong hủy vì phía rẽ có tường, xe dừng ở tâm ô góc
 typedef enum { MOTION_OK, MOTION_RUNNING, MOTION_ABORT, MOTION_TIMEOUT, MOTION_NOT_READY, MOTION_LIFTED,
-               MOTION_WALL, MOTION_WALL_FAIL, MOTION_CURVE_BLOCKED } MotionResult;
+               MOTION_WALL, MOTION_WALL_FAIL, MOTION_CURVE_BLOCKED, MOTION_NO_WALL } MotionResult;   // NO_WALL: Back_Align
 static volatile MotionMode   motion_mode   = MOTION_IDLE;
 static volatile MotionResult motion_result = MOTION_OK;
 static volatile float heading_target   = 0.0f;   // Hướng cần giữ / cần quay tới (độ, TUYỆT ĐỐI -> sai số không cộng dồn)
@@ -90,14 +158,33 @@ static volatile float motion_abort_deg = MOTION_ABORT_DEG;
 static volatile float motion_max_err   = 0.0f;   // Báo cáo: đi thẳng = |lệch hướng| lớn nhất, quay = góc vượt quá đích lớn nhất
 static volatile float motion_turn_dir  = 1.0f;   // Chiều quay đang chạy: 1 trái, -1 phải
 uint8_t wall_guard = 1;
+uint8_t wall_avoid_enable = AVOID_ENABLE;
+volatile uint32_t wall_avoid_ticks = 0U;
+volatile float wall_avoid_min_gap = 99.0f;
+float   turn_speed_dps = TURN_SPEED_DPS;      // Tốc độ quay tại chỗ tối đa (Turn_Angle), Gyro_Wall_Test đổi
+uint8_t curve_side_check = 1;              // 1: cua cong kiểm tường phía rẽ (có tường: hủy cua). Curve_Test tắt
 uint8_t wall_center = 1;
 static float wall_center_e = 0.0f;               // Lệch ngang tương đối đã lọc (dương = lệch trái, xem WALL_CENTER_)
+uint8_t wall_frame_enable = MOTION_HSM;          // Sửa hệ hướng theo vách bên (pid.h WALL_FRAME_*): chỉ bản mê cung
+volatile uint16_t wall_frame_fixes = 0U;
+volatile float wall_frame_last_deg = 0.0f;
 static float wall_gain = 0.0f;                  // Độ nhạy căn tường g (r / độ) đã đo, 0 = chưa đo (xem pid.h)
 static float wall_gain_ir = 0.0f;                // TB 2 mắt trước lúc đo g (g đổi theo khoảng cách)
 static float heading_rate_f = 0.0f;              // Tốc độ quay (gyro) đã lọc cho khâu D (độ/s, dương = trái)
 static volatile uint8_t hold_active = 0;         // Đứng giữ hướng: 1 = đang quay về hướng đích
 static uint8_t heading_set = 0;                  // 0: chưa lấy hướng gốc
 float yaw_scale = YAW_SCALE;                     // Độ nhạy gyro đang dùng (Gyro_Spin_Calibrate sửa lúc chạy)
+// Kết thúc chuyển động: bản test -> motion_mode = IDLE + motion_result; HSM -> chỉ báo sự kiện cho bộ phân xử
+static uint16_t mo_settle_ticks = 0;            // Đếm đứng yên sau khi tới đích (MOTION_SETTLE_MS)
+static uint8_t  pid_running = 0;                // PID vận tốc đang xuất PWM
+#if MOTION_HSM
+static uint8_t  mech_done = 0;                  // Đã báo xong chuyển động của trạng thái hiện tại: giữ vận tốc 0
+static uint8_t  straight_brake = 0;             // ST_STRAIGHT_BRAKE "dừng ngay" (tường trước): tiến 0, chỉ giữ hướng
+static uint8_t  straight_arrived_evt = 0;       // Đã báo EVT_PHASE_DONE "tới đích" của đoạn thẳng này
+static uint8_t  straight_in_brake = 0;          // Trạng thái HSM hiện tại là ST_STRAIGHT_BRAKE (Motion_PID_Step_2ms)
+static uint8_t  straight_hit = 0;               // Trong ST_STRAIGHT_BRAKE đã vào MOVE_TOL_MM ít nhất 1 lần (pid.h MOVE_RETRY_MM)
+volatile uint8_t motor_output_enable = 1;       // FEAT_MOTOR_OUTPUT: 0 = mọi CCR TIM1 / TIM5 = 0 (thả trôi)
+#endif
 
 // Ghi dữ liệu cho Gyro_Spin_Calibrate (ngắt TIM9 ghi 1 mẫu / SPIN_CAL_DECIM chu kỳ khi spin_rec_n < SPIN_CAL_MAX)
 typedef struct {
@@ -107,11 +194,35 @@ typedef struct {
 } SpinRec;
 static SpinRec spin_rec[SPIN_CAL_MAX];
 static volatile uint16_t spin_rec_n = SPIN_CAL_MAX;   // = SPIN_CAL_MAX: không ghi
+
+// Cho bài đo khác (motor_char.c) mượn bộ đệm 36KB của Gyro_Spin_Calibrate lúc nó không chạy.
+// Trả NULL nếu đang hiệu chỉnh. Gyro_Spin_Calibrate chạy sau đó sẽ ghi đè dữ liệu của bên mượn
+void *Spin_BorrowBuffer(uint32_t *bytes)
+{
+    if (spin_rec_n < SPIN_CAL_MAX) {
+        *bytes = 0U;
+        return NULL;
+    }
+    *bytes = (uint32_t)sizeof(spin_rec);
+    return spin_rec;
+}
 static uint8_t spin_rec_div = 0;
 
 static char msg[200];                      // Bộ đệm in USB của module này
 
 static void Curve_Params(void);            // Cua cong: D + bảng vận tốc dọc cung (tính 1 lần, xem CUA CONG bên dưới)
+
+// ===== HỒ SƠ TỐC ĐỘ (pid.h MPROF_*): hãm / ramp / giới hạn cua theo giai đoạn mê cung =====
+static const MotionProfile mprof[MPROF_N] = {
+    { MOVE_DECEL_MMS2, MAX_ACCEL_MMS2, CURVE_WHEEL_MAX_MMS, CURVE_A_LAT_MAX_MMS2, CURVE_A_WHEEL_MAX_MMS2,
+      CURVE_EXIT_ACCEL_MMS2 },                                                                    // BASE
+    { MP_SEARCH_DECEL_MMS2, MP_SEARCH_RAMP_MMS2, MP_SEARCH_WHEEL_MAX_MMS, MP_SEARCH_A_LAT_MMS2, MP_SEARCH_A_WHEEL_MMS2,
+      MP_SEARCH_EXIT_ACCEL_MMS2 },                                                                // SEARCH
+    { MP_RUN_DECEL_MMS2, MP_RUN_RAMP_MMS2, MP_RUN_WHEEL_MAX_MMS, MP_RUN_A_LAT_MMS2, MP_RUN_A_WHEEL_MMS2,
+      MP_RUN_EXIT_ACCEL_MMS2 },                                                                   // RUN
+};
+static volatile uint8_t mp_sel = MPROF_BASE;        // Hồ sơ đang dùng (luồng chính đổi khi đứng yên, ngắt đọc)
+#define MP                    (&mprof[mp_sel])
 
 // ===== ĐIỀU KHIỂN ĐỘNG CƠ =====
 // Kiểm tra CubeMX đã đổi PB0 -> TIM1_CH2N, PA3 -> TIM5_CH4 chưa.
@@ -150,7 +261,20 @@ void Motor_Write(volatile uint32_t *ccr_in1, volatile uint32_t *ccr_in2, int32_t
 // Xuất duty cho cả 2 động cơ, dương = chạy tới, 0 = phanh. Xe đang bị nhấc: luôn phanh
 void Motor_SetPWM(int32_t left, int32_t right)
 {
+#if MOTION_HSM
+    // HSM: tắt FEAT_MOTOR_OUTPUT -> KHÔNG BAO GIỜ ghi CCR khác 0 (IN1 = IN2 = 0: thả trôi, đẩy xe bằng tay được).
+    // Nhấc xe / va chạm do bộ phân xử xử lý (PAUSED: phanh trong 2 ms), không chặn ở đây (FEAT_LIFT_DETECT tắt thì chạy)
+    if (!motor_output_enable) {
+        pwm_left = pwm_right = 0;
+        MOTOR_L_IN1_CCR = 0U;
+        MOTOR_L_IN2_CCR = 0U;
+        MOTOR_R_IN1_CCR = 0U;
+        MOTOR_R_IN2_CCR = 0U;
+        return;
+    }
+#else
     if (robot_lifted) left = right = 0;
+#endif
     pwm_left  = left;
     pwm_right = right;
     Motor_Write(&MOTOR_L_IN1_CCR, &MOTOR_L_IN2_CCR, MOTOR_L_SIGN * left);
@@ -194,9 +318,9 @@ float PID_Compute(PID_TypeDef *pid, float setpoint, float measure, float dt)
     //   Ks: vượt ma sát theo chiều quay, Kf: tỉ lệ với vận tốc, Ka: tỉ lệ với gia tốc (động cơ có quán tính)
     float accel = (setpoint - pid->prev_setpoint) / dt;
     pid->prev_setpoint = setpoint;
-    float feedforward = pid->Kf * setpoint + pid->Ka * accel;
+    float feedforward = pid->Kf * setpoint + pid->Ka * accel + pid->ff_extra;
     if (setpoint > 0.0f) feedforward += pid->Ks;
-    if (setpoint < 0.0f) feedforward -= pid->Ks;
+    if (setpoint < 0.0f) feedforward -= (pid->Ks_rev > 0.0f) ? pid->Ks_rev : pid->Ks;
     float integral_new = pid->integral + pid->Ki * error * dt;
     float out = feedforward + pid->Kp * error + integral_new + pid->Kd * derivative;
 
@@ -234,18 +358,135 @@ float Ramp(float current, float target, float max_step)
     if (target < current - max_step) return current - max_step;
     return target;
 }
+// Gia tốc tối đa khi TĂNG |vận tốc đặt| của 1 bánh (vận tốc đặt v, PWM vừa xuất pwm, gia tốc ramp chu kỳ trước a_prev):
+// phần PWM không phải để tăng tốc (|pwm| theo chiều chạy - Ka a_prev = FF tốc độ + P + I + lái) cộng Ka a không vượt
+// PWM_MAX - STRAIGHT_PWM_HEADROOM (xem pid.h) -> PWM giữ ở ngưỡng, còn STRAIGHT_PWM_HEADROOM để lái. Lấy PWM THẬT nên
+// tự theo pin / tải / tau thật (mô phỏng: chỉ theo mô hình Ks + Kf v + I thì pin yếu 20% ở trần 1600 lệch hướng 24 độ).
+// Âm (vận tốc đặt giảm dần dù đích cao hơn) khi đã quá ngưỡng, chỉ trên STRAIGHT_VLIM_MIN_MMS (bánh kẹt ở tốc độ thấp
+// không làm vận tốc đặt đổi chiều). Ka = 0 hoặc v = 0: a_lim
+static float Ramp_AccelLimit(const PID_TypeDef *p, float v, int32_t pwm, float a_prev, float a_lim)
+{
+    float a = a_lim;
+    if ((p->Ka > 0.0f) && (v != 0.0f)) {
+        const float dir  = (v > 0.0f) ? 1.0f : -1.0f;
+        const float base = dir * ((float)pwm - p->Ka * a_prev);
+        a = ((float)(PWM_MAX - STRAIGHT_PWM_HEADROOM) - base) / p->Ka;
+        if (a > a_lim)  a = a_lim;
+        if (a < -a_lim) a = -a_lim;
+        if ((a < 0.0f) && (fabsf(v) <= STRAIGHT_VLIM_MIN_MMS)) a = 0.0f;
+    }
+    return a;
+}
+// 1 bánh: |vận tốc đặt| đang tăng thì bước a_up, đang giảm thì a_lim. *up = 1 nếu đang tăng
+static float Ramp_Wheel(float ref, float target, float a_up, float a_lim, uint8_t *up)
+{
+    const float d = target - ref;
+    *up = (uint8_t)(((d > 0.0f) && (ref >= 0.0f)) || ((d < 0.0f) && (ref <= 0.0f)));
+    return Ramp(ref, target, (*up ? a_up : a_lim) * CONTROL_DT);
+}
+// Giới hạn ramp vận tốc đặt: đi thẳng / cua theo hồ sơ tốc độ (MPROF_*, BASE = MAX_ACCEL_MMS2), chế độ khác MAX_ACCEL_MMS2
+static float Ramp_Limit(void)
+{
+    const MotionMode m = motion_mode;
+    return ((m == MOTION_STRAIGHT) || (m == MOTION_CURVE)) ? MP->ramp_mms2 : MAX_ACCEL_MMS2;
+}
+
+// ===== GHI DỮ LIỆU CHO Straight_Test (ngắt TIM9, cuối Motor_Speed_Control) =====
+typedef struct {
+    int16_t cnt_l, cnt_r;    // Số đếm từ đầu lần chạy (đã nhân ENC_*_SIGN)
+    int16_t pwm_l, pwm_r;    // Duty vừa xuất
+    int16_t ref;             // Vận tốc đặt tâm xe sau ramp (mm/s)
+    int16_t gz;              // yaw_rate_dps x 10
+    int8_t  herr;            // (hướng đích - hướng gyro) / ST_HERR_DEG (0.1 độ), kẹp +-127 (+-12.7 độ)
+    int8_t  ax, ay;          // (gia tốc kế thô - mốc đứng yên) / STRAIGHT_IMU_DIV, trục chip, kẹp +-127
+    int8_t  wsteer;          // Góc lái thêm theo IR tường bên (tránh tường + cân giữa ô), 0.1 độ, kẹp +-12.7
+    uint8_t flags;           // ST_F_*; bit 6-7: đoạn (đi thẳng: 0 trước, 1 chạy, 2 sau; quay tròn: 0 trước, 1 tăng tốc,
+                             // 2 đều, 3 giảm tốc / sau; cua: 0 trước, 1 tiếp cận, 2 cung, 3 ra / sau)
+} StRec;                     // 18 byte (có 1 byte đệm)
+#define ST_F_CEIL  0x01U     // Trần sức động cơ (Straight_SpeedCeiling) đang thấp hơn tốc độ đặt
+#define ST_F_SAT   0x02U     // |PWM| một bánh >= PWM_MAX - STRAIGHT_PWM_HEADROOM
+#define ST_F_LIFT  0x04U     // Xe bị khóa (nhấc / va chạm)
+#define ST_F_RAMP  0x08U     // Ramp tăng tốc đang bị giới hạn theo PWM còn lại (Ramp_AccelLimit < MAX_ACCEL_MMS2)
+#define ST_F_DRAMP 0x10U     // Phần lái (chênh 2 bánh) đổi nhanh hơn MAX_ACCEL_MMS2: ramp cắt bớt
+#define ST_HERR_DEG 0.1f     // Bước ghi lệch hướng (độ)
+static StRec   *st_buf = NULL, *st_buf2 = NULL;     // Bộ đệm Gyro_Spin_Calibrate (+ ch_log của motor_char cho Curve_Test)
+static uint32_t st_cap1 = 0U, st_cap = 0U;          // Số mẫu bộ đệm 1, tổng
+static volatile uint32_t st_n = 0U;
+static volatile uint8_t  st_active = 0U, st_seg = 0U, st_full = 0U;
+static volatile uint8_t  st_curve = 0U;              // 1: đoạn lấy theo pha cua (St_CurvePhase) thay vì st_seg
+static uint8_t St_CurvePhase(void);
+static StRec *St_P(uint32_t i) { return (i < st_cap1) ? &st_buf[i] : &st_buf2[i - st_cap1]; }
+static uint8_t  st_ramp = 0U, st_dclip = 0U, st_div = 0U, st_decim = STRAIGHT_LOG_DECIM;
+static int32_t  enc_pos_left = 0, enc_pos_right = 0;   // Số đếm cộng dồn (đã nhân ENC_*_SIGN), Motor_Speed_Control
+static int32_t  st_c0l = 0, st_c0r = 0;                // enc_pos lúc bắt đầu lần chạy
+static int16_t  st_ax0 = 0, st_ay0 = 0;                // Mốc gia tốc kế (thô) lúc đứng yên
+static float    st_wall_deg = 0.0f;                    // Góc lái thêm theo IR tường bên chu kỳ này (Motion_Update)
+static float    rot_d_prev = 0.0f;                     // Phần lái (phải - trái) / 2 của vận tốc đặt chu kỳ trước (ROT_*)
+static uint8_t  avoid_active = 0U;                     // Đang né tường / vật (Wall_Avoid): phần lái đổi nhanh hơn
+
+static int8_t St_Sat8(float x)
+{
+    if (x > 127.0f)  return 127;
+    if (x < -127.0f) return -127;
+    return (int8_t)((x >= 0.0f) ? (x + 0.5f) : (x - 0.5f));
+}
+static int16_t St_Sat16(float x)
+{
+    if (x > 32767.0f)  return 32767;
+    if (x < -32767.0f) return -32767;
+    return (int16_t)((x >= 0.0f) ? (x + 0.5f) : (x - 0.5f));
+}
+static void St_Rec(void)
+{
+    if (!st_active) return;
+    if (++st_div < st_decim) return;
+    st_div = 0U;
+    if (st_n >= st_cap) {
+        st_full = 1U;
+        return;
+    }
+    StRec *s = St_P(st_n);
+    const int32_t pl = (pwm_left  >= 0) ? pwm_left  : -pwm_left;
+    const int32_t pr = (pwm_right >= 0) ? pwm_right : -pwm_right;
+    uint8_t f = (uint8_t)((st_curve ? St_CurvePhase() : st_seg) << 6);
+    s->cnt_l = (int16_t)(enc_pos_left  - st_c0l);
+    s->cnt_r = (int16_t)(enc_pos_right - st_c0r);
+    s->pwm_l = (int16_t)pwm_left;
+    s->pwm_r = (int16_t)pwm_right;
+    s->ref   = St_Sat16(0.5f * (ref_speed_left + ref_speed_right));
+    s->gz    = St_Sat16(yaw_rate_dps * 10.0f);
+    s->herr  = St_Sat8((heading_target - Robot_Heading()) / ST_HERR_DEG);
+    s->ax    = St_Sat8((float)(imu_raw[0] - st_ax0) / (float)STRAIGHT_IMU_DIV);
+    s->ay    = St_Sat8((float)(imu_raw[1] - st_ay0) / (float)STRAIGHT_IMU_DIV);
+    s->wsteer = St_Sat8(st_wall_deg * 10.0f);
+    if ((motion_mode == MOTION_STRAIGHT) && (straight_vlim < move_speed_mms - 1.0f)) f |= ST_F_CEIL;
+    if (((pl > pr) ? pl : pr) >= (PWM_MAX - STRAIGHT_PWM_HEADROOM)) f |= ST_F_SAT;
+    if (robot_lifted) f |= ST_F_LIFT;
+    if (st_ramp) f |= ST_F_RAMP;
+    if (st_dclip) f |= ST_F_DRAMP;
+    s->flags = f;
+    st_n = st_n + 1U;
+}
 static void Motion_Update(void);
 // Vòng PID vận tốc, gọi trong ngắt TIM9 mỗi 2ms với số xung encoder vừa đếm được
-void Motor_Speed_Control(int16_t delta_left, int16_t delta_right)
+// 1. CẢM BIẾN (cả 2 bản): encoder -> vận tốc, quãng đường, odometry, lọc IR. HSM: bước 1 của ngắt TIM9
+static void Motor_Sensors_Update(int16_t delta_left, int16_t delta_right)
 {
-    static uint8_t pid_running = 0;
-
-    // 1. Đổi xung -> mm/s rồi lọc thông thấp
-    //    (1 xung trong 2ms ~ 67 mm/s, chưa lọc thì PID bị nhiễu lượng tử rất lớn)
-    float raw_left  = ENC_L_SIGN * delta_left  * MM_PER_COUNT_L / CONTROL_DT;
+    // 1. Đổi xung -> mm/s: quãng đường SPEED_WIN_TICKS chu kỳ gần nhất / thời gian đó, rồi lọc thông thấp
+    //    (1 xung trong 2ms = MM_PER_COUNT / 2ms: ~328 mm/s với 140 số đếm/vòng -> lấy hiệu 1 chu kỳ thì nhiễu rất lớn)
+    static int32_t win_left[SPEED_WIN_TICKS], win_right[SPEED_WIN_TICKS];   // Vị trí của SPEED_WIN_TICKS chu kỳ trước
+    static uint8_t win_idx = 0;
+    float raw_left  = ENC_L_SIGN * delta_left  * MM_PER_COUNT_L / CONTROL_DT;   // Chỉ dùng cộng quãng đường
     float raw_right = ENC_R_SIGN * delta_right * MM_PER_COUNT_R / CONTROL_DT;
-    speed_left_mms  += SPEED_LPF_ALPHA * (raw_left  - speed_left_mms);
-    speed_right_mms += SPEED_LPF_ALPHA * (raw_right - speed_right_mms);
+    enc_pos_left  += ENC_L_SIGN * delta_left;
+    enc_pos_right += ENC_R_SIGN * delta_right;
+    float win_left_mms  = (float)(enc_pos_left  - win_left[win_idx])  * MM_PER_COUNT_L / (SPEED_WIN_TICKS * CONTROL_DT);
+    float win_right_mms = (float)(enc_pos_right - win_right[win_idx]) * MM_PER_COUNT_R / (SPEED_WIN_TICKS * CONTROL_DT);
+    win_left[win_idx]  = enc_pos_left;
+    win_right[win_idx] = enc_pos_right;
+    win_idx = (uint8_t)((win_idx + 1U) % SPEED_WIN_TICKS);
+    speed_left_mms  += SPEED_LPF_ALPHA * (win_left_mms  - speed_left_mms);
+    speed_right_mms += SPEED_LPF_ALPHA * (win_right_mms - speed_right_mms);
 
     // 1b. Quãng đường = cộng dồn vận tốc encoder x 2ms. Dùng vận tốc CHƯA lọc: tổng đúng bằng
     //     số xung x mm/xung, không bị trễ của bộ lọc (vận tốc đã lọc làm quãng đường hụt ~1.4mm khi chạy 300mm/s)
@@ -260,10 +501,27 @@ void Motor_Speed_Control(int16_t delta_left, int16_t delta_right)
 
     // 1c. Lọc nhiễu IR (vòng ngoài dùng để dừng trước tường / tránh tường bên / căn tường)
     IR_Tick();
-
-    // 1d. Xe bị nhấc mà vẫn còn lệnh chạy (luồng chính vừa bật lại đúng lúc nhấc): tắt lại
-    if (robot_lifted && (motor_pid_enable || motion_mode != MOTION_IDLE)) Motion_OnLifted();
-
+}
+static void Motor_Control_Step(void);
+// Bản test (APP_MAZE 0): ngắt TIM9 -> Motor_Speed_Tick -> đây (cảm biến + điều khiển như trước)
+void Motor_Speed_Control(int16_t delta_left, int16_t delta_right)
+{
+    Motor_Sensors_Update(delta_left, delta_right);
+#if !MOTION_HSM
+    // 1d. Lưới an toàn nhấc xe ở ngắt TIM9 (callback I2C chỉ bật cờ robot_lifted, không gọi sang pid.c nữa):
+    //     bị nhấc mà còn lệnh chạy -> hủy, phanh; vừa đặt xuống (cờ về 0) -> hướng + vị trí lúc đặt làm gốc
+    {
+        static uint8_t lifted_prev = 0;
+        if (robot_lifted && (motor_pid_enable || motion_mode != MOTION_IDLE)) Motion_OnLifted();
+        if (lifted_prev && !robot_lifted) Motion_OnPlaced();
+        lifted_prev = robot_lifted;
+    }
+#endif
+    Motor_Control_Step();
+}
+// 2-6. ĐIỀU KHIỂN: vòng ngoài (theo motion_mode) + ramp + PID vận tốc + PWM. HSM: bước 3 của ngắt TIM9
+static void Motor_Control_Step(void)
+{
     // 1e. Vòng ngoài đang đi thẳng / quay thì nó đặt vận tốc cho 2 bánh
     Motion_Update();
 
@@ -285,20 +543,67 @@ void Motor_Speed_Control(int16_t delta_left, int16_t delta_right)
         }
         ref_speed_left  = 0.0f;
         ref_speed_right = 0.0f;
+        rot_d_prev      = 0.0f;
         PID_Reset(&pid_speed_left,  speed_left_mms);
         PID_Reset(&pid_speed_right, speed_right_mms);
+        st_ramp = st_dclip = 0U;
+        St_Rec();
         return;
     }
     pid_running = 1;
 
-    // 3. Vận tốc đặt tăng/giảm dần theo MAX_ACCEL_MMS2 (tránh trượt bánh và bão hòa PWM)
-    ref_speed_left  = Ramp(ref_speed_left,  target_speed_left,  MAX_ACCEL_MMS2 * CONTROL_DT);
-    ref_speed_right = Ramp(ref_speed_right, target_speed_right, MAX_ACCEL_MMS2 * CONTROL_DT);
+    // 3. Vận tốc đặt tăng/giảm dần (tránh trượt bánh và bão hòa PWM), tách 2 thành phần:
+    //    - chung (tâm xe, (trái + phải) / 2): Ramp_Limit (đi thẳng / cua: theo hồ sơ tốc độ, còn lại MAX_ACCEL_MMS2), lúc
+    //      tăng tốc còn giới hạn theo PWM còn lại của bánh chặt hơn (Ramp_AccelLimit)
+    //    - lệch (lái, (phải - trái) / 2): Ramp_Limit riêng (hồ sơ SEARCH / RUN >= gia tốc lệch trong cung)
+    //    Trước 30/11/2026 ramp từng bánh: lúc 2 bánh cùng đang tăng tốc, phần sửa hướng +-dv chỉ nằm ở vận tốc đích (cao
+    //    hơn vận tốc đặt nhiều) nên bị ramp nuốt mất, giữ hướng gần như tắt suốt lúc tăng tốc (mô phỏng trần 1600 trên
+    //    2 m: lệch hướng 5 độ, lệch ngang 50 mm). Quay tại chỗ (chung = 0) vẫn ramp như cũ
+    {
+        const float c_ref = 0.5f * (ref_speed_left + ref_speed_right);
+        const float d_ref = 0.5f * (ref_speed_right - ref_speed_left);
+        const float c_tgt = 0.5f * (target_speed_left + target_speed_right);
+        const float d_tgt = 0.5f * (target_speed_right - target_speed_left);
+        static float a_prev_l = 0.0f, a_prev_r = 0.0f;     // Gia tốc ramp của chu kỳ trước (mm/s^2), từng bánh
+        const float rl0 = ref_speed_left, rr0 = ref_speed_right;
+        const float a_lim = Ramp_Limit();
+        const float a_up  = fminf(Ramp_AccelLimit(&pid_speed_left,  ref_speed_left,  pwm_left,  a_prev_l, a_lim),
+                                  Ramp_AccelLimit(&pid_speed_right, ref_speed_right, pwm_right, a_prev_r, a_lim));
+        uint8_t up;
+        const float c = Ramp_Wheel(c_ref, c_tgt, a_up, a_lim, &up);
+        const float a_d = avoid_active ? fmaxf(AVOID_DIFF_ACCEL_MMS2, a_lim) : a_lim;   // Đang né: lái nhanh hơn
+        const float d = Ramp(d_ref, d_tgt, a_d * CONTROL_DT);
+        if ((c == c_tgt) && (d == d_tgt)) {        // Đã tới: lấy đúng số đích (0 phải đúng 0 để Wheel_PID phanh hẳn)
+            ref_speed_left  = target_speed_left;
+            ref_speed_right = target_speed_right;
+        } else {
+            ref_speed_left  = c - d;
+            ref_speed_right = c + d;
+        }
+        a_prev_l = (ref_speed_left  - rl0) / CONTROL_DT;
+        a_prev_r = (ref_speed_right - rr0) / CONTROL_DT;
+        st_ramp = (uint8_t)((a_up < a_lim) && up);
+        st_dclip = (uint8_t)(fabsf(d_tgt - d_ref) > a_d * CONTROL_DT + 0.01f);
+    }
+
+    // 3b. Feedforward phần QUAY của thân xe (xem ROT_* ở pid.h): Ka mỗi bánh trong PID_Compute tính theo gia tốc của
+    //     bánh đó = gia tốc chung -+ gia tốc lái; ở đây trả lại (1 - ROT_KA_FACTOR) x phần lái, cộng bù ma sát chống quay
+    {
+        const float d   = 0.5f * (ref_speed_right - ref_speed_left);
+        const float a_d = (d - rot_d_prev) / CONTROL_DT;
+        const float v   = 0.5f * (ref_speed_left + ref_speed_right);
+        const float q   = 2.0f * d / TRACK_WIDTH_MM * ROT_FRICTION_LEVER_MM;   // Vận tốc ngang điểm trượt (mm/s)
+        const float fr  = ROT_FRICTION_PWM * q / sqrtf(v * v + q * q + ROT_FRICTION_V0_MMS * ROT_FRICTION_V0_MMS);
+        rot_d_prev = d;
+        pid_speed_left.ff_extra  =  pid_speed_left.Ka  * (1.0f - ROT_KA_FACTOR) * a_d - fr;   // Quay trái: trái lùi bớt
+        pid_speed_right.ff_extra = -pid_speed_right.Ka * (1.0f - ROT_KA_FACTOR) * a_d + fr;
+    }
 
     // 4. Tính PID và xuất PWM
     Motor_SetPWM(Wheel_PID(&pid_speed_left,  ref_speed_left,  speed_left_mms),
                  Wheel_PID(&pid_speed_right, ref_speed_right, speed_right_mms));
 
+#if APP_OLD_TESTS   /* bài test động cơ cũ (app_config.h) */
     // 5. Đang chạy PID_Test() thì ghi lại mẫu này
     if (pid_log_count < PID_LOG_SIZE) {
         PIDLog_TypeDef *s = &pid_log[pid_log_count];
@@ -310,6 +615,8 @@ void Motor_Speed_Control(int16_t delta_left, int16_t delta_right)
         s->pwm_r  = (int16_t)pwm_right;
         pid_log_count++;
     }
+#endif /* APP_OLD_TESTS */
+    St_Rec();                              // 6. Straight_Test đang ghi
 }
 // Ngắt TIM9 mỗi 2ms: đếm xung encoder vừa chạy được rồi chạy vòng PID vận tốc
 void Motor_Speed_Tick(void)
@@ -324,6 +631,12 @@ void Motor_Speed_Tick(void)
     prev_cnt_right = curr_cnt_right;
 
     Motor_Speed_Control(delta_pulse_left, delta_pulse_right);
+}
+// Số đếm TIM3 (trái) / TIM2 (phải) mà Motor_Speed_Tick vừa đọc ở chu kỳ này (chưa nhân ENC_*_SIGN)
+void Motor_EncoderCounts(uint16_t *left, uint16_t *right)
+{
+    *left  = prev_cnt_left;
+    *right = prev_cnt_right;
 }
 // ĐẶT VẬN TỐC MONG MUỐN cho 2 bánh (mm/s, dương = chạy tới, âm = chạy lùi)
 // Gọi lúc nào cũng được; xe tăng/giảm tốc dần tới giá trị mới. Đặt (0, 0) để giảm tốc rồi dừng.
@@ -382,15 +695,51 @@ static float Motion_Profile(float remaining, float v_max, float decel)
     if (v > v_max) v = v_max;
     return (remaining >= 0.0f) ? v : -v;
 }
+// Đường hãm tới điểm DỪNG theo hồ sơ tốc độ, 2 bậc (pid.h MP_STOP_TAIL_MMS): xa thì hãm MP->decel tới MP_STOP_TAIL_MMS
+// ở r_t = tail^2 / (2 MOVE_DECEL_MMS2) trước đích, gần hơn r_t hãm nhẹ MOVE_DECEL_MMS2. Hồ sơ BASE (hãm = MOVE_DECEL): như cũ
+static float Stop_Profile(float remaining, float v_max)
+{
+    const float d = MP->decel_mms2, d0 = MOVE_DECEL_MMS2;
+    const float r = fabsf(remaining), r_t = MP_STOP_TAIL_MMS * MP_STOP_TAIL_MMS / (2.0f * d0);
+    float v;
+    if (d <= d0) return Motion_Profile(remaining, v_max, d);
+    v = (r <= r_t) ? sqrtf(2.0f * d0 * r) : sqrtf(MP_STOP_TAIL_MMS * MP_STOP_TAIL_MMS + 2.0f * d * (r - r_t));
+    if (v > v_max) v = v_max;
+    return (remaining >= 0.0f) ? v : -v;
+}
+// KẾT THÚC CHUYỂN ĐỘNG (ngắt). Bản test: motion_mode = IDLE + motion_result (API chặn đọc). HSM: KHÔNG đổi trạng thái,
+// chỉ báo bộ phân xử (Robot_MotionReport: event_flags + kết quả MRES_*), rồi giữ vận tốc 0 tới khi trạng thái đổi
+static void Motion_Finish(MotionResult r, uint32_t evt, uint8_t mres)
+{
+#if MOTION_HSM
+    motion_result = r;
+    if (!mech_done) {
+        mech_done = 1;
+        Robot_MotionReport(evt, mres);
+    }
+#else
+    (void)evt;
+    (void)mres;
+    motion_mode   = MOTION_IDLE;
+    motion_result = r;
+#endif
+}
+#if MOTION_HSM
+#define MFIN(r, evt, mres)    Motion_Finish((r), (evt), (mres))
+#define MEVT(evt)             Robot_RaiseEvent(evt)
+#else
+#define MFIN(r, evt, mres)    Motion_Finish((r), 0U, 0U)      // evt / mres không dùng ở bản test
+#define MEVT(evt)             ((void)0)
+#endif
 // Vận tốc tối đa khi thấy tường trước (IR front, thang IRFR): từ move_speed_mms ở WALL_SLOW_IR giảm tới
 // WALL_APPROACH_MMS ở WALL_TARGET_IR. Nội suy v^2 theo 1/sqrt(IR) (~ khoảng cách nếu IR ~ 1/d^2) -> hãm gần đều
 static float Wall_SpeedLimit(float front)
 {
     float v_max = move_speed_mms, v_min = WALL_APPROACH_MMS;
     if (front <= WALL_SLOW_IR) return v_max;
-    // Đặt nhanh hơn MAX_SPEED_MMS: động cơ có thể không chạy tới move_speed_mms -> dựng đường hãm từ vận tốc đã đạt
-    // thật. Dựng theo số đặt (vd 1000 trong khi xe chỉ chạy ~550) thì hãm quá muộn: mô phỏng đâm tường
-    if (v_max > MAX_SPEED_MMS) v_max = fmaxf(MAX_SPEED_MMS, straight_vpeak);
+    // Đặt nhanh hơn STRAIGHT_VLIM_MIN_MMS: động cơ có thể không chạy tới move_speed_mms -> dựng đường hãm từ vận tốc đã
+    // đạt thật. Dựng theo số đặt (vd 1000 trong khi xe chỉ chạy ~550) thì hãm quá muộn: mô phỏng đâm tường
+    if (v_max > STRAIGHT_VLIM_MIN_MMS) v_max = fmaxf(STRAIGHT_VLIM_MIN_MMS, straight_vpeak);
     if (v_max <= v_min) return v_max;
     float u_t = 1.0f / sqrtf(WALL_TARGET_IR), u_s = 1.0f / sqrtf(WALL_SLOW_IR);
     float frac = (1.0f / sqrtf(front) - u_t) / (u_s - u_t);   // 1: ở WALL_SLOW_IR, 0: ở WALL_TARGET_IR
@@ -398,14 +747,19 @@ static float Wall_SpeedLimit(float front)
     return sqrtf(v_min * v_min + (v_max * v_max - v_min * v_min) * frac);
 }
 // Trần vận tốc đi thẳng theo SỨC ĐỘNG CƠ (xem STRAIGHT_PWM_HEADROOM, pid.h), gọi mỗi 2ms lúc đang đi thẳng.
-// Bánh nào gần hết PWM: trần = vận tốc thật đang chạy (không dưới MAX_SPEED_MMS); không thì nâng trần dần tới số đặt
+// Bánh nào gần hết PWM: trần = vận tốc thật đang chạy (không dưới STRAIGHT_VLIM_MIN_MMS); không thì nâng dần tới số đặt
+// Đang tăng tốc (vận tốc đặt tâm sau ramp còn thấp hơn đích quá 2 bước ramp): không hạ trần, Ramp_AccelLimit đã giữ
+// PWM. Hạ trần ở đây lúc tăng tốc thì khâu P / I vượt ngưỡng chốc lát là trần tụt về vận tốc đang chạy rồi chỉ nâng lại
+// STRAIGHT_VLIM_RISE_MMS2 (mô phỏng 30/11/2026: trần 1600 trên 2 m chỉ đạt ~1080 mm/s)
 static float Straight_SpeedCeiling(void)
 {
     const int32_t pl = (pwm_left  >= 0) ? pwm_left  : -pwm_left;
     const int32_t pr = (pwm_right >= 0) ? pwm_right : -pwm_right;
+    const uint8_t ramping = (0.5f * fabsf(target_speed_left + target_speed_right) -
+                             0.5f * fabsf(ref_speed_left + ref_speed_right)) > 2.0f * Ramp_Limit() * CONTROL_DT;
     float ref;
-    if (((pl > pr) ? pl : pr) >= (PWM_MAX - STRAIGHT_PWM_HEADROOM)) {
-        straight_vlim = fminf(straight_vlim, fmaxf(0.5f * fabsf(speed_left_mms + speed_right_mms), MAX_SPEED_MMS));
+    if (!ramping && (((pl > pr) ? pl : pr) >= (PWM_MAX - STRAIGHT_PWM_HEADROOM))) {
+        straight_vlim = fminf(straight_vlim, fmaxf(0.5f * fabsf(speed_left_mms + speed_right_mms), STRAIGHT_VLIM_MIN_MMS));
     } else {
         straight_vlim = fminf(straight_vlim + STRAIGHT_VLIM_RISE_MMS2 * CONTROL_DT, move_speed_mms);
     }
@@ -415,18 +769,83 @@ static float Straight_SpeedCeiling(void)
 }
 // Cân giữa ô (đi thẳng tới, xem WALL_CENTER_ ở pid.h): góc lái thêm (độ, dương = sang trái) từ 2 mắt bên.
 // v: vận tốc đặt hiện tại, front: mắt trước gần hơn. Không có tường bên / tường trước quá gần: 0 (chỉ giữ hướng gyro)
+// ----- SỬA HỆ HƯỚNG THEO VÁCH BÊN (pid.h WALL_FRAME_*), mỗi chu kỳ khi đi thẳng -----
+typedef struct { float s0, n, sx, sz, sxx, sxz, szz; } WallFrameFit;   // Hồi quy z theo x = s - s0
+static WallFrameFit wf_fit[2];                   // 0 vách trái, 1 vách phải
+static float wf_yb = 0.0f, wf_s_prev = 0.0f, wf_h = 0.0f;   // Dời ngang tin theo gyro, quãng / hướng đích chu kỳ trước
+static uint8_t wf_on = 0U;
+static void Wall_FrameFitReset(WallFrameFit *f)
+{
+    f->n = f->sx = f->sz = f->sxx = f->sxz = f->szz = 0.0f;
+}
+static void Wall_FrameReset(void)
+{
+    Wall_FrameFitReset(&wf_fit[0]);
+    Wall_FrameFitReset(&wf_fit[1]);
+    wf_on = 0U;
+}
+static void Wall_FrameUpdate(float v, float front)
+{
+    const float s = Robot_Distance();
+    const float beta = Robot_Heading() - heading_target;           // Lệch hướng xe tin (độ, gồm lái cân giữa / né)
+    uint8_t side;
+    if (!wall_frame_enable || v < WALL_FRAME_MIN_MMS || front > WALL_CENTER_FRONT_IR || fabsf(beta) > 10.0f ||
+        (wf_on && (heading_target != wf_h || fabsf(s - wf_s_prev) > 10.0f))) {
+        Wall_FrameReset();                                          // Đổi đoạn / hướng / ngắt quãng: bắt đầu lại
+        if (!wall_frame_enable || v < WALL_FRAME_MIN_MMS || front > WALL_CENTER_FRONT_IR || fabsf(beta) > 10.0f) return;
+    }
+    if (!wf_on) {
+        wf_on = 1U;
+        wf_yb = 0.0f;
+    } else {
+        wf_yb += (s - wf_s_prev) * sinf(beta * DEG2RAD);
+    }
+    wf_s_prev = s;
+    wf_h = heading_target;
+    for (side = 0U; side < 2U; side++) {
+        WallFrameFit *f = &wf_fit[side];
+        const float d = (side != 0U) ? IR_R_MM() : IR_L_MM();
+        float x, z;
+        if (d > WALL_FRAME_PRESENT_MM) {
+            Wall_FrameFitReset(f);
+            continue;
+        }
+        z = (side != 0U) ? (wf_yb - d) : (wf_yb + d);              // Hệ số góc theo s = sin(lệch hệ hướng)
+        if (f->n == 0.0f) f->s0 = s;
+        x = s - f->s0;
+        f->n += 1.0f; f->sx += x; f->sz += z; f->sxx += x * x; f->sxz += x * z; f->szz += z * z;
+        if (x >= WALL_FRAME_WIN_MM && f->n >= (float)WALL_FRAME_MIN_N) {
+            const float den = f->n * f->sxx - f->sx * f->sx;
+            if (den > 1e-3f) {
+                const float b = (f->n * f->sxz - f->sx * f->sz) / den;
+                const float a = (f->sz - b * f->sx) / f->n;
+                const float rss = f->szz - a * f->sz - b * f->sxz;
+                const float rms = sqrtf(fmaxf(rss, 0.0f) / f->n);
+                const float e_deg = asinf(Clamp(b, 0.5f)) * (180.0f / 3.14159265f);
+                if (rms <= WALL_FRAME_RES_MM && fabsf(e_deg) <= WALL_FRAME_MAX_DEG) {
+                    const float corr = WALL_FRAME_GAIN * e_deg;
+                    yaw_angle -= corr / yaw_scale;                  // Gyro tin lệch trái hơn thật e -> bớt e (ngắt cùng mức
+                    wall_frame_last_deg = corr;                     // ưu tiên với callback I2C: không cần tắt ngắt)
+                    wall_frame_fixes++;
+                    Wall_FrameReset();                              // Hệ hướng vừa đổi: đo lại từ đầu
+                    return;
+                }
+            }
+            Wall_FrameFitReset(f);
+        }
+    }
+}
 static float Wall_CenterOffset(float v, float front)
 {
-    float l = IR_L_Filt(), r = IR_R_Filt();
-    float l0 = IR_L_ToRef((uint16_t)WALL_CENTER_L_IR), r0 = WALL_CENTER_R_IR;   // Cùng thang với IR_L_Filt / IR_R_Filt
-    uint8_t has_l = l >= IR_L_ToRef((uint16_t)WALL_SIDE_PRESENT_IR);           // Ngưỡng theo IRL thô của print_LED
-    uint8_t has_r = r >= WALL_SIDE_PRESENT_IR;
+    const float dl = IR_L_MM(), dr = IR_R_MM();          // Mép thân - vách trái / phải (mm, bảng mắt bên)
+    uint8_t has_l = dl <= WALL_SIDE_PRESENT_MM;
+    uint8_t has_r = dr <= WALL_SIDE_PRESENT_MM;
     if (front > WALL_CENTER_FRONT_IR || (!has_l && !has_r)) {
         wall_center_e = 0.0f;
         return 0.0f;
     }
-    float el = has_l ? 1.0f - sqrtf(l0 / l) : 0.0f;    // Lệch trái theo tường trái
-    float er = has_r ? sqrtf(r0 / r) - 1.0f : 0.0f;    // Lệch trái theo tường phải
+    float el = has_l ? (SIDE_WALL_EDGE_MM - dl) / SIDE_EYE_WALL_MM : 0.0f;    // Lệch trái theo tường trái
+    float er = has_r ? (dr - SIDE_WALL_EDGE_MM) / SIDE_EYE_WALL_MM : 0.0f;    // Lệch trái theo tường phải
     float e  = (has_l && has_r) ? 0.5f * (el + er) : el + er;
     wall_center_e += (CONTROL_DT / (WALL_CENTER_TAU_S + CONTROL_DT)) * (e - wall_center_e);
     float k_v = fminf(v / WALL_CENTER_FULL_MMS, 1.0f);   // Chậm thì lái ít (đứng yên: 0)
@@ -435,7 +854,7 @@ static float Wall_CenterOffset(float v, float front)
 // ===== ĐỨNG GIỮ HƯỚNG + TƯỜNG TRƯỚC (MOTION_HOLD, chạy trong ngắt TIM9 mỗi 2ms) =====
 // Đứng yên giữ hướng (xoay tay thì quay về). Có wall_guard:
 //   - mắt trước > WALL_STOP_IR: lùi chậm (vẫn giữ hướng) tới dưới WALL_TARGET_IR -> luôn IR < WALL_STOP_IR
-//   - CÓ TƯỜNG = cả 2 mắt trước >= WALL_PRESENT_IR (600). Xe đứng yên: còn xa thì tiến chậm tới ~WALL_TARGET_IR,
+//   - CÓ TƯỜNG = cả 2 mắt trước >= WALL_PRESENT_IR (800). Xe đứng yên: còn xa thì tiến chậm tới ~WALL_TARGET_IR,
 //     dừng, tự căn vuông góc, rồi đo lại offset gyro Z và ĐẶT LẠI HƯỚNG MPU: hướng vuông góc với tường = hướng đang
 //     giữ (ws_href)
 // Căn tường (mô hình gần vuông góc: lệch r = (FL - FR)/(FL + FR) = g x (hướng - hướng vuông góc)):
@@ -462,6 +881,7 @@ static float    ws_h0;                    // Hướng lúc bắt đầu căn (gi
 static float    ws_href;                  // Hướng đang giữ = hướng sẽ gán cho pháp tuyến tường
 static float    ws_hperp;                 // Hướng gyro lúc vuông góc (hệ trước khi đặt lại)
 static float    ws_prev_step, ws_dir, ws_rf;
+static float    wa_href;                  // Căn tường trước: hướng xe được lệnh đi = hướng gán cho pháp tuyến tường
 static uint8_t  ws_it, ws_probe, ws_latched;
 static uint32_t wz_last;                  // WS_ZERO: imu_sample_count lần trước
 static float    wz_sum, wz_sq, wz_half;
@@ -735,18 +1155,27 @@ static float   cv_elat;                  // Lệch ngang so với quỹ đạo m
 static float   cv_wff_f;                 // Vận tốc góc mẫu đã lọc như heading_rate_f (khâu D)
 static uint8_t cv_checked, cv_blocked, cv_settled, cv_side_prev, cv_edge_seen;
 static float   cv_s_edge, cv_edge_corr;
+static float   cv_check_ir = 0.0f, cv_check_thr = 0.0f;   // Mép thân - vách phía rẽ (mm) + ngưỡng lúc kiểm (báo cáo)
 static float   cv_enc0, cv_gyro0;        // Lúc vào cung: góc theo encoder / gyro (độ) -> cv_slip lúc ra cung
 static float   cv_v_app;                 // Pha A: trần tốc độ tiếp cận (rồi hãm theo sqrt về cv_v_entry ở đầu cung)
 static uint8_t cv_chain = 0;             // 1: cua nối từ đoạn thẳng (Move_Straight_ChainTurn), ra cung thì đi thẳng tiếp
 static float   cv_exit_mm;               // Cua nối: đích đoạn thẳng sau cua, tính từ tâm ô góc (mm)
 static volatile uint8_t cv_exits = 0;    // Số lần cua nối đã ra cung, sang đoạn thẳng mới (Motion_CurveExits)
-static float   cv_D_auto = 0.0f, cv_vt_auto = 0.0f;   // D + vận tốc giữa cung tự tính (Curve_Params, tính 1 lần)
-// Vận tốc tâm lớn nhất dọc cung (mm/s) tại u = i / CV_PROF_N, tự tính 1 lần (Curve_Params) theo các giới hạn CURVE_*
+static float   cv_D_auto = 0.0f;         // D tự tính (Curve_Params, tính 1 lần; cùng L cho mọi hồ sơ)
+// Vận tốc tâm lớn nhất dọc cung (mm/s) tại u = i / CV_PROF_N, tự tính 1 lần (Curve_Params) cho TỪNG hồ sơ tốc độ (MPROF_*)
+// theo giới hạn cua của hồ sơ đó. cv_vprof / cv_vt_auto = bảng / vận tốc giữa cung của hồ sơ đang chọn
 #define CV_PROF_N             70                // L 140 -> 2 mm / điểm
 #define CV_PROF_SUB           8                 // Bước con khi quét (0.25 mm)
-static float   cv_vprof[CV_PROF_N + 1];
+static float   cv_vprof_tab[MPROF_N][CV_PROF_N + 1];
+static float   cv_vt_tab[MPROF_N];
+#define cv_vprof              (cv_vprof_tab[mp_sel])
+#define cv_vt_auto            (cv_vt_tab[mp_sel])
+// Hệ số tốc độ cua (Curve_SetSpeedScale, Curve_Test): bánh ngoài x k, mọi giới hạn gia tốc x k^2 -> bảng vận tốc x k, cùng
+// đường đi (mọi hồ sơ). 1 = theo hồ sơ. cv_k_built: hệ số của các bảng đang có
+static float   cv_speed_k = 1.0f, cv_k_built = 0.0f;
 // Thống kê cho báo cáo
 static float   cv_err_max, cv_elat_max, cv_wheel_max, cv_slip, cv_err_exit;
+#if APP_OLD_TESTS   /* bài test động cơ cũ (app_config.h) */
 // Log cho Smooth_Turn_Test: 1 mẫu / 2 chu kỳ (4ms)
 typedef struct {
     int16_t s, th_ref, th, elat;          // s, elat: 0.1mm; th_ref, th: 0.1 độ so với h0
@@ -756,6 +1185,7 @@ typedef struct {
 static CurveLog cv_log[CURVE_LOG_N];
 static volatile uint16_t cv_log_n = CURVE_LOG_N;   // = CURVE_LOG_N: không ghi
 static uint8_t cv_log_div = 0;
+#endif /* APP_OLD_TESTS */
 
 // Góc mẫu (rad, 0..pi/2) và độ cong (1/mm) theo u = (s - đầu cung) / L, profile sin^2
 static float Curve_Theta(float u)
@@ -774,16 +1204,19 @@ static float Curve_D(float L)
     for (int i = 0; i < 100; i++) sum += cosf(Curve_Theta((i + 0.5f) / 100.0f));
     return L * sum / 100.0f;
 }
-// Mắt bên phía rẽ thấy tường (cùng ngưỡng / thang với Wall_CenterOffset)
+// Mắt bên phía rẽ thấy tường (cùng ngưỡng mm với Wall_CenterOffset)
+static float Curve_TurnSideMM(void)
+{
+    return (cv_dir > 0.0f) ? IR_L_MM() : IR_R_MM();
+}
 static uint8_t Curve_TurnSideWall(void)
 {
-    if (cv_dir > 0.0f) return IR_L_Filt() >= IR_L_ToRef((uint16_t)WALL_SIDE_PRESENT_IR);
-    return IR_R_Filt() >= WALL_SIDE_PRESENT_IR;
+    return (uint8_t)(Curve_TurnSideMM() <= WALL_SIDE_PRESENT_MM);
 }
-// ----- VẬN TỐC DỌC CUNG (bảng cv_vprof) -----
-// Tại điểm u của cung (h = b/2, k = độ cong, k' = dk/ds, a = gia tốc tâm): bánh ngoài v (1 + k h) <= CURVE_WHEEL_MAX_MMS,
-// gia tốc ngang v^2 k <= CURVE_A_LAT_MAX_MMS2, gia tốc 2 bánh a (1 +- k h) +- v^2 k' h trong +-CURVE_A_WHEEL_MAX_MMS2,
-// |a| <= MOVE_DECEL_MMS2 (hãm) / CURVE_EXIT_ACCEL_MMS2 (tăng). Độ cong lớn nhất ở giữa cung nên chỉ giữa cung bị bánh
+// ----- VẬN TỐC DỌC CUNG (bảng cv_vprof_tab, 1 bảng / hồ sơ tốc độ P) -----
+// Tại điểm u của cung (h = b/2, k = độ cong, k' = dk/ds, a = gia tốc tâm): bánh ngoài v (1 + k h) <= P.wheel_max,
+// gia tốc ngang v^2 k <= P.a_lat, gia tốc 2 bánh a (1 +- k h) +- v^2 k' h trong +-P.a_wheel,
+// |a| <= P.decel (hãm) / P.exit_accel (tăng) (BASE = MOVE_DECEL_MMS2, CURVE_*). Độ cong lớn nhất ở giữa cung nên chỉ giữa cung bị bánh
 // ngoài chặn; đầu / cuối cung (k = 0) nhanh hơn: xe hãm dần trong nửa đầu cung, tăng tốc lại trong nửa sau
 // Độ cong + tốc độ đổi độ cong tại u (theo CURVE_ARC_LEN_MM: chạy trước khi Curve_Setup đặt cv_L)
 static void Curve_KDK(float u, float *k, float *dk)
@@ -792,69 +1225,76 @@ static void Curve_KDK(float u, float *k, float *dk)
     *k  = km * sn * sn;
     *dk = km * km * sinf(2.0f * CV_PI * u);
 }
-// Vận tốc lớn nhất tại u nếu giữ nguyên vận tốc (a = 0)
-static float Curve_VPoint(float u)
+// Vận tốc lớn nhất tại u nếu giữ nguyên vận tốc (a = 0), hồ sơ P
+static float Curve_VPoint(const MotionProfile *P, float u)
 {
     const float h = 0.5f * TRACK_WIDTH_MM;
     float k, dk, v;
     Curve_KDK(u, &k, &dk);
-    v = CURVE_WHEEL_MAX_MMS / (1.0f + k * h);
-    if (k > 1e-7f) v = fminf(v, sqrtf(CURVE_A_LAT_MAX_MMS2 / k));
-    if (fabsf(dk) > 1e-9f) v = fminf(v, sqrtf(CURVE_A_WHEEL_MAX_MMS2 / (fabsf(dk) * h)));
+    const float k2 = cv_speed_k * cv_speed_k;
+    v = cv_speed_k * P->wheel_max_mms / (1.0f + k * h);
+    if (k > 1e-7f) v = fminf(v, sqrtf(k2 * P->a_lat_mms2 / k));
+    if (fabsf(dk) > 1e-9f) v = fminf(v, sqrtf(k2 * P->a_wheel_mms2 / (fabsf(dk) * h)));
     return v;
 }
 // Độ lớn gia tốc tâm cho phép tại (u, v): brake = 1 hãm, 0 tăng tốc
-static float Curve_AccelLimit(float u, float v, uint8_t brake)
+static float Curve_AccelLimit(const MotionProfile *P, float u, float v, uint8_t brake)
 {
-    const float h = 0.5f * TRACK_WIDTH_MM, aw = CURVE_A_WHEEL_MAX_MMS2;
+    const float k2 = cv_speed_k * cv_speed_k;
+    const float h = 0.5f * TRACK_WIDTH_MM, aw = k2 * P->a_wheel_mms2;
     float k, dk, q, a;
     Curve_KDK(u, &k, &dk);
     q = v * v * dk * h;                                     // Gia tốc bánh do đổi độ cong: ngoài +q, trong -q
     if (brake) {
-        a = MOVE_DECEL_MMS2;
+        a = k2 * P->decel_mms2;
         a = fminf(a, (aw + q) / (1.0f + k * h));            // Bánh ngoài: -a (1 + k h) + q >= -aw
         a = fminf(a, (aw - q) / (1.0f - k * h));            // Bánh trong: -a (1 - k h) - q >= -aw
     } else {
-        a = CURVE_EXIT_ACCEL_MMS2;
+        a = k2 * P->exit_accel_mms2;
         a = fminf(a, (aw - q) / (1.0f + k * h));            // Bánh ngoài:  a (1 + k h) + q <= aw
         a = fminf(a, (aw + q) / (1.0f - k * h));            // Bánh trong:  a (1 - k h) - q <= aw
     }
     return fmaxf(a, 0.0f);
 }
-// Quét ngược (mỗi điểm còn hãm kịp về các điểm sau) rồi quét xuôi (tăng tốc kịp từ các điểm trước)
-static void Curve_Profile(void)
+// Quét ngược (mỗi điểm còn hãm kịp về các điểm sau) rồi quét xuôi (tăng tốc kịp từ các điểm trước), hồ sơ P -> vp
+static void Curve_Profile(const MotionProfile *P, float *vp)
 {
     const float du = 1.0f / (float)(CV_PROF_N * CV_PROF_SUB), ds = CURVE_ARC_LEN_MM * du;
     float v;
     int   i, j;
-    for (i = 0; i <= CV_PROF_N; i++) cv_vprof[i] = Curve_VPoint((float)i / (float)CV_PROF_N);
-    v = cv_vprof[CV_PROF_N];
+    for (i = 0; i <= CV_PROF_N; i++) vp[i] = Curve_VPoint(P, (float)i / (float)CV_PROF_N);
+    v = vp[CV_PROF_N];
     for (i = CV_PROF_N - 1; i >= 0; i--) {
         for (j = CV_PROF_SUB - 1; j >= 0; j--) {
             const float u = (float)(i * CV_PROF_SUB + j) * du;
-            v = fminf(sqrtf(v * v + 2.0f * Curve_AccelLimit(u, v, 1U) * ds), Curve_VPoint(u));
+            v = fminf(sqrtf(v * v + 2.0f * Curve_AccelLimit(P, u, v, 1U) * ds), Curve_VPoint(P, u));
         }
-        cv_vprof[i] = fminf(cv_vprof[i], v);
-        v = cv_vprof[i];
+        vp[i] = fminf(vp[i], v);
+        v = vp[i];
     }
-    v = cv_vprof[0];
+    v = vp[0];
     for (i = 1; i <= CV_PROF_N; i++) {
         for (j = 1; j <= CV_PROF_SUB; j++) {
             const float u = (float)((i - 1) * CV_PROF_SUB + j) * du;
-            v = fminf(sqrtf(v * v + 2.0f * Curve_AccelLimit(u, v, 0U) * ds), Curve_VPoint(u));
+            v = fminf(sqrtf(v * v + 2.0f * Curve_AccelLimit(P, u, v, 0U) * ds), Curve_VPoint(P, u));
         }
-        cv_vprof[i] = fminf(cv_vprof[i], v);
-        v = cv_vprof[i];
+        vp[i] = fminf(vp[i], v);
+        v = vp[i];
     }
 }
-// D, bảng vận tốc dọc cung và vận tốc giữa cung (chậm nhất). Chỉ phụ thuộc hằng số CURVE_*: tính 1 lần (Motor_Init)
+// D, bảng vận tốc dọc cung và vận tốc giữa cung (chậm nhất) của MỌI hồ sơ. Chỉ phụ thuộc hằng số và cv_speed_k: tính 1
+// lần (Motor_Init, trước khi bật ngắt), tính lại khi Curve_SetSpeedScale đổi hệ số
 static void Curve_Params(void)
 {
     int i;
-    if (cv_D_auto > 0.0f) return;
-    Curve_Profile();
-    cv_vt_auto = cv_vprof[0];
-    for (i = 1; i <= CV_PROF_N; i++) cv_vt_auto = fminf(cv_vt_auto, cv_vprof[i]);
+    uint8_t p;
+    if ((cv_D_auto > 0.0f) && (cv_k_built == cv_speed_k)) return;
+    cv_k_built = cv_speed_k;
+    for (p = 0U; p < MPROF_N; p++) {
+        Curve_Profile(&mprof[p], cv_vprof_tab[p]);
+        cv_vt_tab[p] = cv_vprof_tab[p][0];
+        for (i = 1; i <= CV_PROF_N; i++) cv_vt_tab[p] = fminf(cv_vt_tab[p], cv_vprof_tab[p][i]);
+    }
     cv_D_auto  = Curve_D(CURVE_ARC_LEN_MM);
 }
 // Vận tốc tâm của lần cua này tại u: bảng (nội suy) x hệ số thu nhỏ, không quá trần (gọi trong ngắt)
@@ -909,7 +1349,7 @@ static void Curve_Setup(int8_t dir, float start, float corner_mm, float exit_mm,
 }
 // Cua nối (cv_chain), vừa ra khỏi cung (trong ngắt): chuyển sang ĐI THẲNG theo hướng mới, không dừng, không đổi vận tốc.
 // Gốc đoạn mới = tâm ô góc: cuối cung cách tâm ô góc đúng D dọc hành lang ra -> Move_Straight_Traveled = D lúc này
-static void Curve_ChainExit(void)
+static void Curve_ChainExitParams(void)
 {
     heading_target = cv_h0 + cv_dir * 90.0f;     // = hướng mẫu cuối cung (liên tục)
     move_start_mm  = cv_start + cv_s_arc1 - cv_D;
@@ -922,8 +1362,14 @@ static void Curve_ChainExit(void)
     move_slow_v    = cv_v_exit;
     cv_chain       = 0;
     cv_exits++;
-    motion_mode    = MOTION_STRAIGHT;
 }
+#if !MOTION_HSM
+static void Curve_ChainExit(void)
+{
+    Curve_ChainExitParams();
+    motion_mode = MOTION_STRAIGHT;
+}
+#endif
 // Mỗi 2ms trong Motion_Update: ra v, w (độ/s). Trả 1 = tới điểm dừng, 0 = đang chạy, 2 = đã dừng vì tường trước,
 // 3 = cua nối vừa ra khỏi cung, đã chuyển sang MOTION_STRAIGHT (v, w chưa tính)
 static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *w_out)
@@ -950,15 +1396,19 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
         }
         cv_side_prev = wall;
         if (!cv_checked && s >= cv_s_sense) {
-            cv_checked = 1;
-            if (wall_guard && wall) {                                   // Phía rẽ có tường: không cua, dừng ở tâm ô góc
+            cv_checked   = 1;
+            cv_check_ir  = Curve_TurnSideMM();
+            cv_check_thr = WALL_SIDE_PRESENT_MM;
+            if (wall_guard && curve_side_check && wall) {              // Phía rẽ có tường: không cua, dừng ở tâm ô góc
                 cv_blocked = 1;
                 cv_phase   = CV_STOP;
                 cv_s_end   = cv_s_corner;
+                MEVT(EVT_CURVE_BLOCKED);                               // HSM: ENTRY -> ST_STRAIGHT_BRAKE (dừng ở tâm ô góc)
             }
         }
         if (cv_phase == CV_APPROACH && s >= cv_s_arc0) {
             cv_phase  = CV_ARC;
+            MEVT(EVT_PHASE_DONE);                                      // HSM: ST_CURVE_ENTRY -> ST_CURVE_ARC
             cv_enc0   = (dist_right_mm - dist_left_mm) / TRACK_WIDTH_MM * RAD2DEG;
             cv_gyro0  = Robot_Heading();
             // Lệch ngang tính từ ĐẦU CUNG: lệch trước đó do cân giữa ô theo tường bên sửa (có chủ ý), cung không kéo ngược lại
@@ -969,10 +1419,14 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
         cv_phase = CV_EXIT;
         cv_v_cap = cv_v_exit;                      // Pha C bắt đầu từ vận tốc cuối cung
         cv_slip  = ((dist_right_mm - dist_left_mm) / TRACK_WIDTH_MM * RAD2DEG - cv_enc0) - (Robot_Heading() - cv_gyro0);
+        MEVT(EVT_PHASE_DONE);                      // HSM: ARC -> EXIT, cua nối -> bộ phân xử nạp đoạn thẳng sau cua (2 ms sau;
+                                                   // chu kỳ này pha ra vẫn chạy đúng v cuối cung, hướng h0 +- 90)
+#if !MOTION_HSM
         if (cv_chain) {                            // Cua nối: đi thẳng tiếp ngay (Motion_Update tính tiếp chu kỳ này)
             Curve_ChainExit();
             return 3;
         }
+#endif
     }
 
     // 2. HƯỚNG MẪU theo quãng đường (liên tục qua 3 pha), độ cong chỉ khác 0 trong cung
@@ -985,14 +1439,14 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
 
     // 3. VẬN TỐC TÂM XE theo quãng đường: tiếp cận hãm về vận tốc đầu cung, trong cung theo bảng (chậm nhất giữa cung)
     if (cv_phase == CV_APPROACH) {
-        v = fminf(cv_v_app, sqrtf(cv_v_entry * cv_v_entry + 2.0f * MOVE_DECEL_MMS2 * fmaxf(cv_s_arc0 - s, 0.0f)));
+        v = fminf(cv_v_app, sqrtf(cv_v_entry * cv_v_entry + 2.0f * MP->decel_mms2 * fmaxf(cv_s_arc0 - s, 0.0f)));
     } else if (cv_phase == CV_ARC) {
         v = Curve_ArcSpeed(u);
     } else {
         float err = fabsf(heading_target - Robot_Heading());
         if (cv_phase == CV_EXIT && !cv_settled && err < CURVE_SETTLE_DEG && fabsf(cv_elat) < CURVE_SETTLE_MM) cv_settled = 1;
-        if (cv_phase == CV_EXIT && cv_settled) cv_v_cap = fminf(cv_v_cap + CURVE_EXIT_ACCEL_MMS2 * CONTROL_DT, cv_v_max);
-        v = fminf(cv_v_cap, sqrtf(2.0f * MOVE_DECEL_MMS2 * fmaxf(cv_s_end - s, 0.0f)));
+        if (cv_phase == CV_EXIT && cv_settled) cv_v_cap = fminf(cv_v_cap + MP->exit_accel_mms2 * CONTROL_DT, cv_v_max);
+        v = fminf(cv_v_cap, Stop_Profile(fmaxf(cv_s_end - s, 0.0f), cv_v_cap));
         if (cv_phase == CV_EXIT) cv_err_exit = heading_target - Robot_Heading();
         arrived = (cv_s_end - s) < MOVE_TOL_MM;
         if (arrived) v = 0.0f;
@@ -1000,9 +1454,9 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
     // Tường trước (không xét trong cung: mắt trước đang quét ngang)
     if (wall_guard && cv_phase != CV_ARC && v > 0.0f) {
         if (front + fmaxf(front_rate, 0.0f) * WALL_STOP_LEAD_S >= WALL_TARGET_IR) {
-            motion_mode   = MOTION_IDLE;
-            motion_result = cv_blocked ? MOTION_CURVE_BLOCKED : MOTION_WALL;   // Đã hủy cua: dừng trước tường ô góc
             target_speed_left = target_speed_right = 0.0f;
+            MFIN(cv_blocked ? MOTION_CURVE_BLOCKED : MOTION_WALL, EVT_FRONT_WALL_STOP,   // Đã hủy cua: dừng trước tường ô góc
+                 cv_blocked ? MRES_CURVE_BLOCKED : MRES_FRONT_WALL);
             return 2;
         }
         if (cv_phase == CV_EXIT) v = fminf(v, Wall_SpeedLimit(front));
@@ -1048,6 +1502,7 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
         if (cv_phase != CV_APPROACH && fabsf(cv_elat) > cv_elat_max) cv_elat_max = fabsf(cv_elat);
         if (fabsf(target_speed_left) > cv_wheel_max) cv_wheel_max = fabsf(target_speed_left);
         if (fabsf(target_speed_right) > cv_wheel_max) cv_wheel_max = fabsf(target_speed_right);
+#if APP_OLD_TESTS   /* bài test động cơ cũ (app_config.h) */
         if (cv_log_n < CURVE_LOG_N && ++cv_log_div >= 2) {
             CurveLog *r = &cv_log[cv_log_n++];
             cv_log_div = 0;
@@ -1061,12 +1516,183 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
             r->vr     = (int16_t)speed_right_mms;
             r->w_ff   = (int16_t)w_ff;
         }
+#endif /* APP_OLD_TESTS */
     }
     return arrived;
 }
+// ===== LÙI CHẠM TƯỜNG SAU (MOTION_BACK, ngắt TIM9; xem Back_Align ở pid.h) =====
+// BA_APPROACH: lùi BACK_APPROACH_MMS giữ hướng, chờ 1 bánh không có xung BACK_STALL_MS (chạm, sau khi cả 2 bánh đã lùi
+// BACK_MIN_MOVE_MM) -> BA_PUSH (hở vòng, PID tắt): ÉP CẢ 2 BÁNH lùi liên tục, PWM tăng dần BACK_PUSH_PWM0 -> BACK_PUSH_DUTY,
+// bánh bên CHƯA chạm thêm BACK_PUSH_EXTRA (tới BACK_PUSH_PWM_MAX) để kéo thân xoay áp phẳng. Ép ít nhất BACK_PUSH_MIN_MS,
+// xong khi gyro đứng BACK_STILL_MS (hoặc hết BACK_PUSH_MAX_MS) -> BA_SETTLE: phanh, đứng yên -> xong.
+// (30/11/2026, người dùng: "chỉ 1 bên chạm thì xe tự dừng không ép nữa, để thời gian lùi cả 2 bánh ép tường dài hơn".
+// Bản trước dừng xoay khi bánh tự do lăn 1 chút rồi khựng + gyro đứng: khựng do ma sát sàn bị tưởng là đã áp phẳng)
+typedef enum { BA_APPROACH, BA_PUSH, BA_SETTLE } BackPhase;
+static volatile uint8_t ba_phase = BA_APPROACH;
+static float    ba_start_mm = 0.0f, ba_href = 0.0f;           // Quãng đường + hướng đích lúc bắt đầu
+static float    ba_contact_mm = 0.0f, ba_h_contact = 0.0f, ba_h_end = 0.0f, ba_pivot_enc = 0.0f;
+static uint16_t ba_ticks = 0U, ba_push_ticks = 0U, ba_settle_ticks = 0U, ba_pivot_ticks = 0U, ba_still_ticks = 0U;
+static float    ba_pivot_pwm = 0.0f;                           // PWM ép (2 bánh) đang đặt, tăng dần
+static uint16_t ba_idle_l = 0U, ba_idle_r = 0U;                // Chu kỳ liên tiếp không có xung encoder mỗi bánh
+static int32_t  ba_pos_l = 0, ba_pos_r = 0;                    // enc_pos lần trước (đếm chu kỳ không có xung)
+static int32_t  ba_l0 = 0, ba_r0 = 0, ba_lc = 0, ba_rc = 0;    // enc_pos lúc bắt đầu / lúc chạm
+static uint8_t  ba_side = 0U;
+static uint8_t  ba_armed = 0U, ba_false = 0U;                  // Đã cho xét chạm / số lần chạm giả
+static uint16_t ba_arm_ticks = 0U;                             // Chu kỳ lùi từ lúc bắt đầu / từ lần chạm giả
+static void Back_Update(float head_err)
+{
+    const uint16_t stall = BACK_STALL_MS / 2;
+    if (enc_pos_left != ba_pos_l) { ba_pos_l = enc_pos_left; ba_idle_l = 0U; } else if (ba_idle_l < 0xFFFFU) ba_idle_l++;
+    if (enc_pos_right != ba_pos_r) { ba_pos_r = enc_pos_right; ba_idle_r = 0U; } else if (ba_idle_r < 0xFFFFU) ba_idle_r++;
+    if (ba_ticks < 0xFFFFU) ba_ticks++;
+    if (ba_phase == BA_APPROACH) {
+        const float back = ba_start_mm - Robot_Distance();
+        const float ml = fabsf((float)(enc_pos_left - ba_l0) * MM_PER_COUNT_L);
+        const float mr = fabsf((float)(enc_pos_right - ba_r0) * MM_PER_COUNT_R);
+        if (back > BACK_MAX_MM) {                         // Không có tường sau
+            target_speed_left = target_speed_right = 0.0f;
+            MFIN(MOTION_NO_WALL, EVT_PHASE_DONE, MRES_NO_WALL);
+            return;
+        }
+        if ((float)ba_ticks * CONTROL_DT * 1000.0f > BACK_MAX_MM / BACK_APPROACH_MMS * 1000.0f + 2000.0f) {
+            target_speed_left = target_speed_right = 0.0f;   // Kẹt (vd bánh không quay được)
+            MFIN(MOTION_TIMEOUT, EVT_MOTION_DONE, MRES_FAILED);
+            return;
+        }
+        // Cho xét chạm khi CẢ 2 bánh đã lùi đủ nhanh (lúc khởi động trên sàn bánh còn chậm, xung thưa như bánh khựng),
+        // hoặc đã lùi BACK_ARM_MS (xe bắt đầu sát tường thì không bao giờ đạt vận tốc)
+        if (ba_arm_ticks < 0xFFFFU) ba_arm_ticks++;
+        if ((-speed_left_mms >= BACK_ARM_FRAC * BACK_APPROACH_MMS) && (-speed_right_mms >= BACK_ARM_FRAC * BACK_APPROACH_MMS)) {
+            ba_armed = 1U;
+        }
+        if (ba_arm_ticks >= BACK_ARM_MS / 2) ba_armed = 1U;
+        // Đuôi chạm tường: 1 bánh mất xung. Chỉ xét khi CẢ 2 bánh đã lùi được (bánh khựng lúc khởi động không tính là chạm)
+        if (ba_armed && (ml >= BACK_MIN_MOVE_MM) && (mr >= BACK_MIN_MOVE_MM) &&
+            ((ba_idle_l >= stall) || (ba_idle_r >= stall))) {
+            ba_contact_mm  = back;
+            ba_h_contact   = Robot_Heading();
+            ba_side        = (uint8_t)(((ba_idle_l >= stall) ? 1U : 0U) | ((ba_idle_r >= stall) ? 2U : 0U));
+            ba_lc          = enc_pos_left;
+            ba_rc          = enc_pos_right;
+            ba_phase       = BA_PUSH;                     // Ép hở vòng: PID tắt, tự đặt PWM
+            ba_push_ticks  = 0U;
+            ba_still_ticks = 0U;
+            ba_pivot_pwm   = BACK_PUSH_PWM0;
+            target_speed_left = target_speed_right = 0.0f;
+            motor_pid_enable = 0;
+            return;
+        }
+        const float w  = Clamp(HEADING_KP * head_err - HEADING_KD * heading_rate_f, HEADING_MAX_DPS);
+        const float dv = w * DEG2RAD * TRACK_WIDTH_MM * 0.5f;
+        target_speed_left  = -BACK_APPROACH_MMS - dv;
+        target_speed_right = -BACK_APPROACH_MMS + dv;
+        return;
+    }
+    if (ba_phase == BA_PUSH) {
+        float pl, pr;
+        ba_push_ticks++;
+        {   // Chạm giả: CẢ 2 bánh vẫn lùi tiếp (tường thật: bánh bên chạm gần như đứng) -> lùi tìm tường tiếp bằng PID
+            const float bl = -(float)(enc_pos_left  - ba_lc) * MM_PER_COUNT_L;
+            const float br = -(float)(enc_pos_right - ba_rc) * MM_PER_COUNT_R;
+            if ((bl > BACK_FALSE_MM) && (br > BACK_FALSE_MM)) {
+                if (++ba_false > BACK_FALSE_MAX) {
+                    Motor_SetPWM(0, 0);
+                    MFIN(MOTION_WALL_FAIL, EVT_PHASE_DONE, MRES_WALL_FAIL);
+                    return;
+                }
+                ba_phase     = BA_APPROACH;
+                ba_armed     = 0U;
+                ba_arm_ticks = 0U;
+                ba_idle_l    = ba_idle_r = 0U;
+                motor_pid_enable = 1;
+                return;
+            }
+        }
+        ba_pivot_pwm = fminf(ba_pivot_pwm + BACK_PUSH_RATE * CONTROL_DT, (float)BACK_PUSH_DUTY);
+        pl = pr = ba_pivot_pwm;
+        // Lực thêm cho bánh bên chưa chạm CHỈ BACK_PUSH_EXTRA_MS đầu (kéo thân xoay vào tường). Sau đó 2 bánh đều: lực lệch
+        // 1 bên kéo dài vặn xe lệch khỏi vuông khi cả 2 góc đuôi đã chạm (xe thật 30/11: 3/18 lần xoay thêm 3.4-9.8 độ)
+        if (ba_push_ticks < BACK_PUSH_EXTRA_MS / 2) {
+            if (ba_side == 1U) pr = fminf(pr + (float)BACK_PUSH_EXTRA, (float)BACK_PUSH_PWM_MAX);   // Trái chạm trước: phải kéo
+            if (ba_side == 2U) pl = fminf(pl + (float)BACK_PUSH_EXTRA, (float)BACK_PUSH_PWM_MAX);
+        }
+        Motor_SetPWM(-(int32_t)pl, -(int32_t)pr);
+        if (fabsf(yaw_scale * yaw_rate_dps) < BACK_SQUARE_DPS) { if (ba_still_ticks < 0xFFFFU) ba_still_ticks++; }
+        else ba_still_ticks = 0U;
+        if (fabsf(Robot_Heading() - ba_h_contact) > BACK_PIVOT_MAX_DEG) {   // Xoay quá nhiều: chạm cột / tường không phẳng
+            Motor_SetPWM(0, 0);
+            MFIN(MOTION_WALL_FAIL, EVT_PHASE_DONE, MRES_WALL_FAIL);
+            return;
+        }
+        if (((ba_push_ticks >= BACK_PUSH_MIN_MS / 2) && (ba_still_ticks >= BACK_STILL_MS / 2)) ||
+            (ba_push_ticks >= BACK_PUSH_MAX_MS / 2)) {
+            ba_pivot_ticks = ba_push_ticks;
+            ba_pivot_enc   = (((float)(enc_pos_right - ba_rc) * MM_PER_COUNT_R) -
+                              ((float)(enc_pos_left - ba_lc) * MM_PER_COUNT_L)) / TRACK_WIDTH_MM * RAD2DEG;
+            Motor_SetPWM(0, 0);                           // Phanh
+            ba_phase = BA_SETTLE;
+            ba_settle_ticks = 0U;
+        }
+        return;
+    }
+    Motor_SetPWM(0, 0);                                   // BA_SETTLE
+    if (++ba_settle_ticks >= BACK_SETTLE_MS / 2) {
+        ba_h_end      = Robot_Heading();
+        MFIN(MOTION_OK, EVT_PHASE_DONE, MRES_DONE);          // HSM: ST_ALIGN_BACK_PUSH -> ST_ALIGN_BACK_ZERO
+    }
+}
+// ===== NÉ TƯỜNG / VẬT TỨC THỜI (ngắt TIM9, xem AVOID_* ở pid.h) =====
+static float    av_c[2]    = { 99.0f, 99.0f };   // Khe mép thân - vách ở mũi theo mắt trái / phải (mm)
+static float    av_rate[2] = { 0.0f, 0.0f };     // dc/dt đã lọc (mm/s)
+static uint16_t av_seen[2] = { 0U, 0U };         // Số chu kỳ liên tục thấy vách
+// Trả tốc độ quay né (độ/s, dương = trái) cộng vào lệnh lái; đặt avoid_active. v: vận tốc tâm xe đo được,
+// head_err: hướng đích - hướng gyro
+static float Wall_Avoid(float v, float head_err)
+{
+    float w = 0.0f;
+    if (!wall_avoid_enable || !wall_guard || (v < AVOID_MIN_MMS)) {
+        av_seen[0] = av_seen[1] = 0U;
+        return 0.0f;
+    }
+    {
+        const float psi = -head_err * DEG2RAD;              // Dương: xe quay TRÁI so với hướng đích -> khép vào vách trái
+        for (uint8_t s = 0U; s < 2U; s++) {
+            float c = (s == 0U) ? IR_L_MM() : IR_R_MM();   // Khe mép thân - vách ở mũi (bảng mắt bên, mm)
+            float close, cp;
+            if (c > WALL_SIDE_PRESENT_MM) {                 // Bên này không có vách
+                av_seen[s] = 0U;
+                continue;
+            }
+            // Mắt bão hòa (tới / quá điểm gần nhất của bảng, 10 mm): không biết gần hơn bao nhiêu -> coi như SÁT vách.
+            // Kẹp ở 10 mm thì lệnh né chỉ 15 x (15 - 10) = 75 độ/s < HEADING_MAX_DPS 90 của PD giữ hướng: mô phỏng
+            // xe lao 20-30 độ vào vách (hệ gyro lệch) đi xuyên vách. Coi 0 mm: 225 độ/s, thắng PD
+            if (c <= IR_SIDE_NEAR_MM) c = 0.0f;
+            if (av_seen[s] < AVOID_RATE_HOLD_MS / 2U) {        // Vách vừa hiện: bước nhảy khoảng cách không phải lao vào
+                av_rate[s] = 0.0f;
+            } else {
+                av_rate[s] += (CONTROL_DT / (AVOID_RATE_TAU_S + CONTROL_DT)) * ((c - av_c[s]) / CONTROL_DT - av_rate[s]);
+            }
+            av_c[s] = c;
+            if (av_seen[s] < 0xFFFFU) av_seen[s]++;
+            close = v * sinf((s == 0U) ? psi : -psi);       // Tốc độ khép theo gyro (mm/s, dương = lại gần)
+            if (av_seen[s] >= AVOID_SETTLE_MS / 2) close = fmaxf(close, fminf(-av_rate[s], 0.5f * v));
+            cp = c - fmaxf(close, 0.0f) * AVOID_LOOK_S;
+            if (cp < AVOID_GAP_MM) {
+                const float a = AVOID_KP_DPS_PER_MM * (AVOID_GAP_MM - cp);
+                w += (s == 0U) ? -a : a;                    // Vách trái: quay phải
+                if (cp < wall_avoid_min_gap) wall_avoid_min_gap = cp;
+            }
+        }
+    }
+    w = Clamp(w, fminf(AVOID_MAX_DPS, MP->a_lat_mms2 / v * RAD2DEG));
+    if (w != 0.0f) {
+        avoid_active = 1U;
+        wall_avoid_ticks++;
+    }
+    return w;
+}
 static void Motion_Update(void)
 {
-    static uint16_t settle_ticks = 0;
     // Tốc độ quay đã lọc cho khâu D (lọc cả lúc không chạy -> bắt đầu đoạn nào cũng đã sẵn giá trị đúng).
     // Lọc để nhiễu rung gyro không làm vận tốc đặt 2 bánh nhảy mỗi 2ms (Ka của PID vận tốc nhân lên thành giật)
     heading_rate_f += (CONTROL_DT / (HEADING_D_TAU_S + CONTROL_DT)) * (yaw_scale * yaw_rate_dps - heading_rate_f);
@@ -1076,11 +1702,18 @@ static void Motion_Update(void)
     float front = fmaxf(ir_fl, ir_fr);
     front_rate += (CONTROL_DT / (WALL_RATE_TAU_S + CONTROL_DT)) * ((front - front_prev) / CONTROL_DT - front_rate);
     front_prev  = front;
+    avoid_active = 0U;                                    // Wall_Avoid đặt lại nếu chu kỳ này đang né
     if (motion_mode == MOTION_IDLE) {
-        settle_ticks = 0;
+        mo_settle_ticks = 0;
         wall_center_e = 0.0f;
         return;
     }
+#if MOTION_HSM
+    if (mech_done) {                                      // Đã báo xong: đứng yên chờ bộ phân xử đổi trạng thái (<= 2 ms)
+        target_speed_left = target_speed_right = 0.0f;
+        return;
+    }
+#endif
 
     float head_err = heading_target - Robot_Heading();   // Dương: cần quay sang trái
     float v = 0.0f, w_dps = 0.0f;
@@ -1097,10 +1730,13 @@ static void Motion_Update(void)
     // Lệch hướng quá motion_abort_deg -> hủy (sai YAW_SIGN / quay vượt): chỉ còn với quay tại chỗ và cua. ĐI THẲNG không
     // hủy theo lệch hướng nữa (25/10/2026, người dùng: xe báo lỗi lệch 30 độ sau khi quay liên tục); va chạm do
     // collision.c (MPU6500) phát hiện, kẹt bánh do giới hạn thời gian của đoạn
+    if (motion_mode == MOTION_BACK) {                 // Lùi chạm tường sau: tự đặt vận tốc / PWM, tự kết thúc
+        Back_Update(head_err);
+        return;
+    }
     if (motion_mode != MOTION_HOLD && motion_mode != MOTION_STRAIGHT && fabsf(head_err) > motion_abort_deg) {
-        motion_mode   = MOTION_IDLE;
-        motion_result = MOTION_ABORT;
         target_speed_left = target_speed_right = 0.0f;
+        MFIN(MOTION_ABORT, 0U, MRES_ABORT);              // HSM: FAULT_MOTION_ABORT -> lỗi
         return;
     }
     if (motion_mode == MOTION_CURVE) {
@@ -1112,44 +1748,80 @@ static void Motion_Update(void)
     }
     // PD giữ hướng (xem pid.h)
     float w_pd = HEADING_KP * head_err - HEADING_KD * heading_rate_f;
+    st_wall_deg = 0.0f;
     if (motion_mode == MOTION_STRAIGHT) {
         float traveled  = Robot_Distance() - move_start_mm;
         float remaining = move_target_mm - traveled;
         arrived = fabsf(remaining) < MOVE_TOL_MM;
+#if MOTION_HSM
+        if (straight_brake) {                             // ST_STRAIGHT_BRAKE "dừng ngay" (tường trước): tiến 0, giữ hướng
+            arrived = 1;                                  // ... chỉ khi còn chạy; chậm rồi thì phanh hẳn (pid.h)
+            w_dps   = (fabsf(0.5f * (speed_left_mms + speed_right_mms)) > STRAIGHT_BRAKE_HOLD_MMS)
+                    ? Clamp(w_pd, HEADING_MAX_DPS) : 0.0f;
+        } else if (straight_in_brake) {                   // ST_STRAIGHT_BRAKE hãm tới đích: chốt "đã tới" có trễ (pid.h)
+            if (arrived) straight_hit = 1;
+            if (straight_hit) arrived = fabsf(remaining) < MOVE_RETRY_MM;
+        } else if (arrived && !straight_arrived_evt) {    // ST_STRAIGHT_CRUISE tới đích -> bộ phân xử sang BRAKE
+            straight_arrived_evt = 1;
+            MEVT(EVT_PHASE_DONE);
+        }
+#endif
         if (!arrived) {
-            v = Motion_Profile(remaining, move_speed_mms, MOVE_DECEL_MMS2);
+            v = Stop_Profile(remaining, move_speed_mms);
             if (v > 0.0f && move_slow_v > 0.0f)       // Điểm hãm: tới đó đúng move_slow_v (vd tốc độ vào cua ở ô có thể rẽ)
-                v = fminf(v, sqrtf(move_slow_v * move_slow_v + 2.0f * MOVE_DECEL_MMS2 * fmaxf(move_slow_mm - traveled, 0.0f)));
+                v = fminf(v, sqrtf(move_slow_v * move_slow_v + 2.0f * MP->decel_mms2 * fmaxf(move_slow_mm - traveled, 0.0f)));
             v = Clamp(v, Straight_SpeedCeiling());        // Đặt quá sức động cơ: chừa PWM để còn lái được
             if (move_wall && v > 0.0f) {
                 // Tường trước: sắp tới WALL_TARGET_IR (tính cả đoạn trôi khi phanh) thì dừng (PID giảm tốc theo
                 // MAX_ACCEL rồi phanh), luồng chính căn tường
                 if (front + fmaxf(front_rate, 0.0f) * WALL_STOP_LEAD_S >= WALL_TARGET_IR) {
-                    motion_mode   = MOTION_IDLE;
-                    motion_result = MOTION_WALL;
                     target_speed_left = target_speed_right = 0.0f;
+                    MFIN(MOTION_WALL, EVT_FRONT_WALL_STOP, MRES_FRONT_WALL);
                     return;
                 }
                 v = fminf(v, Wall_SpeedLimit(front));
                 // Tường bên quá gần: cộng thêm lệch hướng ra xa (chỉ vào lệnh lái, không vào báo cáo / hủy)
-                float side = WALL_SIDE_DEG_PER_IR * (fmaxf(IR_R_Filt() - WALL_SIDE_IR, 0.0f)
-                                                   - fmaxf(IR_L_Filt() - WALL_SIDE_IR, 0.0f));
-                w_pd += HEADING_KP * Clamp(side, WALL_SIDE_MAX_DEG);
+                float side = WALL_SIDE_DEG_PER_MM * (fmaxf(WALL_SIDE_MM - IR_R_MM(), 0.0f)
+                                                   - fmaxf(WALL_SIDE_MM - IR_L_MM(), 0.0f));
+                st_wall_deg = Clamp(side, WALL_SIDE_MAX_DEG);
+                w_pd += HEADING_KP * st_wall_deg;
             }
+            // Hệ hướng gyro theo vách bên (pid.h WALL_FRAME_*): chỉ sửa yaw_angle, không vào lệnh lái chu kỳ này
+            Wall_FrameUpdate(0.5f * (speed_left_mms + speed_right_mms), front);
             // Cân giữa ô theo tường bên: cũng chỉ cộng vào lệnh lái, hướng đích gyro giữ nguyên
-            if (wall_center && v > 0.0f) w_pd += HEADING_KP * Wall_CenterOffset(v, front);
-            else wall_center_e = 0.0f;
+            if (wall_center && v > 0.0f) {
+                const float c_deg = Wall_CenterOffset(v, front);
+                st_wall_deg += c_deg;
+                w_pd += HEADING_KP * c_deg;
+            } else {
+                wall_center_e = 0.0f;
+            }
             w_dps = Clamp(w_pd, HEADING_MAX_DPS);
+            // Né tường tức thời theo mắt bên: cộng NGOÀI giới hạn của PD giữ hướng
+            if (move_wall && v > 0.0f) {
+                w_dps += Wall_Avoid(0.5f * (speed_left_mms + speed_right_mms), head_err);
+            }
         }
     } else if (motion_mode == MOTION_CURVE) {
-        // v, w đã tính ở trên (Curve_Update)
+        // v, w đã tính ở trên (Curve_Update). Ngoài đoạn cung: né theo mắt bên
+        if (cv_phase != CV_ARC && v > 0.0f) {
+            w_dps += Wall_Avoid(0.5f * (speed_left_mms + speed_right_mms), heading_target - Robot_Heading());
+        }
     } else if (motion_mode == MOTION_HOLD) {
         // Đứng giữ hướng + tường trước (Hold_Update). Không bao giờ xong: giữ tới lệnh chuyển động khác
         arrived = 0;
         Hold_Update(head_err, w_pd, ir_fl, ir_fr, front_rate, &v, &w_dps);
+#if MOTION_HSM
+        if (ws_force && (ws == WS_DONE || ws == WS_FAIL)) {     // ST_ALIGN_FRONT_WALL: căn xong / không căn được
+            const uint8_t ok = (uint8_t)(ws == WS_DONE);
+            if (!ok) heading_target = wa_href;                  // Lệnh sau vẫn tính theo hướng cũ
+            v = w_dps = 0.0f;
+            MFIN(ok ? MOTION_WALL : MOTION_WALL_FAIL, EVT_MOTION_DONE, ok ? MRES_DONE : MRES_FAILED);
+        }
+#endif
     } else {
         arrived = fabsf(head_err) < TURN_TOL_DEG;
-        if (!arrived) w_dps = Motion_Profile(head_err, TURN_SPEED_DPS, TURN_DECEL_DPS2);
+        if (!arrived) w_dps = Motion_Profile(head_err, turn_speed_dps, TURN_DECEL_DPS2);
     }
 
     // Quay trái (w > 0): bánh phải nhanh hơn bánh trái. Tới đích thì đặt đúng 0 -> PID phanh hẳn
@@ -1165,12 +1837,12 @@ static void Motion_Update(void)
 
     // Xong: đã tới đích và 2 bánh đứng yên liên tục MOTION_SETTLE_MS (dừng mà trôi quá đích thì sửa tiếp)
     if (arrived && fabsf(speed_left_mms) < MOTION_STOP_MMS && fabsf(speed_right_mms) < MOTION_STOP_MMS) {
-        if (++settle_ticks >= MOTION_SETTLE_MS / 2) {
-            motion_result = (motion_mode == MOTION_CURVE && cv_blocked) ? MOTION_CURVE_BLOCKED : MOTION_OK;
-            motion_mode   = MOTION_IDLE;
+        if (++mo_settle_ticks >= MOTION_SETTLE_MS / 2) {
+            const uint8_t blk = (uint8_t)(motion_mode == MOTION_CURVE && cv_blocked);
+            MFIN(blk ? MOTION_CURVE_BLOCKED : MOTION_OK, EVT_MOTION_DONE, blk ? MRES_CURVE_BLOCKED : MRES_DONE);
         }
     } else {
-        settle_ticks = 0;
+        mo_settle_ticks = 0;
     }
 }
 // Lấy vị trí + hướng hiện tại làm gốc. Gọi lúc xe đứng yên, trước một chuỗi Move_Straight / Turn_Angle.
@@ -1252,8 +1924,9 @@ static uint32_t Straight_Prepare(float dist_mm, float speed_mms)
     move_slow_v      = 0.0f;                           // Không có điểm hãm (Move_Straight_SetSlowPoint đặt)
     move_wall        = wall_guard && dist_mm > 0.0f;   // Chỉ có mắt trước: lùi thì không xét tường
     motion_abort_deg = MOTION_ABORT_DEG;
-    // Thời gian tính theo tốc độ <= MAX_SPEED_MMS: đặt quá sức động cơ thì xe chạy chậm hơn số đặt, không bị cắt ngang
-    return MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * fabsf(dist_mm) / fminf(speed_mms, MAX_SPEED_MMS));
+    // Thời gian tính theo tốc độ <= STRAIGHT_VLIM_MIN_MMS: đặt quá sức động cơ thì xe chạy chậm hơn số đặt, không bị
+    // cắt ngang
+    return MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * fabsf(dist_mm) / fminf(speed_mms, STRAIGHT_VLIM_MIN_MMS));
 }
 uint8_t Move_Straight(float dist_mm, float speed_mms)
 {
@@ -1283,7 +1956,7 @@ uint8_t Turn_Angle(float deg)
 {
     if (!heading_set) Motion_Begin();
     if (!Turn_Angle_Begin(deg)) return 0;
-    return Motion_Wait(MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * fabsf(deg) / TURN_SPEED_DPS));
+    return Motion_Wait(MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * fabsf(deg) / turn_speed_dps));
 }
 // Quay KHÔNG CHẶN: bắt đầu rồi trả về ngay, theo dõi bằng Motion_Status() (RUNNING -> DONE / FAIL), người gọi tự
 // giới hạn thời gian. 0: không quay được (động cơ khóa / IMU chưa sẵn sàng / bị nhấc), hướng đích giữ nguyên
@@ -1357,7 +2030,7 @@ uint8_t Move_Straight_ChainTurn(int8_t dir, float corner_mm, float exit_mm)
         const float ve   = Curve_EntrySpeed(vt, move_speed_mms);     // Đầu cung
         const float room = corner_mm - cv_D_auto - s;               // Còn bao nhiêu mm tới đầu cung
         if (room >= CURVE_CHAIN_MIN_MM &&
-            v <= sqrtf(ve * ve + 2.0f * MOVE_DECEL_MMS2 * room) + CURVE_CHAIN_V_TOL_MMS) {
+            v <= sqrtf(ve * ve + 2.0f * MP->decel_mms2 * room) + CURVE_CHAIN_V_TOL_MMS) {
             Curve_Setup(dir, move_start_mm, corner_mm, exit_mm, vt, move_speed_mms);
             cv_s_prev  = s;
             cv_v_app   = fminf(fmaxf(v, ve), cv_v_max);              // Không tăng tốc rồi hãm lại trước cung
@@ -1378,7 +2051,30 @@ uint8_t Motion_CurveExits(void)
 float Smooth_Turn_Speed(void)
 {
     Curve_Params();
-    return cv_vprof[0];                           // Vận tốc vào cua (đầu cung)
+    return cv_vprof[0];                           // Vận tốc vào cua (đầu cung) của hồ sơ đang chọn
+}
+float Smooth_Turn_SpeedOf(uint8_t p)
+{
+    Curve_Params();
+    return (p < MPROF_N) ? cv_vprof_tab[p][0] : 0.0f;
+}
+float Smooth_Turn_MidSpeedOf(uint8_t p)
+{
+    Curve_Params();
+    return (p < MPROF_N) ? cv_vt_tab[p] : 0.0f;
+}
+// Hồ sơ tốc độ (pid.h MPROF_*). Đổi khi xe đứng yên: đường hãm / ramp / bảng cua của đoạn đang chạy không đổi giữa chừng
+void Motion_SetProfile(uint8_t p)
+{
+    if (p < MPROF_N) mp_sel = p;                  // 1 byte: nguyên tử với ngắt
+}
+uint8_t Motion_GetProfile(void)
+{
+    return mp_sel;
+}
+const MotionProfile *Motion_ProfileOf(uint8_t p)
+{
+    return &mprof[(p < MPROF_N) ? p : MPROF_BASE];
 }
 
 // ===== ĐI THẲNG KHÔNG CHỜ (solving_maze.c: chạy liên tục nhiều ô, kéo dài / rút ngắn đoạn đang chạy) =====
@@ -1425,6 +2121,146 @@ uint8_t Motion_Status(void)
     default:                   return MOTION_STATUS_FAIL;
     }
 }
+// ===== LÙI CHẠM TƯỜNG SAU: phần luồng chính (Back_Align, xem pid.h) =====
+typedef enum { BP_IDLE, BP_BACK, BP_ZERO, BP_FWD, BP_RETURN } BackPollState;
+static BackPollState bp_state = BP_IDLE;
+static uint32_t bp_t0 = 0U;                             // Lúc Back_Align_Begin (giới hạn BACK_ALIGN_TIMEOUT_MS)
+static BackAlignInfo ba_info;
+const BackAlignInfo *Back_Align_Info(void) { return &ba_info; }
+uint8_t Back_Align_Begin(void)
+{
+    if (!heading_set) Motion_SetOrigin();
+    Motor_SetSpeed(0.0f, 0.0f);
+    memset(&ba_info, 0, sizeof(ba_info));
+    __disable_irq();
+    ba_href     = heading_target;
+    ba_start_mm = Robot_Distance();
+    ba_phase    = BA_APPROACH;
+    ba_ticks    = 0U;
+    ba_pos_l    = enc_pos_left;
+    ba_pos_r    = enc_pos_right;
+    ba_l0       = enc_pos_left;
+    ba_r0       = enc_pos_right;
+    ba_idle_l   = ba_idle_r = 0U;
+    ba_side     = 0U;
+    ba_armed    = ba_false = 0U;
+    ba_arm_ticks = 0U;
+    ba_pivot_ticks = 0U;
+    ba_pivot_enc   = 0.0f;
+    ba_pivot_pwm   = 0.0f;
+    __enable_irq();
+    if (!Motion_Start(MOTION_BACK)) {
+        bp_state = BP_IDLE;
+        ba_info.result = BACK_ALIGN_FAILED;
+        return 0;
+    }
+    bp_state = BP_BACK;
+    bp_t0 = HAL_GetTick();
+    return 1;
+}
+static uint8_t Back_Done(uint8_t res)
+{
+    bp_state = BP_IDLE;
+    ba_info.result = res;
+    if (!robot_lifted) Motor_SetSpeed(0.0f, 0.0f);       // PID bật, vận tốc 0: phanh đứng yên
+    return res;
+}
+static uint8_t Back_Forward(void)                        // Áp tường xong: chạy tới tâm ô
+{
+    if (robot_lifted || !Move_Straight_Begin(BACK_FWD_MM, BACK_FWD_MMS)) return Back_Done(BACK_ALIGN_FAILED);
+    bp_state = BP_FWD;
+    return BACK_ALIGN_BUSY;
+}
+uint8_t Back_Align_Poll(void)
+{
+    if ((bp_state != BP_IDLE) && (HAL_GetTick() - bp_t0 > BACK_ALIGN_TIMEOUT_MS)) {   // Kẹt ở bước nào đó
+        Motor_Stop();
+        bp_state = BP_IDLE;
+        ba_info.result = BACK_ALIGN_FAILED;
+        return BACK_ALIGN_FAILED;
+    }
+    switch (bp_state) {
+    case BP_BACK:
+        if (motion_mode != MOTION_IDLE) return BACK_ALIGN_BUSY;
+        if (motion_result == MOTION_OK) {
+            ba_info.contact      = 1U;
+            ba_info.first_side   = ba_side;
+            ba_info.false_contacts = ba_false;
+            ba_info.contact_mm   = ba_contact_mm;
+            ba_info.pos_err_mm   = ba_contact_mm - BACK_FWD_MM;
+            ba_info.push_rot_deg = ba_h_end - ba_h_contact;
+            ba_info.gyro_err_deg = ba_h_end - ba_href - BACK_HEADING_OFFSET_DEG;
+            ba_info.push_ms      = (float)ba_pivot_ticks * CONTROL_DT * 1000.0f;   // Thời gian ép 2 bánh
+            ba_info.pivot_ms     = ba_info.push_ms;
+            ba_info.pivot_enc_deg = ba_pivot_enc;
+            ba_info.pivot_pwm    = ba_pivot_pwm;
+            ba_info.bias_old_dps = ba_info.bias_new_dps = gyro_z_offset / 16.4f;
+            if ((fabsf(ba_info.push_rot_deg) <= BACK_MAX_ROT_DEG) && (fabsf(ba_info.gyro_err_deg) <= BACK_MAX_ROT_DEG)) {
+                __disable_irq();                          // yaw_angle ghi trong ngắt I2C: tắt ngắt khi đặt
+                yaw_angle      = (ba_href + BACK_HEADING_OFFSET_DEG) / yaw_scale;
+                heading_target = ba_href;
+                __enable_irq();
+                ba_info.snapped = 1U;
+            }
+            if (BACK_REZERO_GYRO) {
+                MPU6500_ZeroGyroZ_Start();                // Đang áp tường, phanh: đứng yên tuyệt đối
+                bp_state = BP_ZERO;
+                return BACK_ALIGN_BUSY;
+            }
+            return Back_Forward();
+        }
+        if (motion_result == MOTION_WALL_FAIL) {          // Chạm 1 góc nhưng xoay không áp phẳng được / chạm giả mãi
+            ba_info.contact      = 1U;
+            ba_info.false_contacts = ba_false;
+            ba_info.first_side   = ba_side;
+            ba_info.contact_mm   = ba_contact_mm;
+            ba_info.push_rot_deg = Robot_Heading() - ba_h_contact;
+            ba_info.pivot_ms     = (float)ba_push_ticks * CONTROL_DT * 1000.0f;
+            ba_info.pivot_pwm    = ba_pivot_pwm;
+            return Back_Done(BACK_ALIGN_FAILED);
+        }
+        if (motion_result == MOTION_NO_WALL) {            // Không có tường: chạy về chỗ cũ
+            const float back = ba_start_mm - Robot_Distance();
+            ba_info.contact_mm = back;
+            if (!robot_lifted && (back > MOVE_TOL_MM) && Move_Straight_Begin(back, BACK_FWD_MMS)) {
+                bp_state = BP_RETURN;
+                return BACK_ALIGN_BUSY;
+            }
+        }
+        return Back_Done(BACK_ALIGN_FAILED);
+    case BP_ZERO: {
+        const uint8_t z = MPU6500_ZeroGyroZ_Poll();
+        if (z == GYRO_ZERO_RUNNING) return BACK_ALIGN_BUSY;
+        ba_info.zero_ok = (uint8_t)(z == (uint8_t)HAL_OK);
+        ba_info.bias_new_dps = gyro_z_offset / 16.4f;
+        return Back_Forward();
+    }
+    case BP_FWD:
+    case BP_RETURN: {
+        const uint8_t s = Motion_Status();
+        const uint8_t fwd = (uint8_t)(bp_state == BP_FWD);
+        if (s == MOTION_STATUS_RUNNING) return BACK_ALIGN_BUSY;
+        return Back_Done((fwd && ((s == MOTION_STATUS_DONE) || (s == MOTION_STATUS_WALL))) ? BACK_ALIGN_OK : BACK_ALIGN_FAILED);
+    }
+    case BP_IDLE:
+    default:
+        return (ba_info.result != 0U) ? ba_info.result : BACK_ALIGN_FAILED;
+    }
+}
+void Back_Align_Abort(void)
+{
+    if (bp_state == BP_IDLE) return;
+    Motor_Stop();
+    bp_state = BP_IDLE;
+    ba_info.result = BACK_ALIGN_FAILED;
+}
+uint8_t Back_Align(void)
+{
+    uint8_t r;
+    if (!Back_Align_Begin()) return 0;
+    while ((r = Back_Align_Poll()) == BACK_ALIGN_BUSY) { }
+    return (uint8_t)(r == BACK_ALIGN_OK);
+}
 // ===== TỰ CĂN THEO TƯỜNG TRƯỚC, CHỜ XONG (Wall_Align, xem pid.h) =====
 // Dùng đúng chế độ đứng giữ hướng (MOTION_HOLD, căn tường chạy trong ngắt - Hold_Update), chờ tới khi căn xong
 // (WS_DONE) / không căn được (WS_FAIL), rồi thôi giữ, phanh đứng yên như các lệnh chặn khác
@@ -1439,7 +2275,6 @@ uint8_t Wall_Align(void)
 }
 // Bản KHÔNG CHẶN (giải mê cung): Begin rồi gọi Poll mỗi vòng lặp tới khi khác WALL_ALIGN_BUSY.
 // Poll trả kết quả đúng 1 lần (lần đó thôi giữ, phanh đứng yên); gọi tiếp sau đó trả WALL_ALIGN_FAILED
-static float    wa_href;                          // Hướng xe được lệnh đi = hướng sẽ gán cho pháp tuyến tường
 static uint32_t wa_t0;
 static uint8_t  wa_active = 0;
 uint8_t Wall_Align_Begin(void)
@@ -1474,6 +2309,260 @@ uint8_t Wall_Align_Poll(void)
     return WALL_ALIGN_OK;
 }
 
+#if MOTION_HSM
+// ===== HSM: CƠ CHẾ CHUYỂN ĐỘNG THEO TRẠNG THÁI XE (robot_hsm.c). Mọi hàm dưới đây CHỈ gọi trong ngắt TIM9 =====
+// Robot_DecideNextState chốt chuyển trạng thái -> gọi Motion_Load* nạp tham số; mỗi chu kỳ Motion_PID_Step_2ms(state)
+// suy ra cơ chế (motion_mode) từ trạng thái rồi chạy vòng ngoài + ramp + PID. Xong pha / gặp tường / cua bị chặn:
+// pid.c chỉ bật sự kiện (MEVT / MFIN), không tự đổi trạng thái
+static MotionMode Motion_ModeOf(RobotState_t st)
+{
+    switch (st) {
+    case ST_STRAIGHT_CRUISE:
+    case ST_STRAIGHT_BRAKE:
+    case ST_ALIGN_BACK_FWD:   return MOTION_STRAIGHT;
+    case ST_CURVE_ENTRY:
+    case ST_CURVE_ARC:
+    case ST_CURVE_EXIT:       return MOTION_CURVE;
+    case ST_PIVOT_TURN_90:
+    case ST_PIVOT_UTURN_180:  return MOTION_TURN;
+    case ST_ALIGN_FRONT_WALL: return MOTION_HOLD;
+    case ST_ALIGN_BACK_PUSH:  return MOTION_BACK;
+    default:                  return MOTION_IDLE;
+    }
+}
+static void Motion_ResetMech(void)
+{
+    mech_done            = 0;
+    straight_brake       = 0;
+    straight_arrived_evt = 0;
+    mo_settle_ticks      = 0;
+    motion_max_err       = 0.0f;
+    hold_active          = 0;
+    ws_force             = 0;
+    motion_result        = MOTION_RUNNING;
+    motor_pid_enable     = 1;                 // PID vận tốc chạy, vận tốc đặt ramp từ chỗ đang đứng
+}
+// Bước 1: encoder -> vận tốc / quãng đường / odometry, lọc IR
+void Motor_Sensors_Tick(void)
+{
+    const uint16_t cl = TIM3->CNT, cr = TIM2->CNT;
+    const int16_t dl = (int16_t)(cl - prev_cnt_left), dr = (int16_t)(cr - prev_cnt_right);
+    prev_cnt_left  = cl;
+    prev_cnt_right = cr;
+    Motor_Sensors_Update(dl, dr);
+}
+// Bước 3 (trạng thái dùng PID / ép tường sau): cơ chế theo trạng thái, wall_pid = FEAT_WALL_PID (cân giữa ô)
+void Motion_PID_Step_2ms(RobotState_t st, uint8_t wall_pid)
+{
+    motion_mode = Motion_ModeOf(st);
+    straight_in_brake = (uint8_t)(st == ST_STRAIGHT_BRAKE);
+    if (!straight_in_brake) straight_hit = 0;
+    wall_center = wall_pid;
+    Motor_Control_Step();
+    if (!motor_output_enable) {               // Không xuất ra động cơ: không để tích phân dồn (đẩy tay)
+        pid_speed_left.integral  = 0.0f;
+        pid_speed_right.integral = 0.0f;
+    }
+}
+// Bước 3 (trạng thái tĩnh: BOOT / STANDBY / STATIC / BACK_ZERO / PAUSED / ERROR): phanh, xả PID
+void Motion_BrakeHold(void)
+{
+    motion_mode        = MOTION_IDLE;
+    motor_pid_enable   = 0;
+    pid_running        = 0;
+    target_speed_left  = target_speed_right = 0.0f;
+    ref_speed_left     = ref_speed_right = 0.0f;
+    rot_d_prev         = 0.0f;
+    st_ramp = st_dclip = 0U;
+    avoid_active       = 0U;
+    mo_settle_ticks    = 0;
+    PID_Reset(&pid_speed_left,  speed_left_mms);
+    PID_Reset(&pid_speed_right, speed_right_mms);
+    Motor_SetPWM(0, 0);                       // Phanh 2 chân cao (FEAT_MOTOR_OUTPUT tắt: Motor_SetPWM thả trôi)
+    St_Rec();
+}
+// Hướng + vị trí hiện tại làm gốc (bắt đầu lượt / chạy tiếp sau tạm dừng)
+void Motion_SetOriginISR(void)
+{
+    heading_target = Robot_Heading();
+    odo_x_mm = 0.0f;
+    odo_y_mm = 0.0f;
+    heading_set = 1;
+}
+// ST_STRAIGHT_CRUISE từ ST_RUN_DECIDE. Trả giới hạn thời gian (ms) như Straight_Prepare
+uint32_t Motion_LoadStraight(float dist_mm, float speed_mms, float slow_mm, float slow_v)
+{
+    speed_mms = fabsf(speed_mms);
+    if (speed_mms < 1.0f) speed_mms = 1.0f;
+    move_start_mm    = Robot_Distance();
+    move_target_mm   = dist_mm;
+    move_speed_mms   = speed_mms;
+    straight_vlim    = speed_mms;
+    straight_vpeak   = 0.0f;
+    move_slow_mm     = slow_mm;
+    move_slow_v      = (slow_v > 0.0f) ? slow_v : 0.0f;
+    move_wall        = wall_guard && dist_mm > 0.0f;
+    motion_abort_deg = MOTION_ABORT_DEG;
+    Motion_ResetMech();
+    return MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * fabsf(dist_mm) / fminf(speed_mms, STRAIGHT_VLIM_MIN_MMS));
+}
+// Đang CRUISE: đổi đích (kéo dài / rút ngắn) + điểm hãm. Đích đổi thì cho báo "tới đích" lại
+void Motion_UpdateStraight(float dist_mm, float slow_mm, float slow_v)
+{
+    if (dist_mm != move_target_mm) straight_arrived_evt = 0;
+    move_target_mm = dist_mm;
+    move_slow_mm   = slow_mm;
+    move_slow_v    = (slow_v > 0.0f) ? slow_v : 0.0f;
+}
+// ST_STRAIGHT_BRAKE từ CRUISE: now = 1 dừng ngay (tường trước), 0 = hãm theo đích (đã tới đích)
+void Motion_LoadBrake(uint8_t now)
+{
+    straight_brake       = now;
+    straight_arrived_evt = 1;
+    mech_done            = 0;
+    mo_settle_ticks      = 0;
+    motor_pid_enable     = 1;
+}
+// ST_STRAIGHT_BRAKE từ cua (cùng gốc quãng đường cua): now = 0 cua bị chặn -> hãm tới tâm ô góc, 1 = tường trước
+void Motion_LoadBrakeFromCurve(uint8_t now)
+{
+    move_start_mm    = cv_start;
+    move_target_mm   = now ? (Robot_Distance() - cv_start) : cv_s_corner;
+    move_speed_mms   = cv_v_max;
+    straight_vlim    = cv_v_max;
+    straight_vpeak   = 0.5f * (ref_speed_left + ref_speed_right);
+    move_slow_v      = 0.0f;
+    move_wall        = wall_guard;
+    motion_abort_deg = MOTION_ABORT_DEG;
+    Motion_LoadBrake(now);
+}
+// Đang CRUISE: nối cua cong trên cùng gốc quãng đường (như Move_Straight_ChainTurn). dir +1 trái, -1 phải.
+// 1 = nhận (-> ST_CURVE_ENTRY), 0 = không kịp (đã qua đầu cung / quá nhanh để hãm về v đầu cung)
+uint8_t Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm)
+{
+    Curve_Params();
+    if (dir == 0 || exit_mm < cv_D_auto || move_target_mm <= 0.0f) return 0;
+    {
+        const float s    = Robot_Distance() - move_start_mm;
+        const float v    = 0.5f * (ref_speed_left + ref_speed_right);
+        const float vt   = fminf(cv_vt_auto, move_speed_mms);
+        const float ve   = Curve_EntrySpeed(vt, move_speed_mms);
+        const float room = corner_mm - cv_D_auto - s;
+        if (room < CURVE_CHAIN_MIN_MM || v > sqrtf(ve * ve + 2.0f * MP->decel_mms2 * room) + CURVE_CHAIN_V_TOL_MMS) return 0;
+        Curve_Setup(dir, move_start_mm, corner_mm, exit_mm, vt, move_speed_mms);
+        cv_s_prev  = s;
+        cv_v_app   = fminf(fmaxf(v, ve), cv_v_max);
+        cv_v_cap   = cv_v_app;
+        cv_exit_mm = exit_mm;
+        cv_chain   = 1;
+    }
+    mech_done       = 0;
+    mo_settle_ticks = 0;
+    motor_pid_enable = 1;
+    return 1;
+}
+// ST_CURVE_ENTRY từ ST_RUN_DECIDE (đứng yên ở tâm ô): như Smooth_Turn_Begin. 0: không đủ chỗ
+uint8_t Motion_LoadCurve(int8_t dir, float approach_mm, float exit_mm, float v_turn_mms, float v_max_mms)
+{
+    float vt;
+    Curve_Params();
+    if (dir == 0 || approach_mm < cv_D_auto + 1.0f || exit_mm < cv_D_auto) return 0;
+    vt = cv_vt_auto;
+    if (v_turn_mms > 0.0f) vt = fminf(vt, v_turn_mms);
+    Curve_Setup(dir, Robot_Distance(), approach_mm, exit_mm, vt, fabsf(v_max_mms));
+    move_start_mm    = cv_start;
+    move_speed_mms   = cv_v_max;
+    motion_abort_deg = MOTION_ABORT_DEG;
+    Motion_ResetMech();
+    return 1;
+}
+// ST_CURVE_ARC -> ST_STRAIGHT_CRUISE (cua nối ra khỏi cung): đoạn thẳng theo hướng mới, gốc = tâm ô góc
+void Motion_LoadChainExit(void)
+{
+    Curve_ChainExitParams();
+    straight_brake       = 0;
+    straight_arrived_evt = 0;
+    mech_done            = 0;
+    mo_settle_ticks      = 0;
+}
+// ST_PIVOT_*: quay tại chỗ deg (dương = trái), hướng đích tuyệt đối cộng dồn như Turn_Angle_Begin
+void Motion_LoadPivot(float deg)
+{
+    heading_target  += deg;
+    motion_turn_dir  = (deg >= 0.0f) ? 1.0f : -1.0f;
+    motion_abort_deg = fabsf(deg) + MOTION_ABORT_DEG;
+    Motion_ResetMech();
+}
+// ST_ALIGN_FRONT_WALL: chế độ đứng giữ hướng + căn tường trước (Hold_Update), không thấy tường -> hỏng ngay
+void Motion_LoadAlignFront(void)
+{
+    wa_href = heading_target;
+    Motion_ResetMech();
+    Wall_Reset();
+    ws_force = 1;
+}
+// ST_ALIGN_BACK_PUSH: lùi chạm tường sau rồi ép (Back_Update), như Back_Align_Begin
+void Motion_LoadAlignBack(void)
+{
+    memset(&ba_info, 0, sizeof(ba_info));
+    ba_href        = heading_target;
+    ba_start_mm    = Robot_Distance();
+    ba_phase       = BA_APPROACH;
+    ba_ticks       = 0U;
+    ba_pos_l       = enc_pos_left;
+    ba_pos_r       = enc_pos_right;
+    ba_l0          = enc_pos_left;
+    ba_r0          = enc_pos_right;
+    ba_idle_l      = ba_idle_r = 0U;
+    ba_side        = 0U;
+    ba_armed       = ba_false = 0U;
+    ba_arm_ticks   = 0U;
+    ba_pivot_ticks = 0U;
+    ba_pivot_enc   = 0.0f;
+    ba_pivot_pwm   = 0.0f;
+    Motion_ResetMech();
+}
+// ST_ALIGN_BACK_PUSH -> ST_ALIGN_BACK_ZERO (đã áp phẳng): số liệu + ĐẶT LẠI HƯỚNG (pháp tuyến tường = hướng đang giữ).
+// Trong ngắt TIM9, cùng mức ưu tiên ngắt I2C (ghi yaw_angle) -> không cần tắt ngắt
+void Motion_AlignBackSnap(void)
+{
+    ba_info.contact        = 1U;
+    ba_info.first_side     = ba_side;
+    ba_info.false_contacts = ba_false;
+    ba_info.contact_mm     = ba_contact_mm;
+    ba_info.pos_err_mm     = ba_contact_mm - BACK_FWD_MM;
+    ba_info.push_rot_deg   = ba_h_end - ba_h_contact;
+    ba_info.gyro_err_deg   = ba_h_end - ba_href - BACK_HEADING_OFFSET_DEG;
+    ba_info.push_ms        = (float)ba_pivot_ticks * CONTROL_DT * 1000.0f;
+    ba_info.pivot_ms       = ba_info.push_ms;
+    ba_info.pivot_enc_deg  = ba_pivot_enc;
+    ba_info.pivot_pwm      = ba_pivot_pwm;
+    ba_info.bias_old_dps   = ba_info.bias_new_dps = gyro_z_offset / 16.4f;
+    if ((fabsf(ba_info.push_rot_deg) <= BACK_MAX_ROT_DEG) && (fabsf(ba_info.gyro_err_deg) <= BACK_MAX_ROT_DEG) &&
+        (fabsf(ba_info.gyro_err_deg) >= BACK_SNAP_MIN_DEG)) {             // Lệch nhỏ: tin gyro (pid.h BACK_SNAP_MIN_DEG)
+        yaw_angle      = (ba_href + BACK_HEADING_OFFSET_DEG) / yaw_scale;
+        heading_target = ba_href;
+        ba_info.snapped = 1U;
+    }
+}
+// Zero gyro ở ST_ALIGN_BACK_ZERO xong
+void Motion_AlignBackZeroDone(uint8_t ok)
+{
+    ba_info.zero_ok      = ok;
+    ba_info.bias_new_dps = gyro_z_offset / 16.4f;
+}
+// ST_ALIGN_BACK_FWD: đi thẳng dist_mm (tới tâm ô sau khi ép, hoặc về chỗ cũ khi không chạm tường)
+void Motion_LoadAlignBackFwd(float dist_mm)
+{
+    (void)Motion_LoadStraight(dist_mm, BACK_FWD_MMS, 0.0f, 0.0f);
+}
+float Motion_BackReturnDist(void)
+{
+    return ba_start_mm - Robot_Distance();
+}
+#endif /* MOTION_HSM */
+
+#if APP_OLD_TESTS   /* bài test động cơ cũ (app_config.h) */
 // ===== TEST / DEBUG =====
 // In dữ liệu PID để chỉnh hệ số (vẽ bằng Serial Plotter): vận tốc đặt (sau ramp), đo, PWM của trái rồi phải
 void print_SpeedPID(){
@@ -1601,13 +2690,16 @@ typedef struct {
     float        max_err;                 // |Lệch hướng| lớn nhất trong đoạn (độ)
     uint32_t     ms;
 } MotionSeg;
+#endif /* APP_OLD_TESTS */
 // Chuỗi in ra cho từng MotionResult
 static const char *const motion_result_str[] = { "OK", "dang chay", "HUY: lech huong (sai YAW_SIGN? bi va?)",
                                                  "HUY: qua thoi gian (ket banh?)", "HUY: chua san sang",
                                                  "HUY: xe bi nhac len",
                                                  "DUNG TRUOC TUONG: da can vuong goc, dat lai huong MPU",
                                                  "HUY: dung truoc tuong nhung khong can vuong goc duoc",
-                                                 "HUY CUA: phia re co tuong, dung o tam o goc" };
+                                                 "HUY CUA: phia re co tuong, dung o tam o goc",
+                                                 "HUY: lui khong cham tuong sau" };
+#if APP_OLD_TESTS   /* bài test động cơ cũ (app_config.h) */
 void Rectangle_Test(float length_mm, float width_mm)
 {
     MotionSeg seg[8];
@@ -1672,58 +2764,1349 @@ void Rectangle_Test(float length_mm, float width_mm)
     CDC_Print("- 4 lan quay that khong du/qua 360 do -> YAW_SCALE moi = cu x (goc that / 360) (xem pid.h)\r\n");
     CDC_Print("================ HET TEST ================\r\n");
 }
-// ĐI THẲNG dist_mm (âm = lùi) rồi in báo cáo. Quãng đường đo bằng encoder, hướng giữ bằng gyro MPU6500.
-// Đặt xe trên sàn, bấm reset rồi rút tay: xe đứng yên 1s (IMU chỉnh offset) mới chạy.
-// Chạy xong đứng phanh, CHỜ máy tính mở cổng COM rồi in báo cáo (giống PID_Test).
-void Straight_Test(float dist_mm, float speed_mms)
+#endif /* APP_OLD_TESTS */
+// ===== BÀI TEST GHI RAM + IN USB: Straight_Test (bài 6), Curve_Test (bài 7 độ bám, bài 8 cua) - 30/11/2026, pid.h =====
+// Mỗi lần chạy: ngắt TIM9 ghi StRec (St_Rec) vào bộ đệm mượn, luồng chính không in gì. Chạy hết: chờ máy tính mở cổng
+// COM USB rồi in theo khung #CH_ALL / #CH_BEGIN của motor_char.c, để tools/motor_char_report.py nhận (tự dò cổng) và vẽ.
+typedef struct {                          // Bài 8: hình vuông cua nối, mốc + đo bằng tường sau (Curve_Test phần B)
+    uint8_t  laps, corners, done, rep;    // Vòng / lần, số cua đã ra khỏi cung, 1 = chạy hết + dừng ở P, lần thứ
+    float    side, exit_final, k;         // Cạnh (mm), P cách góc A (mm), hệ số tốc độ cua
+    float    ve, vm, t_laps_ms;           // Vận tốc vào / giữa cung, thời gian chạy các vòng
+    float    err_max, slip_sum, slip_max; // Lệch hướng lớn nhất khi cua; tổng / lớn nhất (encoder - gyro) mỗi cung
+    float    p_along, p_lat, p_herr;      // Xe tưởng lúc dừng ở P: odometry (hệ lúc xuất phát), hướng đích - gyro
+    float    a_along, a_lat, a_herr;      // Xe tưởng sau khi lùi về A
+    float    irl0, irr0, irf0, irl1, irr1, irf1;   // IR trái / phải / trước ở A trước / sau khi căn
+    float    irl_s, irr_s, irf_s;         // IR ở A lúc bắt đầu (trước vòng đầu)
+    uint8_t  stop_why;                    // Vòng chạy không hết: 1 không bắt đầu được, 2 không nối được cua, 3 dừng giữa chừng,
+                                          // 4 bị khóa (nhấc / va chạm), 5 quá giờ
+    uint8_t  stop_res, stop_imu;          // motion_result, imu_state lúc dừng
+    float    stop_ir, stop_thr;           // IR phía rẽ + ngưỡng lúc kiểm ở cua cuối cùng
+    BackAlignInfo ba0;                    // Căn mốc lúc đầu
+} StSquare;
+typedef struct {                          // Bài 10: MPU6500 với 1 tường (Gyro_Wall_Test)
+    float    rate, spin_ms, move_ms;      // Tốc độ quay đặt (độ/s), thời gian quay, cả lần (ms)
+    uint8_t  turns, rep;
+    float    bias_res, noise, drift, yaw_change, static_s;   // Đứng yên: offset còn dư, nhiễu, trôi (độ/s), yaw đổi, thời gian
+    uint32_t samples;
+} StGyroW;
+typedef struct {
+    uint8_t  test, kind, result, skipped, full, decim;   // decim: 1 mẫu / decim chu kỳ 2 ms
+    int8_t   dir;                         // +1 trái (CCW), -1 phải
+    float    p;                           // 6: trần (mm/s); 7: gia tốc ngang đặt (mm/s^2, quay tại chỗ 0); 8: hệ số tốc độ cua
+    float    v_cmd;                       // 6: trần; 7: vận tốc tâm (quay tại chỗ: vận tốc bánh); 8: trần tiếp cận / ra
+    uint32_t first, n, ms;                // Mẫu: vị trí đầu, số mẫu; thời gian (6, 8: chạy; 7: phần đều)
+    float    dl, dr, head_err, max_err;   // Quãng đường encoder; lệch hướng lúc dừng / lớn nhất (gyro)
+    float    along, lateral;              // Vị trí cuối trong trục lúc xuất phát (encoder + gyro), ngang dương = trái
+    int16_t  ax0, ay0;                    // Mốc gia tốc kế (thô) lúc đứng yên
+    StSquare sq;                          // 8: hình vuông cua nối
+    StGyroW  gw;                          // 10: MPU6500 với 1 tường
+    BackAlignInfo ba;                     // 9: kết quả Back_Align (p: gyro giả cộng thêm, v_cmd: mm chạy tới thêm)
+} StRun;
+typedef struct {                          // Đi thẳng (St_Metrics)
+    float vpk, t_vpk, t90, rpk;           // Vận tốc encoder lớn nhất + lúc đạt, lúc tới 90% trần (-1: không tới), ref lớn nhất
+    float acc_enc, acc_imu;               // Tăng tốc TB từ lúc chạy tới đỉnh (mm/s^2)
+    float vb, db, db_plan, dec_enc, dec_imu;   // Hãm: từ vb, quãng thật / dự tính, giảm tốc TB encoder / gia tốc kế
+    float sat_ms, ceil_ms, ramp_ms, herr_max;
+    float wall_ms, wall_max;              // Thời gian / góc lớn nhất lái thêm theo IR tường bên
+    int32_t pwm_max_l, pwm_max_r;
+    uint8_t brake_ok;
+} StMetrics;
+typedef struct {                          // Quay tròn đều (St_GripStats), trên phần đều (đoạn 2)
+    float u, r_g, r_e;                    // Vận tốc tâm (mm/s), tốc độ quay gyro / encoder (rad/s)
+    float a_exp, a_raw, a_imu, ratio, ratio_w, R_meas, vib, sat_ms;
+    int32_t pwm_l, pwm_r;
+    uint8_t ok;
+} StGrip;
+static StRun   st_runs[ST_MAX_RUNS];
+static uint8_t st_nruns = 0U, st_done = 0U;
+static float   st_dist = 0.0f;            // Straight_Test: quãng mỗi lần (mm)
+static uint8_t st_cells = 0U;             // Curve_Test: số ô tiếp cận / ra
+static float   st_h0 = 0.0f, st_l0 = 0.0f, st_r0 = 0.0f, st_ox0 = 0.0f, st_oy0 = 0.0f;   // Gốc của lần đang chạy
+
+static uint8_t St_CurvePhase(void)        // Đoạn của mẫu khi đang cua: 1 tiếp cận, 2 cung, 3 ra / sau
 {
-    if (!motor_hw_ok || !imu_ready) {
-        CDC_WaitHost();
-        CDC_Print("\r\nLOI: dong co bi khoa (CubeMX) hoac IMU chua san sang (MPU6500_Setup) - khong chay duoc\r\n");
+    if (motion_mode != MOTION_CURVE) return 3U;
+    if (cv_phase == CV_APPROACH) return 1U;
+    if (cv_phase == CV_ARC) return 2U;
+    return 3U;
+}
+// In qua USB: gom ~500 byte rồi gửi kiểu chờ (CDC_WriteWait), máy tính ngừng đọc quá 1 s thì bỏ phần còn lại
+static char     st_usb[512];
+static uint16_t st_usb_len = 0U;
+static uint8_t  st_usb_fail = 0U;
+static void St_Flush(void)
+{
+    if ((st_usb_len > 0U) && !st_usb_fail) {
+        if (!CDC_WriteWait((const uint8_t *)st_usb, st_usb_len, 1000U)) st_usb_fail = 1U;
+    }
+    st_usb_len = 0U;
+}
+static void St_Out(const char *s)
+{
+    const uint16_t n = (uint16_t)strlen(s);
+    if (st_usb_fail || (n > sizeof(st_usb))) return;
+    if (st_usb_len + n > sizeof(st_usb)) St_Flush();
+    memcpy(&st_usb[st_usb_len], s, n);
+    st_usb_len = (uint16_t)(st_usb_len + n);
+}
+static void St_Outf(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    St_Out(msg);
+}
+static void St_Beep(uint32_t ms)
+{
+    HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, BUZZER_ON);
+    HAL_Delay(ms);
+    HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, BUZZER_OFF);
+}
+static void St_Beeps(uint8_t n)           // n tiếng ngắn 0.1 s
+{
+    for (uint8_t j = 0U; j < n; j++) { St_Beep(100U); HAL_Delay(100U); }
+}
+static const StRec *St_S(const StRun *r, uint32_t i) { return St_P(r->first + i); }
+static uint8_t St_Seg(const StRun *r, uint32_t i) { return (uint8_t)(St_S(r, i)->flags >> 6); }
+// Mẫu [a, b) của đoạn seg (đoạn liên tục trong 1 lần chạy). 0: không có
+static uint8_t St_SegRange(const StRun *r, uint8_t seg, uint32_t *a, uint32_t *b)
+{
+    uint8_t found = 0U;
+    for (uint32_t i = 0U; i < r->n; i++) {
+        if (St_Seg(r, i) == seg) {
+            if (!found) { *a = i; found = 1U; }
+            *b = i + 1U;
+        }
+    }
+    return found;
+}
+static float St_X(const StRun *r, uint32_t i)            // Quãng đường tâm xe (mm) ở mẫu i
+{
+    const StRec *s = St_S(r, i);
+    return 0.5f * ((float)s->cnt_l * MM_PER_COUNT_L + (float)s->cnt_r * MM_PER_COUNT_R);
+}
+static float St_Vw(const StRun *r, uint32_t i, uint32_t w)   // Vận tốc tâm xe: hiệu quãng đường +-w mẫu
+{
+    const uint32_t lo = (i >= w) ? i - w : 0U;
+    const uint32_t hi = (i + w < r->n) ? i + w : r->n - 1U;
+    if (hi <= lo) return 0.0f;
+    return (St_X(r, hi) - St_X(r, lo)) / ((float)(hi - lo) * (float)r->decim * CONTROL_DT);
+}
+static float St_V(const StRun *r, uint32_t i) { return St_Vw(r, i, STRAIGHT_SPEED_WIN); }
+#define ST_ACC_K   ((float)STRAIGHT_IMU_DIV / ACCEL_LSB_PER_G * 9806.65f)   // Đơn vị ax, ay đã ghi -> mm/s^2
+// Gia tốc kế TB (mm/s^2, vector trên mặt phẳng chip X-Y) từ mẫu a tới b
+static void St_ImuVec(const StRun *r, uint32_t a, uint32_t b, float *x, float *y)
+{
+    float sx = 0.0f, sy = 0.0f;
+    *x = *y = 0.0f;
+    if (b <= a) return;
+    for (uint32_t i = a; i < b; i++) { sx += (float)St_S(r, i)->ax; sy += (float)St_S(r, i)->ay; }
+    *x = sx / (float)(b - a) * ST_ACC_K;
+    *y = sy / (float)(b - a) * ST_ACC_K;
+}
+static float St_ImuMean(const StRun *r, uint32_t a, uint32_t b)
+{
+    float x, y;
+    St_ImuVec(r, a, b, &x, &y);
+    return sqrtf(x * x + y * y);
+}
+static uint8_t St_AbortCode(const StRun *r)              // Mã ABORT cho script (như motor_char, thêm 6)
+{
+    if (r->skipped) return 5U;
+    switch ((MotionResult)r->result) {
+    case MOTION_OK:      return 0U;
+    case MOTION_LIFTED:  return 1U;
+    case MOTION_WALL:    return 3U;
+    case MOTION_TIMEOUT: return 4U;
+    case MOTION_NO_WALL: return 7U;
+    default:             return 6U;
+    }
+}
+static const char *St_ResultStr(const StRun *r)
+{
+    if (r->skipped) return "BO QUA (xe van bi khoa)";
+    return motion_result_str[r->result];
+}
+
+// ----- Bắt đầu / kết thúc 1 lần chạy (luồng chính) -----
+static StRun *St_NewRun(uint8_t test, uint8_t kind, float p, float v_cmd, int8_t dir)
+{
+    if (st_nruns >= ST_MAX_RUNS) return NULL;
+    StRun *r = &st_runs[st_nruns];
+    st_nruns = (uint8_t)(st_nruns + 1U);
+    memset(r, 0, sizeof(*r));
+    r->test = test;
+    r->kind = kind;
+    r->p = p;
+    r->v_cmd = v_cmd;
+    r->dir = dir;
+    r->decim = STRAIGHT_LOG_DECIM;
+    r->first = st_n;
+    return r;
+}
+// Chờ prep_ms (đặt xe, bỏ tay ra) rồi chờ hết khóa nhấc. 0: vẫn bị khóa (3 tiếng bíp ngắn)
+static uint8_t St_WaitPlaced(uint32_t prep_ms)
+{
+    Motor_Stop();
+    HAL_Delay(prep_ms);
+    const uint32_t t_w = HAL_GetTick();
+    while (robot_lifted && (HAL_GetTick() - t_w < STRAIGHT_TEST_READY_MAX_MS)) { }
+    if (robot_lifted) {
+        St_Beeps(3U);
+        return 0U;
+    }
+    return 1U;
+}
+// Chờ che mắt IR trái (như nút của mode_manager) tối đa max_ms, rồi 1.5 s để bỏ tay ra. 1: có che, 0: hết giờ
+static uint8_t St_WaitButton(uint32_t max_ms)
+{
+    const uint32_t t0 = HAL_GetTick();
+    uint32_t t_on = 0U;
+    uint8_t pressed = 0U;
+    Motor_Stop();
+    while (HAL_GetTick() - t0 < max_ms) {
+        const uint16_t ir = adc_value[1];
+        if (!pressed) {
+            if (ir > UI_IR_PRESS_RAW) {
+                if (t_on == 0U) t_on = HAL_GetTick();
+                if (HAL_GetTick() - t_on >= UI_DEBOUNCE_MS) { pressed = 1U; St_Beep(100U); }
+            } else {
+                t_on = 0U;
+            }
+        } else if (ir < UI_IR_RELEASE_RAW) {
+            HAL_Delay(1500U);
+            return 1U;
+        }
+    }
+    return 0U;
+}
+// Mốc gia tốc kế, còi, bắt đầu ghi (đoạn 0) STRAIGHT_PRE_MS
+static void St_Begin(StRun *r)
+{
+    int32_t sx = 0, sy = 0;
+    for (uint8_t j = 0U; j < 25U; j++) { sx += imu_raw[0]; sy += imu_raw[1]; HAL_Delay(2U); }
+    r->ax0 = (int16_t)(sx / 25);
+    r->ay0 = (int16_t)(sy / 25);
+    St_Beep(STRAIGHT_TEST_BEEP_MS);                   // Bắt đầu
+    st_h0 = heading_target * DEG2RAD;
+    st_l0 = dist_left_mm;
+    st_r0 = dist_right_mm;
+    st_ox0 = odo_x_mm;
+    st_oy0 = odo_y_mm;
+    r->first = st_n;
+    __disable_irq();
+    st_ax0 = r->ax0;
+    st_ay0 = r->ay0;
+    st_c0l = enc_pos_left;
+    st_c0r = enc_pos_right;
+    st_seg = 0U;
+    st_curve = 0U;
+    st_decim = r->decim;
+    st_div = (uint8_t)(st_decim - 1U);                // Mẫu đầu ở ngay chu kỳ sau
+    st_active = 1U;
+    __enable_irq();
+    HAL_Delay(STRAIGHT_PRE_MS);
+}
+// Ghi tiếp STRAIGHT_POST_MS (đoạn post_seg), dừng ghi, lấy quãng đường / hướng / vị trí, còi
+static void St_End(StRun *r, uint8_t post_seg)
+{
+    st_curve = 0U;
+    st_seg = post_seg;
+    HAL_Delay(STRAIGHT_POST_MS);
+    st_active = 0U;
+    r->n = st_n - r->first;
+    r->full = st_full;
+    r->dl = dist_left_mm - st_l0;
+    r->dr = dist_right_mm - st_r0;
+    r->head_err = heading_target - Robot_Heading();
+    const float dx = odo_x_mm - st_ox0, dy = odo_y_mm - st_oy0;
+    r->along   =  dx * cosf(st_h0) + dy * sinf(st_h0);
+    r->lateral = -dx * sinf(st_h0) + dy * cosf(st_h0);
+    St_Beep(STRAIGHT_TEST_BEEP_MS);                   // Hết lần chạy
+}
+
+// ===== ĐI THẲNG (bài 6) =====
+static void St_Metrics(const StRun *r, StMetrics *m)
+{
+    const float dts = (float)r->decim * CONTROL_DT;
+    uint32_t a = 0U, b = 0U, i_vpk, i_rpk, i_b = 0U, i_s = 0U;
+    memset(m, 0, sizeof(*m));
+    m->t90 = -1.0f;
+    if (!St_SegRange(r, 1U, &a, &b) || (b <= a + 2U)) return;
+    i_vpk = i_rpk = a;
+    for (uint32_t i = a; i < b; i++) {
+        const StRec *s = St_S(r, i);
+        const float v = St_V(r, i);
+        const int32_t pl = (s->pwm_l >= 0) ? s->pwm_l : -s->pwm_l, pr = (s->pwm_r >= 0) ? s->pwm_r : -s->pwm_r;
+        const float he = fabsf((float)s->herr * ST_HERR_DEG);
+        if (v > m->vpk) { m->vpk = v; i_vpk = i; }
+        if ((float)s->ref > m->rpk) { m->rpk = (float)s->ref; i_rpk = i; }
+        if ((m->t90 < 0.0f) && (v >= 0.9f * r->v_cmd)) m->t90 = (float)(i - a) * dts;
+        if (s->flags & ST_F_SAT)  m->sat_ms  += dts * 1000.0f;
+        if (s->flags & ST_F_CEIL) m->ceil_ms += dts * 1000.0f;
+        if (s->flags & ST_F_RAMP) m->ramp_ms += dts * 1000.0f;
+        if (pl > m->pwm_max_l) m->pwm_max_l = pl;
+        if (pr > m->pwm_max_r) m->pwm_max_r = pr;
+        if (he > m->herr_max) m->herr_max = he;
+        if (s->wsteer != 0) {
+            m->wall_ms += dts * 1000.0f;
+            if (fabsf((float)s->wsteer * 0.1f) > m->wall_max) m->wall_max = fabsf((float)s->wsteer * 0.1f);
+        }
+    }
+    m->t_vpk = (float)(i_vpk - a) * dts;
+    if (i_vpk > a) {
+        m->acc_enc = (m->vpk - St_V(r, a)) / ((float)(i_vpk - a) * dts);
+        m->acc_imu = St_ImuMean(r, a, i_vpk);
+    }
+    // Hãm: từ lúc vận tốc đặt bắt đầu giảm sau đỉnh tới lúc vận tốc encoder < 30 mm/s
+    for (uint32_t i = i_rpk; i < r->n; i++) {
+        if ((i_b == 0U) && ((float)St_S(r, i)->ref < m->rpk - 30.0f)) i_b = i;
+        if ((i_b != 0U) && (St_V(r, i) < 30.0f)) { i_s = i; break; }
+    }
+    if ((i_b != 0U) && (i_s > i_b)) {
+        m->vb = St_V(r, i_b);
+        m->db = St_X(r, i_s) - St_X(r, i_b);
+        m->db_plan = m->vb * m->vb / (2.0f * MOVE_DECEL_MMS2);
+        m->dec_enc = (m->vb - St_V(r, i_s)) / ((float)(i_s - i_b) * dts);
+        m->dec_imu = St_ImuMean(r, i_b, i_s);
+        m->brake_ok = 1U;
+    }
+}
+static void St_SummaryStraight(const StRun *r, uint8_t k)
+{
+    StMetrics m;
+    const float dc = 0.5f * (r->dl + r->dr);
+    St_Metrics(r, &m);
+    St_Outf("Lan %u: dich %.0f mm, tran %.0f mm/s -> %s, %lu ms (TB %.0f mm/s)%s\r\n", (unsigned)(k + 1U),
+            (double)st_dist, (double)r->v_cmd, St_ResultStr(r), (unsigned long)r->ms,
+            (double)((r->ms > 0U) ? fabsf(dc) * 1000.0f / (float)r->ms : 0.0f), r->full ? " | LOG DAY" : "");
+    if (r->skipped || (r->n < 3U)) return;
+    if (m.t90 >= 0.0f) {
+        St_Outf("  Van toc encoder (+-%d mau): dinh %.0f mm/s luc %.2f s | toi 90%% tran luc %.2f s | dat lon nhat %.0f\r\n",
+                STRAIGHT_SPEED_WIN, (double)m.vpk, (double)m.t_vpk, (double)m.t90, (double)m.rpk);
+    } else {
+        St_Outf("  Van toc encoder (+-%d mau): dinh %.0f mm/s luc %.2f s | KHONG toi 90%% tran (%.0f%%) | dat lon nhat %.0f\r\n",
+                STRAIGHT_SPEED_WIN, (double)m.vpk, (double)m.t_vpk, (double)(100.0f * m.vpk / r->v_cmd), (double)m.rpk);
+    }
+    St_Outf("  Tang toc TB tu luc chay toi dinh: encoder %.0f, gia toc ke %.0f mm/s2 (encoder / gia toc ke %.2f)\r\n",
+            (double)m.acc_enc, (double)m.acc_imu, (double)((m.acc_imu > 1.0f) ? m.acc_enc / m.acc_imu : 0.0f));
+    if (m.brake_ok) {
+        St_Outf("  Ham tu %.0f mm/s: quang %.0f mm (du tinh theo MOVE_DECEL %.0f: %.0f mm), TB %.0f mm/s2 | "
+                "encoder %.0f, gia toc ke %.0f mm/s2 (ti so %.2f)\r\n", (double)m.vb, (double)m.db,
+                (double)MOVE_DECEL_MMS2, (double)m.db_plan, (double)((m.db > 1.0f) ? m.vb * m.vb / (2.0f * m.db) : 0.0f),
+                (double)m.dec_enc, (double)m.dec_imu, (double)((m.dec_imu > 1.0f) ? m.dec_enc / m.dec_imu : 0.0f));
+    } else {
+        St_Out("  Ham: khong tim thay doan ham (lan chay bi dung giua chung?)\r\n");
+    }
+    St_Outf("  PWM max trai %ld phai %ld / %d | >= PWM_MAX-%d: %.0f ms | tran suc dong co ha: %.0f ms | ramp bi gioi han: %.0f ms\r\n",
+            (long)m.pwm_max_l, (long)m.pwm_max_r, PWM_MAX, STRAIGHT_PWM_HEADROOM, (double)m.sat_ms, (double)m.ceil_ms,
+            (double)m.ramp_ms);
+    St_Outf("  Quang duong encoder: tam %.1f mm (lech dich %+.1f) | trai %.1f | phai %.1f\r\n", (double)dc,
+            (double)(dc - st_dist), (double)r->dl, (double)r->dr);
+    St_Outf("  Huong (gyro): lech max %.2f do, luc dung %+.2f do | vi tri cuoi: doc %.1f mm, ngang %+.1f mm (duong = trai)\r\n",
+            (double)r->max_err, (double)r->head_err, (double)r->along, (double)r->lateral);
+    St_Outf("  Lai them theo IR tuong ben (tranh tuong + can giua o): %.0f ms, lon nhat %.1f do%s\r\n", (double)m.wall_ms,
+            (double)m.wall_max, (m.wall_ms > 0.0f) ? " -> mat ben thay vat / tuong: xe bi lai lech theo IR" : "");
+}
+static void St_TableStraight(void)
+{
+    St_Outf("ST_SUM,=== TEST DI THANG TOC DO CAO: dich %.0f mm, PID Kp %.2f/%.2f Ka %.3f/%.3f, giu huong gyro KP %.0f KD %.2f, "
+            "can giua o theo IR: %s ===\r\n", (double)st_dist, (double)pid_speed_left.Kp, (double)pid_speed_right.Kp,
+            (double)pid_speed_left.Ka, (double)pid_speed_right.Ka, (double)HEADING_KP, (double)HEADING_KD,
+            STRAIGHT_TEST_WALL_CENTER ? "BAT" : "TAT");
+    St_Out("ST_SUM,Lan  Tran  Dinh  t90(s)  Ham_mm DuTinh  a_ham  enc/imu_ham  PWMcham_ms  Huong_max  Ngang  Ket_qua\r\n");
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        const StRun *r = &st_runs[k];
+        StMetrics m;
+        if (r->test != 6U) continue;
+        St_Metrics(r, &m);
+        St_Outf("ST_SUM,%3u %5.0f %5.0f %7.2f %7.0f %6.0f %6.0f %8.2f %10.0f %10.2f %+6.1f  %s\r\n", (unsigned)(k + 1U),
+                (double)r->v_cmd, (double)m.vpk, (double)m.t90, (double)m.db, (double)m.db_plan,
+                (double)((m.db > 1.0f) ? m.vb * m.vb / (2.0f * m.db) : 0.0f),
+                (double)((m.dec_imu > 1.0f) ? m.dec_enc / m.dec_imu : 0.0f), (double)m.sat_ms, (double)r->max_err,
+                (double)r->lateral, St_ResultStr(r));
+    }
+    St_Out("ST_SUM,enc/imu ~1: banh khong truot (+-10% do nhieu, xe chuc dau khi ham). > 1.15 luc ham: banh truot,\r\n");
+    St_Out("ST_SUM,quang ham dai hon du tinh: giam MOVE_DECEL_MMS2. Dinh < tran va PWMcham lau: het suc dong co / pin yeu\r\n");
+    St_Out("ST_SUM,XE THAT DI LECH: Huong_max (gyro) nho + Ngang nho ma xe that lech nhieu -> gyro bao sai (offset, YAW_SIGN,\r\n");
+    St_Out("ST_SUM,  chip nghieng) hoac luc Motion_Begin xe da dat lech. Huong_max lon -> giu huong khong theo kip (xem do thi)\r\n");
+}
+
+// ===== ĐỘ BÁM: QUAY TRÒN ĐỀU (bài 7) =====
+// Vị trí gia tốc kế: quay tại chỗ (tâm xe đứng yên) đo được A_s = -r_s^2 x (vị trí chip so với tâm trục, trong trục chip).
+// Lúc quay tròn đều: a_chip = a_tâm + (r^2 / r_s^2) A_s -> a_tâm = A - r^2 C, C = TB(A_s / r_s^2) (mm). |C| = chip cách tâm
+// trục bao nhiêu mm. Không có lần quay tại chỗ: C = 0 (sai số ~ r^2 x khoảng cách chip)
+static uint8_t St_SpinCal(float *cx, float *cy)
+{
+    uint8_t n = 0U;
+    *cx = *cy = 0.0f;
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        const StRun *r = &st_runs[k];
+        uint32_t a = 0U, b = 0U;
+        float x, y, rg = 0.0f;
+        if ((r->test != 7U) || (r->kind != 0U) || r->skipped || !St_SegRange(r, 2U, &a, &b) || (b < a + 10U)) continue;
+        for (uint32_t i = a; i < b; i++) rg += (float)St_S(r, i)->gz;
+        rg = rg / (float)(b - a) * 0.1f * DEG2RAD;
+        if (fabsf(rg) < 1.0f) continue;
+        St_ImuVec(r, a, b, &x, &y);
+        *cx += x / (rg * rg);
+        *cy += y / (rg * rg);
+        n++;
+    }
+    if (n > 0U) { *cx /= (float)n; *cy /= (float)n; }
+    return n;
+}
+static void St_GripStats(const StRun *r, StGrip *g)
+{
+    const float dts = (float)r->decim * CONTROL_DT;
+    uint32_t a = 0U, b = 0U;
+    float cx, cy, x, y, sx2 = 0.0f, sy2 = 0.0f, rg = 0.0f;
+    memset(g, 0, sizeof(*g));
+    for (uint32_t i = 0U; i < r->n; i++) {
+        const StRec *s = St_S(r, i);
+        const int32_t pl = (s->pwm_l >= 0) ? s->pwm_l : -s->pwm_l, pr = (s->pwm_r >= 0) ? s->pwm_r : -s->pwm_r;
+        if (pl > g->pwm_l) g->pwm_l = pl;
+        if (pr > g->pwm_r) g->pwm_r = pr;
+        if (s->flags & ST_F_SAT) g->sat_ms += dts * 1000.0f;
+    }
+    if (!St_SegRange(r, 2U, &a, &b) || (b < a + 10U)) return;
+    const float T = (float)(b - 1U - a) * dts;
+    const float vl = (float)(St_S(r, b - 1U)->cnt_l - St_S(r, a)->cnt_l) * MM_PER_COUNT_L / T;
+    const float vr = (float)(St_S(r, b - 1U)->cnt_r - St_S(r, a)->cnt_r) * MM_PER_COUNT_R / T;
+    for (uint32_t i = a; i < b; i++) rg += (float)St_S(r, i)->gz;
+    g->u   = 0.5f * (vl + vr);
+    g->r_e = (vr - vl) / TRACK_WIDTH_MM;
+    g->r_g = rg / (float)(b - a) * 0.1f * DEG2RAD;
+    St_ImuVec(r, a, b, &x, &y);
+    for (uint32_t i = a; i < b; i++) {
+        const float dx = (float)St_S(r, i)->ax * ST_ACC_K - x, dy = (float)St_S(r, i)->ay * ST_ACC_K - y;
+        sx2 += dx * dx;
+        sy2 += dy * dy;
+    }
+    g->vib = sqrtf((sx2 + sy2) / (float)(b - a));
+    g->a_raw = sqrtf(x * x + y * y);
+    (void)St_SpinCal(&cx, &cy);
+    x -= g->r_g * g->r_g * cx;
+    y -= g->r_g * g->r_g * cy;
+    g->a_imu = sqrtf(x * x + y * y);
+    g->a_exp = fabsf(g->u * g->r_g);
+    g->ratio = (g->a_exp > 1.0f) ? g->a_imu / g->a_exp : 0.0f;
+    g->ratio_w = (fabsf(g->r_e) > 0.01f) ? g->r_g / g->r_e : 0.0f;
+    g->R_meas = (fabsf(g->r_g) > 0.01f) ? fabsf(g->u / g->r_g) : 0.0f;
+    g->ok = 1U;
+}
+static void St_SummaryGrip(const StRun *r, uint8_t k)
+{
+    StGrip g;
+    float cx, cy;
+    St_GripStats(r, &g);
+    if (r->kind == 0U) {
+        St_Outf("Lan %u: QUAY TAI CHO %s, banh %.0f mm/s (%.0f do/s) -> %s, phan deu %lu ms%s\r\n", (unsigned)(k + 1U),
+                (r->dir > 0) ? "TRAI" : "PHAI", (double)r->v_cmd,
+                (double)(r->v_cmd / (0.5f * TRACK_WIDTH_MM) * RAD2DEG), St_ResultStr(r), (unsigned long)r->ms,
+                r->full ? " | LOG DAY" : "");
+        if (!g.ok) return;
+        St_Outf("  Gyro %.0f do/s, encoder %.0f do/s (gyro / encoder %.3f) | gia toc ke %.0f mm/s2 -> chip cach tam truc %.1f mm\r\n",
+                (double)(g.r_g * RAD2DEG), (double)(g.r_e * RAD2DEG), (double)g.ratio_w, (double)g.a_raw,
+                (double)((fabsf(g.r_g) > 0.1f) ? g.a_raw / (g.r_g * g.r_g) : 0.0f));
+        if (St_SpinCal(&cx, &cy) > 0U) {
+            St_Outf("  Hieu chinh (TB cac lan quay tai cho): C = (%.1f, %.1f) mm trong truc chip\r\n", (double)cx, (double)cy);
+        }
         return;
     }
-
-    // 1. Đứng yên 1s rồi lấy vị trí + hướng hiện tại làm gốc, chạy
+    St_Outf("Lan %u: VONG TRON %s R %.0f mm, gia toc ngang dat %.0f mm/s2 (%.2f g), v %.0f mm/s -> %s, phan deu %lu ms%s\r\n",
+            (unsigned)(k + 1U), (r->dir > 0) ? "TRAI" : "PHAI", (double)CURVE_TEST_GRIP_R_MM, (double)r->p,
+            (double)(r->p / 9806.65f), (double)r->v_cmd, St_ResultStr(r), (unsigned long)r->ms, r->full ? " | LOG DAY" : "");
+    if (!g.ok) return;
+    St_Outf("  Phan deu: v tam %.0f mm/s, gyro %.0f do/s, encoder %.0f do/s (gyro / encoder %.3f), ban kinh theo gyro %.1f mm\r\n",
+            (double)g.u, (double)(g.r_g * RAD2DEG), (double)(g.r_e * RAD2DEG), (double)g.ratio_w, (double)g.R_meas);
+    St_Outf("  Gia toc huong tam: tinh (v x gyro) %.0f, gia toc ke %.0f (chua tru vi tri chip %.0f) mm/s2 -> ti so %.2f | "
+            "rung %.0f mm/s2\r\n", (double)g.a_exp, (double)g.a_imu, (double)g.a_raw, (double)g.ratio, (double)g.vib);
+    St_Outf("  PWM max trai %ld phai %ld / %d | >= PWM_MAX-%d: %.0f ms\r\n", (long)g.pwm_l, (long)g.pwm_r, PWM_MAX,
+            STRAIGHT_PWM_HEADROOM, (double)g.sat_ms);
+}
+static void St_TableGrip(void)
+{
+    float cx, cy, ratio_w0 = 0.0f, a_ok = 0.0f, a_max = 0.0f;
+    uint8_t n_cal = St_SpinCal(&cx, &cy), n_circ = 0U, n_slip = 0U;
+    St_Outf("ST_SUM,=== DO BAM: VONG TRON DEU R %.0f mm (tam xe), gia toc ke cach tam truc %.1f mm (%u lan quay tai cho) ===\r\n",
+            (double)CURVE_TEST_GRIP_R_MM, (double)sqrtf(cx * cx + cy * cy), (unsigned)n_cal);
+    St_Out("ST_SUM,Lan  a_dat  v_tam  a_tinh  a_imu  imu/tinh  gyro/enc  R_gyro  rung  PWMmax  Ket_qua\r\n");
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        const StRun *r = &st_runs[k];
+        StGrip g;
+        if ((r->test != 7U) || (r->kind != 1U)) continue;
+        St_GripStats(r, &g);
+        if (!g.ok) {
+            St_Outf("ST_SUM,%3u %6.0f    --  khong co phan deu  %s\r\n", (unsigned)(k + 1U), (double)r->p, St_ResultStr(r));
+            continue;
+        }
+        if (n_circ == 0U) ratio_w0 = g.ratio_w;
+        n_circ++;
+        const uint8_t slip_lat = (g.ratio < 0.85f);
+        const uint8_t slip_lon = (fabsf(g.ratio_w - ratio_w0) > 0.05f);
+        if (!slip_lat && !slip_lon && (r->result == (uint8_t)MOTION_OK) && (g.a_exp > a_ok)) a_ok = g.a_exp;
+        if (slip_lat || slip_lon) n_slip++;
+        if (g.a_imu > a_max) a_max = g.a_imu;
+        St_Outf("ST_SUM,%3u %6.0f %6.0f %7.0f %6.0f %8.2f %9.3f %7.1f %5.0f %7ld  %s%s%s\r\n", (unsigned)(k + 1U), (double)r->p,
+                (double)g.u, (double)g.a_exp, (double)g.a_imu, (double)g.ratio, (double)g.ratio_w, (double)g.R_meas,
+                (double)g.vib, (long)((g.pwm_l > g.pwm_r) ? g.pwm_l : g.pwm_r), St_ResultStr(r),
+                slip_lat ? " TRUOT NGANG" : "", slip_lon ? " TRUOT DOC" : "");
+    }
+    St_Out("ST_SUM,imu/tinh ~1: banh bam (sai so vai % do xe nghieng, gia toc ke nghieng). < 0.85: xe truot ngang (gia toc ke\r\n");
+    St_Out("ST_SUM,  khong tang theo v x gyro nua). gyro/enc doi > 5% so voi lan dau: banh truot doc (hoac TRACK_WIDTH sai)\r\n");
+    if (n_circ > 0U) {
+        St_Outf("ST_SUM,Gia toc ngang lon nhat gia toc ke do duoc: %.0f mm/s2 (%.2f g). Bam tot toi %.0f mm/s2 (%.2f g)%s\r\n",
+                (double)a_max, (double)(a_max / 9806.65f), (double)a_ok, (double)(a_ok / 9806.65f),
+                (n_slip == 0U) ? ": CHUA cham gioi han bam o cac muc da chay" : "");
+        St_Outf("ST_SUM,-> CURVE_A_LAT_MAX_MMS2 (dang %.0f) nen <= 0.7 x %.0f = %.0f\r\n", (double)CURVE_A_LAT_MAX_MMS2,
+                (double)a_ok, (double)(0.7f * a_ok));
+    }
+}
+// Tăng / giảm vận tốc tâm từ v0 tới v1 theo CURVE_TEST_RAMP_MMS2, 2 bánh = v x kl, v x kr (giữ đúng bán kính). 0: bị nhấc
+static uint8_t St_Ramp(float kl, float kr, float v0, float v1)
+{
+    const uint32_t t0 = HAL_GetTick();
+    float v = v0;
+    while (v != v1) {
+        const float t = (float)(HAL_GetTick() - t0) * 0.001f;
+        v = (v1 > v0) ? fminf(v0 + CURVE_TEST_RAMP_MMS2 * t, v1) : fmaxf(v0 - CURVE_TEST_RAMP_MMS2 * t, v1);
+        if (robot_lifted) return 0U;
+        Motor_SetSpeed(kl * v, kr * v);
+    }
+    return 1U;
+}
+// 1 lần quay tròn đều: tăng tốc (đoạn 1), 150 ms ổn định, phần đều đủ 360 độ gyro (đoạn 2), giảm tốc + dừng (đoạn 3)
+static void St_Circle(StRun *r, float kl, float kr, float v)
+{
+    uint8_t ok;
+    St_Begin(r);
+    st_seg = 1U;
+    ok = St_Ramp(kl, kr, 0.0f, v);
+    if (ok) {
+        HAL_Delay(150U);
+        const float h_s = Robot_Heading();
+        const uint32_t t_s = HAL_GetTick();
+        st_seg = 2U;
+        while ((fabsf(Robot_Heading() - h_s) < 360.0f) && (HAL_GetTick() - t_s < CURVE_TEST_GRIP_MAX_MS) && !robot_lifted) { }
+        r->ms = HAL_GetTick() - t_s;
+        r->result = (uint8_t)((fabsf(Robot_Heading() - h_s) >= 360.0f) ? MOTION_OK : MOTION_TIMEOUT);
+        st_seg = 3U;
+        ok = St_Ramp(kl, kr, v, 0.0f);
+    }
     Motor_SetSpeed(0.0f, 0.0f);
-    HAL_Delay(1000);
-    Motion_Begin();
-    float h0 = heading_target * DEG2RAD;
-    float l0 = dist_left_mm, r0 = dist_right_mm;
-    uint32_t t0 = HAL_GetTick();
-    Move_Straight(dist_mm, speed_mms);
-    uint32_t ms = HAL_GetTick() - t0;
+    const uint32_t t_w = HAL_GetTick();
+    while ((fabsf(speed_left_mms) > 20.0f || fabsf(speed_right_mms) > 20.0f) && (HAL_GetTick() - t_w < 1000U)) { }
+    if (!ok || robot_lifted) r->result = (uint8_t)MOTION_LIFTED;
+    St_End(r, 3U);
+}
 
-    // 2. Kết quả (đọc ngay, trước khi chờ máy tính). Vị trí đổi về trục của xe lúc xuất phát
-    MotionResult result = motion_result;
-    float dl = dist_left_mm - l0, dr = dist_right_mm - r0;
-    float head_err = heading_target - Robot_Heading();
-    float max_err = motion_max_err;
-    float along   =  odo_x_mm * cosf(h0) + odo_y_mm * sinf(h0);   // Dọc hướng xuất phát
-    float lateral = -odo_x_mm * sinf(h0) + odo_y_mm * cosf(h0);   // Ngang, dương = lệch sang trái
+// ===== CUA CONG: HÌNH VUÔNG NỐI TIẾP, ĐO BẰNG TƯỜNG SAU (bài 8, Curve_Test phần B) =====
+// Odometry tại điểm (hệ lúc St_Begin: doc = theo hướng xuất phát, ngang dương = trái)
+static void St_PoseNow(float *along, float *lat)
+{
+    const float dx = odo_x_mm - st_ox0, dy = odo_y_mm - st_oy0;
+    *along =  dx * cosf(st_h0) + dy * sinf(st_h0);
+    *lat   = -dx * sinf(st_h0) + dy * cosf(st_h0);
+}
+static void St_IrAvg(float *l, float *r, float *f)       // TB 100 ms IR đã lọc: trái, phải, mắt trước gần hơn
+{
+    float sl = 0.0f, sr = 0.0f, sf = 0.0f;
+    for (uint8_t j = 0U; j < 50U; j++) {
+        sl += IR_L_Filt();
+        sr += IR_R_Filt();
+        sf += fmaxf(IR_FL_Filt(), IR_FR_Filt());
+        HAL_Delay(2U);
+    }
+    *l = sl / 50.0f;
+    *r = sr / 50.0f;
+    *f = sf / 50.0f;
+}
+// Vòng không chạy hết: ghi lý do (cua thứ c đang chạy), phanh, 0
+static uint8_t St_SquareStop(StSquare *q, uint8_t why, uint16_t c)
+{
+    q->stop_why  = why;
+    q->stop_res  = (uint8_t)motion_result;
+    q->stop_imu  = imu_state;
+    q->stop_ir   = cv_check_ir;
+    q->stop_thr  = cv_check_thr;
+    q->corners   = (uint8_t)((c > 0U) ? c - 1U : 0U);
+    if (!robot_lifted) Motor_SetSpeed(0.0f, 0.0f);
+    return 0U;
+}
+// Chạy liên tục `laps` vòng hình vuông cạnh S (góc ở tâm ô, A = 1 góc) bằng cua nối (Move_Straight_ChainTurn), không
+// dừng ở góc nào; ra khỏi cua cuối thì đi thẳng exit_final rồi dừng (điểm P trên cạnh đầu). 1: chạy hết + dừng
+static uint8_t St_SquareLaps(StRun *r, int8_t d, float S, uint8_t laps)
+{
+    StSquare *q = &r->sq;
+    const uint16_t n = (uint16_t)(4U * laps);
+    const float ve = Smooth_Turn_Speed();                  // Vận tốc vào cua (theo hệ số tốc độ đang đặt)
+    const float need = cv_D_auto + ve * ve / (2.0f * MOVE_DECEL_MMS2) + 10.0f;
+    const uint32_t t0 = HAL_GetTick(), t_max = 15000U + (uint32_t)n * 3000U;
+    uint16_t c;
+    uint8_t ex;
+    q->exit_final = (need <= 0.5f * S) ? 0.5f * S : S;
+    q->ve = ve;
+    if (n == 0U || !Move_Straight_Begin(2.0f * S, r->v_cmd)) return St_SquareStop(q, 1U, 0U);
+    ex = Motion_CurveExits();
+    if (!Move_Straight_ChainTurn(d, S, (n == 1U) ? q->exit_final : S)) return St_SquareStop(q, 2U, 1U);
+    q->vm = cv_v_turn;
+    c = 1U;
+    while (HAL_GetTick() - t0 < t_max) {
+        if (robot_lifted) return St_SquareStop(q, 4U, c);
+        if (Motion_CurveExits() != ex) {                    // Vừa ra khỏi cung thứ c, đang thẳng trên cạnh mới
+            ex = Motion_CurveExits();
+            q->corners = (uint8_t)c;
+            if (cv_err_max > q->err_max) q->err_max = cv_err_max;
+            q->slip_sum += cv_slip;
+            if (fabsf(cv_slip) > q->slip_max) q->slip_max = fabsf(cv_slip);
+            if (c >= n) break;                              // Cua cuối: đoạn thẳng tới P đang chạy
+            if (!Move_Straight_ChainTurn(d, S, (c + 1U == n) ? q->exit_final : S)) {
+                return St_SquareStop(q, 2U, (uint16_t)(c + 1U));   // Không nối kịp (quá nhanh / đã qua đầu cung)
+            }
+            c++;
+        } else if (Motion_Status() != MOTION_STATUS_RUNNING) {
+            return St_SquareStop(q, robot_lifted ? 4U : 3U, c);    // Dừng giữa chừng (tường trước / hủy cua / lỗi)
+        }
+    }
+    while ((Motion_Status() == MOTION_STATUS_RUNNING) && (HAL_GetTick() - t0 < t_max)) { }
+    if (Motion_Status() == MOTION_STATUS_RUNNING) return St_SquareStop(q, 5U, c);
+    if (robot_lifted) return St_SquareStop(q, 4U, c);
+    q->t_laps_ms = (float)(HAL_GetTick() - t0);
+    return (uint8_t)((q->corners == n) &&
+                     ((Motion_Status() == MOTION_STATUS_DONE) || (Motion_Status() == MOTION_STATUS_WALL)));
+}
+static void St_FalseContact(const BackAlignInfo *b)       // Dòng báo chạm giả (nếu có)
+{
+    if (b->false_contacts > 0U) {
+        St_Outf("  CHAM GIA %u lan (ep ma 2 banh van lui > %.0f mm: chua toi tuong) -> lui tiep tim tuong\r\n",
+                (unsigned)b->false_contacts, (double)BACK_FALSE_MM);
+    }
+}
+static void St_SummaryCurve(const StRun *r, uint8_t k)
+{
+    const StSquare *q = &r->sq;
+    const BackAlignInfo *b = &r->ba;
+    const uint16_t n = (uint16_t)(4U * q->laps);
+    St_Outf("Lan %u: HINH VUONG %s lan %u, canh %.0f mm, %u vong (%u cua noi), he so toc do %.2f -> %s, %lu ms%s\r\n",
+            (unsigned)(k + 1U), (r->dir > 0) ? "TRAI" : "PHAI", (unsigned)q->rep, (double)q->side, (unsigned)q->laps,
+            (unsigned)n, (double)q->k, St_ResultStr(r), (unsigned long)r->ms, r->full ? " | LOG DAY" : "");
+    if (r->skipped) return;
+    if (q->rep <= 1U) {
+        St_Outf("  Moc (tien %.0f mm, lui cham tuong): %s, gyro lech %+.2f do\r\n", (double)CURVE_TEST_SQ_PRE_MM,
+                q->ba0.contact ? ((q->ba0.result == BACK_ALIGN_OK) ? "OK" : "cham nhung chua xong") : "KHONG cham tuong",
+                (double)q->ba0.gyro_err_deg);
+    } else {
+        St_Out("  Moc: lan lui cham tuong cuoi lan truoc\r\n");
+    }
+    St_Outf("  Chay: %u/%u cua, %.1f s (%.2f s/vong) | vao cung %.0f, giua cung %.0f mm/s | lech huong max khi cua %.2f do\r\n",
+            (unsigned)q->corners, (unsigned)n, (double)(q->t_laps_ms * 0.001f),
+            (double)((q->laps > 0U) ? q->t_laps_ms * 0.001f / (float)q->laps : 0.0f), (double)q->ve, (double)q->vm,
+            (double)q->err_max);
+    St_Outf("  Encoder - gyro moi cung: TB %+.2f, lon nhat %.2f do (truot, TRACK_WIDTH_MM, YAW_SCALE)\r\n",
+            (double)((q->corners > 0U) ? q->slip_sum / (float)q->corners : 0.0f), (double)q->slip_max);
+    St_Outf("  IR o A luc dau: trai %.0f phai %.0f truoc %.0f (mep than - vach trai %.0f phai %.0f mm, co tuong ben khi "
+            "<= %.0f mm) | kiem tuong phia re khi cua: %s\r\n",
+            (double)q->irl_s, (double)q->irr_s, (double)q->irf_s, (double)IR_R_RawToMM((uint16_t)q->irl_s),
+            (double)IR_R_RawToMM((uint16_t)q->irr_s), (double)WALL_SIDE_PRESENT_MM, CURVE_TEST_SIDE_CHECK ? "BAT" : "TAT");
+    if (!q->done) {
+        static const char *const why[] = { "?", "khong bat dau duoc doan thang", "khong noi duoc cua (qua nhanh / da qua dau cung)",
+                                           "dung giua chung", "xe bi khoa", "qua gio" };
+        St_Outf("  DUNG o cua thu %u/%u: %s | ket qua chuyen dong: %s%s\r\n", (unsigned)(q->corners + 1U), (unsigned)n,
+                why[(q->stop_why <= 5U) ? q->stop_why : 0U], motion_result_str[q->stop_res],
+                (q->stop_imu == IMU_STATE_CRASHED) ? " | IMU: VA CHAM" : (q->stop_imu == IMU_STATE_PICKED_UP) ? " | IMU: BI NHAC / NGHIENG" : "");
+        St_Outf("  Mat phia re luc kiem o cua do: mep than - vach %.0f mm (co tuong khi <= %.0f)%s\r\n",
+                (double)q->stop_ir, (double)q->stop_thr,
+                (q->stop_res == (uint8_t)MOTION_CURVE_BLOCKED) ? " -> xe tuong co tuong phia re nen huy cua" : "");
+        return;
+    }
+    St_Outf("  XE TUONG (odometry + gyro): dung o P doc %.1f ngang %+.1f mm (dich %.0f / 0), huong lech %+.2f do\r\n",
+            (double)q->p_along, (double)q->p_lat, (double)q->exit_final, (double)q->p_herr);
+    St_Outf("                              lui ve A: doc %+.1f ngang %+.1f mm (dich 0 / 0), huong lech %+.2f do | IR trai %.0f phai %.0f truoc %.0f\r\n",
+            (double)q->a_along, (double)q->a_lat, (double)q->a_herr, (double)q->irl0, (double)q->irr0, (double)q->irf0);
+    if (!b->contact) {
+        St_Out("  LUI CHAM TUONG: KHONG cham (xe lech qua xa / khong co tuong)\r\n");
+        return;
+    }
+    St_Outf("  THAT (lui cham tuong sau %u cua): gyro sai %+.2f do (%+.3f do/cua), vi tri doc sai %+.1f mm, than xoay khi ep %+.2f do -> %s\r\n",
+            (unsigned)q->corners, (double)b->gyro_err_deg, (double)((q->corners > 0U) ? b->gyro_err_deg / (float)q->corners : 0.0f),
+            (double)b->pos_err_mm, (double)b->push_rot_deg, b->snapped ? "da dat lai huong" : "KHONG dat lai (qua BACK_MAX_ROT_DEG)");
+    St_FalseContact(b);
+    St_Outf("  Sau can: IR trai %.0f phai %.0f truoc %.0f | offset gyro %.3f -> %.3f do/s\r\n", (double)q->irl1, (double)q->irr1,
+            (double)q->irf1, (double)b->bias_old_dps, (double)b->bias_new_dps);
+}
+static void St_TableCurve(void)
+{
+    float sg[2] = { 0.0f, 0.0f }, sg2[2] = { 0.0f, 0.0f }, sp[2] = { 0.0f, 0.0f }, sp2[2] = { 0.0f, 0.0f }, mg[2] = { 0.0f, 0.0f }, mp[2] = { 0.0f, 0.0f };
+    uint8_t n[2] = { 0U, 0U }, laps = CURVE_TEST_SQ_LAPS;
+    St_Outf("ST_SUM,=== CUA CONG: HINH VUONG CUA NOI, moi lan %u vong -> ve A -> lui cham tuong do sai so that + can lai ===\r\n",
+            (unsigned)CURVE_TEST_SQ_LAPS);
+    St_Out("ST_SUM,Chieu Lan  Cua    s/vong Huong_max enc-gyroTB | TUONG o A: doc  ngang  huong | THAT: gyro_sai doc_sai xoay_ep | Ket_qua\r\n");
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        const StRun *r = &st_runs[k];
+        const StSquare *q = &r->sq;
+        const BackAlignInfo *b = &r->ba;
+        if (r->test != 8U) continue;
+        const uint8_t bad = (uint8_t)(fabsf(b->push_rot_deg) > ST_BAD_ROT_DEG);
+        St_Outf("ST_SUM,%-5s %2u %3u/%-3u %6.2f %9.2f %+10.2f | %+13.1f %+6.1f %+6.2f | %+9.2f %+7.1f %+7.2f | %s%s\r\n",
+                (r->dir > 0) ? "TRAI" : "PHAI", (unsigned)q->rep, (unsigned)q->corners, (unsigned)(4U * q->laps),
+                (double)((q->laps > 0U) ? q->t_laps_ms * 0.001f / (float)q->laps : 0.0f), (double)q->err_max,
+                (double)((q->corners > 0U) ? q->slip_sum / (float)q->corners : 0.0f), (double)q->a_along, (double)q->a_lat,
+                (double)q->a_herr, (double)b->gyro_err_deg, (double)b->pos_err_mm, (double)b->push_rot_deg, St_ResultStr(r),
+                bad ? " | CAN NGHI LOI (loai)" : "");
+        if (q->done && b->contact && (b->result == BACK_ALIGN_OK) && !bad) {
+            const uint8_t w = (r->dir > 0) ? 0U : 1U;
+            laps = q->laps;
+            sg[w] += b->gyro_err_deg;
+            sg2[w] += b->gyro_err_deg * b->gyro_err_deg;
+            sp[w] += b->pos_err_mm;
+            sp2[w] += b->pos_err_mm * b->pos_err_mm;
+            n[w]++;
+        }
+    }
+    St_Out("ST_SUM,TUONG: xe tu tin (odometry + gyro). THAT: lui cham tuong do duoc. gyro_sai = huong gyro - phap tuyen tuong\r\n");
+    St_Outf("ST_SUM,CAN NGHI LOI: than xoay > %.1f do khi ep (gyro da do la chinh xac -> luc ep vat xe lech), khong tinh vao TB\r\n",
+            (double)ST_BAD_ROT_DEG);
+    St_Out("ST_SUM,  (sai so huong cua lan do), doc_sai = vi tri doc that so voi tam o A (lech ngang: khong do duoc)\r\n");
+    for (uint8_t w = 0U; w < 2U; w++) {
+        if (n[w] == 0U) continue;
+        mg[w] = sg[w] / (float)n[w];
+        mp[w] = sp[w] / (float)n[w];
+        St_Outf("ST_SUM,%s: %u lan, gyro_sai TB %+.2f (lech chuan %.2f) do / %u vong = %+.3f do/cua | doc_sai TB %+.1f "
+                "(lech chuan %.1f) mm\r\n", (w == 0U) ? "TRAI" : "PHAI", (unsigned)n[w], (double)mg[w],
+                (double)sqrtf(fmaxf(sg2[w] / (float)n[w] - mg[w] * mg[w], 0.0f)), (unsigned)laps,
+                (double)(mg[w] / (4.0f * (float)laps)), (double)mp[w],
+                (double)sqrtf(fmaxf(sp2[w] / (float)n[w] - mp[w] * mp[w], 0.0f)));
+    }
+    if ((n[0] > 0U) && (n[1] > 0U)) {
+        const float eps = (mg[1] - mg[0]) / (720.0f * (float)laps);    // Gyro báo thiếu eps: mỗi vòng trái lệch -360 eps
+        St_Outf("ST_SUM,Do nhay gyro (trai / phai nguoc dau): sai %+.2f %% -> YAW_SCALE goi y = %.5f / (1 - (%+.5f)) = %.5f\r\n",
+                (double)(100.0f * eps), (double)yaw_scale, (double)eps, (double)(yaw_scale / (1.0f - eps)));
+        St_Outf("ST_SUM,Troi huong chung 2 chieu: %+.2f do / %u vong (offset gyro troi / duoi xe khong vuong)\r\n",
+                (double)(0.5f * (mg[0] + mg[1])), (unsigned)laps);
+        St_Out("ST_SUM,Sau khi chep YAW_SCALE moi vao pid.h: tang CURVE_TEST_SQ_LAPS (vd 5) de do sai so don nhieu vong\r\n");
+    } else {
+        St_Out("ST_SUM,Can ca 2 chieu co it nhat 1 lan chay het + lui cham tuong duoc moi tach duoc sai do nhay gyro\r\n");
+    }
+}
 
-    // 3. Chờ máy tính rồi in báo cáo
+// ===== LÙI CHẠM TƯỜNG SAU (bài 9, Back_Align_Test) =====
+static void St_SummaryBack(const StRun *r, uint8_t k)
+{
+    const BackAlignInfo *b = &r->ba;
+    St_Outf("Lan %u: LUI CHAM TUONG SAU%s -> %s, %lu ms%s\r\n", (unsigned)(k + 1U),
+            (r->kind == 1U) ? " (gia lech gyro)" : (r->kind == 2U) ? " (gia lech vi tri)" : "",
+            (b->result == BACK_ALIGN_OK) ? "OK" : St_ResultStr(r), (unsigned long)r->ms, r->full ? " | LOG DAY" : "");
+    if (r->skipped) return;
+    if (r->kind == 1U) St_Outf("  Gia: cong %+.1f do vao gyro (xe se lech that %+.1f do so voi tuong)\r\n", (double)r->p, (double)-r->p);
+    if (r->kind == 2U) St_Outf("  Gia: chay toi them %.1f mm truoc khi lui\r\n", (double)r->v_cmd);
+    if (!b->contact) {
+        St_Outf("  KHONG cham tuong sau sau %.1f mm lui (BACK_MAX_MM %.0f)\r\n", (double)b->contact_mm, (double)BACK_MAX_MM);
+        return;
+    }
+    St_Outf("  Cham sau %.1f mm lui (du tinh BACK_FWD_MM %.1f -> truc lech tam o %+.1f mm truoc khi can) | banh mat xung truoc: %s\r\n",
+            (double)b->contact_mm, (double)BACK_FWD_MM, (double)b->pos_err_mm,
+            (b->first_side == 1U) ? "trai" : (b->first_side == 2U) ? "phai" : "ca 2");
+    St_Outf("  Ep 2 banh %.0f ms, PWM toi %.0f (+%d banh chua cham), than xoay theo encoder %+.2f do\r\n", (double)b->push_ms,
+            (double)b->pivot_pwm, BACK_PUSH_EXTRA, (double)b->pivot_enc_deg);
+    St_Outf("  Ep %.0f ms, than xoay %+.2f do | gyro lech tuong %+.2f do -> %s\r\n", (double)b->push_ms, (double)b->push_rot_deg,
+            (double)b->gyro_err_deg, b->snapped ? "DA DAT LAI HUONG" : "KHONG dat lai (qua BACK_MAX_ROT_DEG)");
+    St_FalseContact(b);
+    St_Outf("  Offset gyro Z: %.3f -> %.3f do/s (%s)\r\n", (double)b->bias_old_dps, (double)b->bias_new_dps,
+            b->zero_ok ? "do lai duoc" : (BACK_REZERO_GYRO ? "KHONG do lai duoc (rung / dang xoay)" : "tat BACK_REZERO_GYRO"));
+}
+static void St_TableBack(void)
+{
+    float se = 0.0f, se2 = 0.0f, sp = 0.0f, sp2 = 0.0f;
+    uint8_t n = 0U, first = 1U;
+    St_Out("ST_SUM,=== LUI CHAM TUONG SAU (Back_Align) ===\r\n");
+    St_Out("ST_SUM,Lan  Gia_gyro Gia_mm  Cham_mm Lech_tam  Gyro_lech  Sai-gia  Xoay_ep  Ep_ms  Offset_gyro(do/s)  Ket_qua\r\n");
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        const StRun *r = &st_runs[k];
+        const BackAlignInfo *b = &r->ba;
+        if (r->test != 9U) continue;
+        const float inj = (r->kind == 1U) ? r->p : 0.0f, injp = (r->kind == 2U) ? r->v_cmd : 0.0f;
+        St_Outf("ST_SUM,%3u %+8.1f %6.1f %8.1f %+8.1f %+10.2f %+8.2f %+8.2f %6.0f %8.3f->%.3f  %s\r\n", (unsigned)(k + 1U),
+                (double)inj, (double)injp, (double)b->contact_mm, (double)b->pos_err_mm, (double)b->gyro_err_deg,
+                (double)(b->gyro_err_deg - inj), (double)b->push_rot_deg, (double)b->push_ms, (double)b->bias_old_dps,
+                (double)b->bias_new_dps, (b->result == BACK_ALIGN_OK) ? "OK" : St_ResultStr(r));
+        if (b->contact && (b->result == BACK_ALIGN_OK)) {
+            const float e = b->gyro_err_deg - inj, pe = b->pos_err_mm - injp;
+            if (first) {
+                St_Outf("ST_SUM,Lan dau: neu da dat xe DUNG tam o bang tay thi BACK_AXLE_TO_TAIL_MM = %.1f - %+.1f = %.1f mm\r\n",
+                        (double)BACK_AXLE_TO_TAIL_MM, (double)b->pos_err_mm, (double)(BACK_AXLE_TO_TAIL_MM - b->pos_err_mm));
+                first = 0U;
+            } else {
+                se += e; se2 += e * e; sp += pe; sp2 += pe * pe; n++;
+            }
+        }
+    }
+    if (n > 0U) {
+        const float me = se / n, mp = sp / n;
+        St_Outf("ST_SUM,Tu lan 2 (xe da duoc can lan truoc): gyro_lech - gia TB %+.2f, lech chuan %.2f do | lech_tam - gia TB %+.1f, "
+                "lech chuan %.1f mm (%u lan)\r\n", (double)me, (double)sqrtf(fmaxf(se2 / n - me * me, 0.0f)), (double)mp,
+                (double)sqrtf(fmaxf(sp2 / n - mp * mp, 0.0f)), (unsigned)n);
+    }
+    St_Out("ST_SUM,Sai-gia ~0 va lech chuan nho: can tuong lap lai duoc. Gyro_lech TB khac 0 deu: duoi xe khong vuong goc truc\r\n");
+    St_Out("ST_SUM,  -> BACK_HEADING_OFFSET_DEG = TB do. Lech_tam - gia TB khac 0 sau khi do BACK_AXLE_TO_TAIL_MM: banh / CPR sai\r\n");
+}
+
+static void St_SummaryGyro(const StRun *r, uint8_t k);   // Bài 10 (Gyro_Wall_Test, bên dưới)
+static void St_TableGyro(void);
+// ----- In -----
+static const uint8_t st_seg_kind[5][4] = { { 0U, 6U, 0U, 0U }, { 0U, 7U, 7U, 0U }, { 0U, 8U, 8U, 8U },
+                                           { 0U, 9U, 9U, 9U }, { 0U, 10U, 10U, 10U } };
+static void St_DumpRun(uint8_t k)
+{
+    const StRun *r = &st_runs[k];
+    const PID_TypeDef *p[2] = { &pid_speed_left, &pid_speed_right };
+    const uint8_t t = (uint8_t)((r->test >= 6U && r->test <= 10U) ? r->test - 6U : 0U);
+    const uint8_t nseg = (r->test == 6U) ? 3U : 4U;
+    uint32_t sum = 0U, cnt[4] = { 0U, 0U, 0U, 0U };
+    if (r->test == 6U) {
+        St_Outf("#CH_BEGIN,6,DI THANG lan %u: %.0f mm, tran %.0f mm/s\r\n", (unsigned)(k + 1U), (double)st_dist, (double)r->v_cmd);
+    } else if (r->test == 7U) {
+        St_Outf("#CH_BEGIN,7,DO BAM lan %u: %s\r\n", (unsigned)(k + 1U), (r->kind == 0U) ? "quay tai cho" : "vong tron deu");
+    } else if (r->test == 8U) {
+        St_Outf("#CH_BEGIN,8,HINH VUONG %s lan %u\r\n", (r->dir > 0) ? "TRAI" : "PHAI", (unsigned)(k + 1U));
+    } else if (r->test == 9U) {
+        St_Outf("#CH_BEGIN,9,LUI CHAM TUONG lan %u\r\n", (unsigned)(k + 1U));
+    } else {
+        St_Outf("#CH_BEGIN,10,MPU6500 1 TUONG lan %u\r\n", (unsigned)(k + 1U));
+    }
+    St_Outf("#CH_PARAM,ENCODER_CPR,%.3f\r\n#CH_PARAM,WHEEL_DIAMETER_L,%.3f\r\n#CH_PARAM,WHEEL_DIAMETER_R,%.3f\r\n",
+            (double)ENCODER_CPR, (double)WHEEL_DIAMETER_L, (double)WHEEL_DIAMETER_R);
+    St_Outf("#CH_PARAM,TRACK_WIDTH_MM,%.2f\r\n#CH_PARAM,PWM_PERIOD,%d\r\n#CH_PARAM,PWM_MAX,%d\r\n#CH_PARAM,MOTOR_SUPPLY_V,%.2f\r\n",
+            (double)TRACK_WIDTH_MM, PWM_PERIOD, PWM_MAX, (double)MOTOR_SUPPLY_V);
+    St_Outf("#CH_PARAM,DT_MS,%.1f\r\n#CH_PARAM,SPEED_WIN_TICKS,%d\r\n#CH_PARAM,SPEED_LPF_ALPHA,%.4f\r\n#CH_PARAM,MAX_ACCEL_MMS2,%.1f\r\n",
+            (double)((float)r->decim * CONTROL_DT * 1000.0f), SPEED_WIN_TICKS, (double)SPEED_LPF_ALPHA, (double)MAX_ACCEL_MMS2);
+    St_Outf("#CH_PARAM,MAX_SPEED_MMS,%.1f\r\n#CH_PARAM,ACCEL_LSB_PER_G,%.1f\r\n#CH_PARAM,IMU_DIV,%d\r\n#CH_PARAM,ABORT,%u\r\n#CH_PARAM,LOG_FULL,%u\r\n",
+            (double)MAX_SPEED_MMS, (double)ACCEL_LSB_PER_G, STRAIGHT_IMU_DIV, (unsigned)St_AbortCode(r), (unsigned)r->full);
+    St_Outf("#CH_PARAM,HERR_DEG,%.3f\r\n", (double)ST_HERR_DEG);
+    St_Outf("#CH_PARAM,GAINS_SUGGESTED,0\r\n#CH_PARAM,RUN,%u\r\n#CH_PARAM,KIND,%u\r\n#CH_PARAM,DIR,%d\r\n#CH_PARAM,V_CMD,%.1f\r\n",
+            (unsigned)(k + 1U), (unsigned)r->kind, (int)r->dir, (double)r->v_cmd);
+    if (r->test == 6U) {
+        St_Outf("#CH_PARAM,DIST_CMD,%.1f\r\n", (double)st_dist);
+    } else if (r->test == 7U) {
+        St_Outf("#CH_PARAM,A_CMD,%.1f\r\n#CH_PARAM,GRIP_R_MM,%.1f\r\n", (double)r->p, (double)CURVE_TEST_GRIP_R_MM);
+    } else if (r->test == 8U) {
+        St_Outf("#CH_PARAM,SPEED_K,%.3f\r\n#CH_PARAM,SQ_SIDE_MM,%.1f\r\n#CH_PARAM,LAPS,%u\r\n#CH_PARAM,EXIT_FINAL_MM,%.1f\r\n",
+                (double)r->sq.k, (double)r->sq.side, (unsigned)r->sq.laps, (double)r->sq.exit_final);
+        St_Outf("#CH_PARAM,REP,%u\r\n", (unsigned)r->sq.rep);
+        St_Outf("#CH_PARAM,ARC_LEN_MM,%.1f\r\n#CH_PARAM,CORNERS,%u\r\n#CH_PARAM,GYRO_ERR_DEG,%.3f\r\n#CH_PARAM,POS_ERR_MM,%.2f\r\n",
+                (double)CURVE_ARC_LEN_MM, (unsigned)r->sq.corners, (double)r->ba.gyro_err_deg, (double)r->ba.pos_err_mm);
+    } else if (r->test == 10U) {
+        St_Outf("#CH_PARAM,RATE_DPS,%.1f\r\n#CH_PARAM,TURNS,%u\r\n#CH_PARAM,REP,%u\r\n#CH_PARAM,GYRO_ERR_DEG,%.3f\r\n",
+                (double)r->gw.rate, (unsigned)r->gw.turns, (unsigned)r->gw.rep, (double)r->ba.gyro_err_deg);
+        St_Outf("#CH_PARAM,PUSH_ROT_DEG,%.3f\r\n#CH_PARAM,PIVOT_ENC_DEG,%.3f\r\n#CH_PARAM,BIAS_RES_DPS,%.5f\r\n#CH_PARAM,NOISE_DPS,%.4f\r\n",
+                (double)r->ba.push_rot_deg, (double)r->ba.pivot_enc_deg, (double)r->gw.bias_res, (double)r->gw.noise);
+    } else {
+        St_Outf("#CH_PARAM,INJ_YAW_DEG,%.2f\r\n#CH_PARAM,INJ_POS_MM,%.1f\r\n#CH_PARAM,BACK_FWD_MM,%.1f\r\n#CH_PARAM,CONTACT_MM,%.1f\r\n",
+                (double)((r->kind == 1U) ? r->p : 0.0f), (double)((r->kind == 2U) ? r->v_cmd : 0.0f), (double)BACK_FWD_MM,
+                (double)r->ba.contact_mm);
+        St_Outf("#CH_PARAM,GYRO_ERR_DEG,%.3f\r\n#CH_PARAM,PUSH_ROT_DEG,%.3f\r\n#CH_PARAM,PUSH_MS,%.0f\r\n#CH_PARAM,SNAPPED,%u\r\n",
+                (double)r->ba.gyro_err_deg, (double)r->ba.push_rot_deg, (double)r->ba.push_ms, (unsigned)r->ba.snapped);
+    }
+    if ((r->test == 7U) || (r->test == 8U)) {                                  // Vị trí chip (St_SpinCal) để script tính lại gia tốc hướng tâm
+        float cx, cy;
+        const uint8_t nc = St_SpinCal(&cx, &cy);
+        St_Outf("#CH_PARAM,CHIP_CX,%.2f\r\n#CH_PARAM,CHIP_CY,%.2f\r\n#CH_PARAM,CHIP_CAL_N,%u\r\n", (double)cx, (double)cy,
+                (unsigned)nc);
+    }
+    St_Outf("#CH_PARAM,MOVE_DECEL_MMS2,%.1f\r\n#CH_PARAM,STRAIGHT_PWM_HEADROOM,%d\r\n#CH_PARAM,STRAIGHT_VLIM_MIN_MMS,%.1f\r\n",
+            (double)MOVE_DECEL_MMS2, STRAIGHT_PWM_HEADROOM, (double)STRAIGHT_VLIM_MIN_MMS);
+    St_Outf("#CH_PARAM,ROT_KA_FACTOR,%.3f\r\n#CH_PARAM,ROT_FRICTION_PWM,%.1f\r\n#CH_PARAM,ROT_FRICTION_LEVER_MM,%.1f\r\n",
+            (double)ROT_KA_FACTOR, (double)ROT_FRICTION_PWM, (double)ROT_FRICTION_LEVER_MM);
+    for (uint8_t w = 0U; w < 2U; w++) {
+        const char c = (w != 0U) ? 'R' : 'L';
+        St_Outf("#CH_PARAM,KS_%c,%.4f\r\n#CH_PARAM,KF_%c,%.6f\r\n#CH_PARAM,KA_%c,%.7f\r\n",
+                c, (double)p[w]->Ks, c, (double)p[w]->Kf, c, (double)p[w]->Ka);
+        St_Outf("#CH_PARAM,KP_%c,%.6f\r\n#CH_PARAM,KI_%c,%.5f\r\n#CH_PARAM,KD_%c,%.6f\r\n#CH_PARAM,KSR_%c,%.4f\r\n",
+                c, (double)p[w]->Kp, c, (double)p[w]->Ki, c, (double)p[w]->Kd, c, (double)p[w]->Ks_rev);
+    }
+    for (uint32_t i = 0U; i < r->n; i++) cnt[St_Seg(r, i)]++;
+    for (uint8_t s = 0U; s < nseg; s++) {
+        St_Outf("#CH_SEG,%u,%u,0,%d,%d,%lu\r\n", (unsigned)s, (unsigned)st_seg_kind[t][s], (int)r->v_cmd, (int)r->p,
+                (unsigned long)(cnt[s] * r->decim));
+    }
+    if (r->test == 6U) St_SummaryStraight(r, k);
+    else if (r->test == 7U) St_SummaryGrip(r, k);
+    else if (r->test == 8U) St_SummaryCurve(r, k);
+    else if (r->test == 9U) St_SummaryBack(r, k);
+    else St_SummaryGyro(r, k);
+    St_Out("CH_COLS,t_ms,seg,cnt_l,cnt_r,pwm_l,pwm_r,ref,ax,ay,gz,herr,wsteer,flags\r\n");
+    for (uint32_t i = 0U; (i < r->n) && !st_usb_fail; i++) {
+        const StRec *s = St_S(r, i);
+        const unsigned seg = (unsigned)(s->flags >> 6), fl = (unsigned)(s->flags & 0x3FU);
+        St_Outf("CH,%lu,%u,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%u\r\n", (unsigned long)(i * r->decim * 2U), seg, s->cnt_l,
+                s->cnt_r, s->pwm_l, s->pwm_r, s->ref, s->ax, s->ay, s->gz, s->herr, s->wsteer, fl);
+        sum += seg + (uint16_t)s->cnt_l + (uint16_t)s->cnt_r + (uint16_t)s->pwm_l + (uint16_t)s->pwm_r + (uint16_t)s->ref +
+               (uint16_t)(int16_t)s->ax + (uint16_t)(int16_t)s->ay + (uint16_t)s->gz + (uint16_t)(int16_t)s->herr +
+               (uint16_t)(int16_t)s->wsteer + fl;
+    }
+    St_Outf("#CH_END,%lu,%lu\r\n", (unsigned long)r->n, (unsigned long)sum);
+}
+static void St_DumpAll(void)
+{
+    uint8_t has[5] = { 0U, 0U, 0U, 0U, 0U };
+    uint16_t mask = 0U;
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        if (st_runs[k].test >= 6U && st_runs[k].test <= 10U) has[st_runs[k].test - 6U] = 1U;
+    }
+    for (uint8_t t = 0U; t < 5U; t++) if (has[t]) mask = (uint16_t)(mask | (1U << (5U + t)));
     CDC_WaitHost();
-    CDC_Print("\r\n================ TEST DI THANG ================\r\n");
-    snprintf(msg, sizeof(msg), "Dich %+.1f mm | toc do toi da %.0f mm/s, giam toc %.0f mm/s2 | sai so cho phep %.1f mm\r\n",
-             dist_mm, speed_mms, MOVE_DECEL_MMS2, MOVE_TOL_MM);
-    CDC_Print(msg);
-    snprintf(msg, sizeof(msg), "Ket qua: %s | thoi gian %lu ms (TB %.0f mm/s)\r\n", motion_result_str[result],
-             (unsigned long)ms, (ms > 0) ? fabsf(0.5f * (dl + dr)) * 1000.0f / ms : 0.0f);
-    CDC_Print(msg);
-    snprintf(msg, sizeof(msg), "Quang duong (encoder): tam xe %+.1f mm (lech dich %+.1f) | banh trai %+.1f | banh phai %+.1f mm\r\n",
-             0.5f * (dl + dr), 0.5f * (dl + dr) - dist_mm, dl, dr);
-    CDC_Print(msg);
-    snprintf(msg, sizeof(msg), "Huong (gyro): lech luc dung %+.2f do | lech lon nhat khi chay %.2f do\r\n", head_err, max_err);
-    CDC_Print(msg);
-    snprintf(msg, sizeof(msg), "Vi tri cuoi (uoc luong encoder + gyro): doc %+.1f mm, ngang %+.1f mm (duong = lech trai)\r\n",
-             along, lateral);
-    CDC_Print(msg);
-    CDC_Print("Day la uoc luong cua chinh xe. Do bang thuoc quang duong THAT roi chinh:\r\n");
-    snprintf(msg, sizeof(msg), "  WHEEL_DIAMETER_L moi = %.2f x (quang duong that / %.1f), WHEEL_DIAMETER_R moi = %.2f x (cung ti le)\r\n",
-             WHEEL_DIAMETER_L, fabsf(0.5f * (dl + dr)), WHEEL_DIAMETER_R);
-    CDC_Print(msg);
-    CDC_Print("  Xe cong deu 1 phia du gyro bao thang -> truc Z cua MPU bi nghieng / banh truot\r\n");
-    CDC_Print("================ HET TEST ================\r\n");
+    st_usb_fail = 0U;
+    st_usb_len = 0U;
+    St_Outf("#CH_ALL,%u,%lu,%lu,0x%03X\r\n", (unsigned)st_nruns, (unsigned long)st_n, (unsigned long)st_cap, (unsigned)mask);
+    if (has[0]) St_TableStraight();
+    if (has[1]) St_TableGrip();
+    if (has[2]) St_TableCurve();
+    if (has[3]) St_TableBack();
+    if (has[4]) St_TableGyro();
+    for (uint8_t k = 0U; (k < st_nruns) && !st_usb_fail; k++) St_DumpRun(k);
+    St_Out("#CH_ALL_END\r\n");
+    St_Flush();
+}
+// Xong cả bài: phanh, 1 tiếng còi DÀI (khác tiếng 0.3 s cuối mỗi lần chạy) = cắm USB lấy dữ liệu, rồi chờ máy tính và in
+static void St_Finish(void)
+{
+    Motor_Stop();
+    st_done = 1U;
+    St_Beep(ST_DONE_BEEP_MS);
+    St_DumpAll();
+}
+void Straight_Test_Poll(void)
+{
+    static uint32_t rx_seen = 0U;
+    if (!st_done) return;
+    if (cdc_rx_count != rx_seen) {                       // Máy tính gửi ký tự bất kỳ: in lại
+        rx_seen = cdc_rx_count;
+        St_DumpAll();
+    }
+}
+void Curve_Test_Poll(void) { Straight_Test_Poll(); }
+// Mượn bộ đệm, xóa các lần chạy cũ. two = 1: mượn thêm ch_log của motor_char.c
+static void St_Reset(uint8_t two)
+{
+    uint32_t b1 = 0U, b2 = 0U;
+    st_buf  = (StRec *)Spin_BorrowBuffer(&b1);
+    st_cap1 = (st_buf != NULL) ? b1 / (uint32_t)sizeof(StRec) : 0U;
+    st_buf2 = two ? (StRec *)Motor_Char_BorrowBuffer(&b2) : NULL;
+    st_cap  = st_cap1 + ((st_buf2 != NULL) ? b2 / (uint32_t)sizeof(StRec) : 0U);
+    st_n = 0U;
+    st_full = 0U;
+    st_done = 0U;
+    st_nruns = 0U;
+    memset(st_runs, 0, sizeof(st_runs));
+}
+static uint8_t St_HwOk(void)
+{
+    if (motor_hw_ok && imu_ready) return 1U;
+    CDC_WaitHost();
+    CDC_Print("\r\nLOI: dong co bi khoa (CubeMX) hoac IMU chua san sang (MPU6500_Setup) - khong chay duoc\r\n");
+    return 0U;
+}
+
+void Straight_Test(float dist_mm, float v_first_mms, float v_step_mms, uint8_t runs)
+{
+    if (!St_HwOk()) return;
+    if (runs < 1U) runs = 1U;
+    if (runs > STRAIGHT_TEST_MAX_RUNS) runs = STRAIGHT_TEST_MAX_RUNS;
+    St_Reset(0U);
+    st_dist = fabsf(dist_mm);
+    const uint8_t wc_saved = wall_center;
+    wall_center = STRAIGHT_TEST_WALL_CENTER;             // Sàn trống: không cân giữa ô theo IR (vật xa / phản xạ -> lái lệch)
+    for (uint8_t k = 0U; k < runs; k++) {
+        StRun *r = St_NewRun(6U, 0U, fabsf(v_first_mms + (float)k * v_step_mms), 0.0f, 1);
+        if (r == NULL) break;
+        r->v_cmd = r->p;
+        if (!St_WaitPlaced(STRAIGHT_TEST_PREP_MS)) { r->skipped = 1U; continue; }
+        Motion_Begin();                                   // Đứng yên: đặt lại offset gyro Z (0.5 s), lấy gốc
+        St_Begin(r);
+        const uint32_t timeout_ms = Straight_Prepare(dist_mm, r->v_cmd);
+        st_seg = 1U;
+        const uint32_t t0 = HAL_GetTick();
+        if (Motion_Start(MOTION_STRAIGHT)) (void)Motion_Wait(timeout_ms);   // Không căn tường cuối đoạn
+        r->ms = HAL_GetTick() - t0;
+        r->result = (uint8_t)motion_result;
+        r->max_err = motion_max_err;
+        St_End(r, 2U);
+        const float back = 0.5f * (r->dl + r->dr);
+        if (STRAIGHT_TEST_RETURN && !robot_lifted && (fabsf(back) > MOVE_TOL_MM)) {
+            HAL_Delay(500U);
+            (void)Move_Straight(-back, STRAIGHT_TEST_RETURN_MMS);   // Lùi về vạch (lùi: không xét tường)
+        }
+    }
+    wall_center = wc_saved;
+    St_Finish();
+}
+
+void Back_Align_Test(uint8_t runs)
+{
+    if (!St_HwOk()) return;
+    if (runs < 1U) runs = 1U;
+    if (runs > STRAIGHT_TEST_MAX_RUNS) runs = STRAIGHT_TEST_MAX_RUNS;
+    St_Reset(0U);
+    St_Beeps(2U);                                         // Đặt xe ở TÂM 1 ô, tường sau lưng, che mắt IR trái để chạy
+    for (uint8_t k = 0U; k < runs; k++) {
+        const uint8_t kind = (uint8_t)(k % 3U);           // 0 thường, 1 giả lệch gyro, 2 giả lệch vị trí
+        const float inj = ((k / 3U) % 2U == 0U) ? BACK_TEST_YAW_DEG : -BACK_TEST_YAW_DEG;
+        StRun *r = St_NewRun(9U, kind, (kind == 1U) ? inj : 0.0f, (kind == 2U) ? BACK_TEST_POS_MM : 0.0f, 1);
+        if (r == NULL) break;
+        (void)St_WaitButton(CURVE_TEST_WAIT_MS);
+        if (!St_WaitPlaced(500U)) { r->skipped = 1U; continue; }
+        if (k == 0U) Motion_Begin();                      // Hướng đích = hướng lúc đặt (tường sau = pháp tuyến)
+        if (kind == 1U) {                                 // Gyro báo lệch inj: giữ hướng sẽ xoay xe THẬT đi -inj
+            __disable_irq();
+            yaw_angle += inj / yaw_scale;
+            __enable_irq();
+        } else if (kind == 2U) {
+            (void)Move_Straight(BACK_TEST_POS_MM, 150.0f);
+        }
+        St_Begin(r);
+        const uint32_t t0 = HAL_GetTick();
+        uint8_t res = BACK_ALIGN_FAILED;
+        st_seg = 1U;
+        if (Back_Align_Begin()) {
+            while ((res = Back_Align_Poll()) == BACK_ALIGN_BUSY) {
+                st_seg = (motion_mode == MOTION_BACK) ? ((ba_phase == BA_APPROACH) ? 1U : 2U) : 3U;
+            }
+        }
+        r->ms = HAL_GetTick() - t0;
+        r->ba = *Back_Align_Info();
+        r->result = (uint8_t)((res == BACK_ALIGN_OK) ? MOTION_OK : (!r->ba.contact ? MOTION_NO_WALL : motion_result));
+        r->max_err = motion_max_err;
+        St_End(r, 3U);
+        if (robot_lifted) continue;
+    }
+    St_Finish();
+}
+
+// ===== MPU6500 VỚI 1 TƯỜNG (bài 10, Gyro_Wall_Test) =====
+// Đứng yên GW_STATIC_MS ngay sau khi áp tường: offset còn dư (theo hướng xe), nhiễu, trôi nửa sau - nửa đầu. Đọc mẫu thô
+// imu_raw[6] mỗi lần IMU có mẫu mới (500 Hz)
+static void St_GyroStatic(StGyroW *g, uint32_t ms)
+{
+    const uint32_t t0 = HAL_GetTick();
+    const float yaw0 = Robot_Heading();
+    uint32_t last = imu_sample_count, n = 0U, n_half = 0U;
+    double s = 0.0, s2 = 0.0, s_half = 0.0;
+    while (HAL_GetTick() - t0 < ms) {
+        if (imu_sample_count != last) {
+            const double gz = (double)imu_raw[6];
+            last = imu_sample_count;
+            s += gz;
+            s2 += gz * gz;
+            n++;
+            if (HAL_GetTick() - t0 < ms / 2U) { s_half = s; n_half = n; }
+        }
+    }
+    g->static_s = (float)ms * 0.001f;
+    g->yaw_change = Robot_Heading() - yaw0;
+    if ((n < 10U) || (n_half == 0U) || (n_half >= n)) return;
+    {
+        const double mean = s / (double)n, var = s2 / (double)n - mean * mean;
+        const double m1 = s_half / (double)n_half, m2 = (s - s_half) / (double)(n - n_half);
+        const float k = yaw_scale * (float)YAW_SIGN / 16.4f;      // Thô (LSB) -> độ/s theo hướng xe
+        g->bias_res = k * (float)(mean - (double)gyro_z_offset);
+        g->noise    = (float)(sqrt((var > 0.0) ? var : 0.0) / 16.4);
+        g->drift    = k * (float)(m2 - m1);
+        g->samples  = n;
+    }
+}
+static void St_SummaryGyro(const StRun *r, uint8_t k)
+{
+    const StGyroW *g = &r->gw;
+    const BackAlignInfo *b = &r->ba;
+    if (r->kind == 0U) {
+        St_Outf("Lan %u: DUNG YEN %.0f s sau khi ap tuong (%lu mau IMU) -> %s\r\n", (unsigned)(k + 1U), (double)g->static_s,
+                (unsigned long)g->samples, St_ResultStr(r));
+        St_Outf("  Offset gyro Z con du %+.4f do/s (theo huong xe) | nhieu %.3f do/s | troi nua sau - nua dau %+.4f do/s | "
+                "yaw doi %+.3f do (dung yen thi yaw bi giu)\r\n", (double)g->bias_res, (double)g->noise, (double)g->drift,
+                (double)g->yaw_change);
+        St_Outf("  Moc ap tuong: %s, gyro lech %+.2f do, xoay khi can %+.2f do (gyro) / %+.2f do (encoder)\r\n",
+                (b->result == BACK_ALIGN_OK) ? "OK" : "HONG", (double)b->gyro_err_deg, (double)b->push_rot_deg,
+                (double)b->pivot_enc_deg);
+        return;
+    }
+    St_Outf("Lan %u: QUAY TAI CHO %s %u vong o %.0f do/s (lan %u) -> %s, quay %.2f s, ca lan %.1f s\r\n", (unsigned)(k + 1U),
+            (r->dir > 0) ? "TRAI" : "PHAI", (unsigned)g->turns, (double)g->rate, (unsigned)g->rep, St_ResultStr(r),
+            (double)(g->spin_ms * 0.001f), (double)(g->move_ms * 0.001f));
+    if (!b->contact) return;
+    St_Outf("  Can: ep 2 banh %.0f ms, PWM toi %.0f | %s\r\n", (double)b->push_ms, (double)b->pivot_pwm,
+            b->snapped ? "da dat lai huong" : "KHONG dat lai huong");
+    St_Outf("  Ap tuong lai: gyro sai %+.3f do tren %+.0f do that -> gyro doc x %.5f | can: xoay %+.2f do (gyro) / %+.2f do "
+            "(encoder), ep %.0f ms | offset %.3f -> %.3f do/s\r\n", (double)b->gyro_err_deg,
+            (double)(360.0f * (float)g->turns * (float)r->dir),
+            (double)(1.0f + b->gyro_err_deg / (360.0f * (float)g->turns * (float)r->dir)), (double)b->push_rot_deg,
+            (double)b->pivot_enc_deg, (double)b->push_ms, (double)b->bias_old_dps, (double)b->bias_new_dps);
+    St_FalseContact(b);
+}
+static void St_TableGyro(void)
+{
+    static const float rates[GW_N_RATES] = GW_RATES;
+    float se[GW_N_RATES][2], se2[GW_N_RATES][2], st[GW_N_RATES][2];
+    uint8_t n[GW_N_RATES][2], turns = GW_TURNS, n_eps = 0U;
+    float eps_sum = 0.0f, eps_min = 1.0f, eps_max = -1.0f;
+    memset(se, 0, sizeof(se)); memset(se2, 0, sizeof(se2)); memset(st, 0, sizeof(st)); memset(n, 0, sizeof(n));
+    St_Out("ST_SUM,=== MPU6500 VOI 1 TUONG: ap tuong -> quay tai cho dung 360 do x n -> ap tuong lai, gyro sai bao nhieu ===\r\n");
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        const StRun *r = &st_runs[k];
+        if ((r->test == 10U) && (r->kind == 0U)) {
+            St_Outf("ST_SUM,Dung yen %.0f s: offset con du %+.4f do/s, nhieu %.3f do/s, troi %+.4f do/s\r\n",
+                    (double)r->gw.static_s, (double)r->gw.bias_res, (double)r->gw.noise, (double)r->gw.drift);
+        }
+    }
+    St_Out("ST_SUM,Toc_do Chieu Lan  Quay_s  Ca_lan_s  Gyro_sai  Gyro_doc_x  Xoay_can_gyro Xoay_can_enc  Ket_qua\r\n");
+    for (uint8_t k = 0U; k < st_nruns; k++) {
+        const StRun *r = &st_runs[k];
+        const StGyroW *g = &r->gw;
+        const BackAlignInfo *b = &r->ba;
+        if ((r->test != 10U) || (r->kind != 1U)) continue;
+        const float tot = 360.0f * (float)g->turns * (float)r->dir;
+        const uint8_t bad = (uint8_t)(fabsf(b->push_rot_deg) > ST_BAD_ROT_DEG);
+        St_Outf("ST_SUM,%6.0f %-5s %3u %7.2f %9.1f %+9.3f %11.5f %+14.2f %+12.2f  %s%s\r\n", (double)g->rate,
+                (r->dir > 0) ? "TRAI" : "PHAI", (unsigned)g->rep, (double)(g->spin_ms * 0.001f), (double)(g->move_ms * 0.001f),
+                (double)b->gyro_err_deg, (double)(1.0f + b->gyro_err_deg / tot), (double)b->push_rot_deg,
+                (double)b->pivot_enc_deg, St_ResultStr(r), bad ? " | CAN NGHI LOI (loai)" : "");
+        if ((r->result == (uint8_t)MOTION_OK) && !bad) {
+            for (uint8_t i = 0U; i < GW_N_RATES; i++) {
+                if (fabsf(rates[i] - g->rate) < 0.5f) {
+                    const uint8_t w = (r->dir > 0) ? 0U : 1U;
+                    se[i][w] += b->gyro_err_deg;
+                    se2[i][w] += b->gyro_err_deg * b->gyro_err_deg;
+                    st[i][w] += g->move_ms * 0.001f;
+                    n[i][w]++;
+                    turns = g->turns;
+                }
+            }
+        }
+    }
+    St_Out("ST_SUM,gyro_sai = huong gyro luc ap tuong lai - huong that (phap tuyen tuong + 360 x n). Gyro_doc_x > 1: gyro doc du\r\n");
+    St_Outf("ST_SUM,CAN NGHI LOI: than xoay > %.1f do khi ep (luc ep vat xe lech khoi vuong), khong tinh vao TB\r\n",
+            (double)ST_BAD_ROT_DEG);
+    for (uint8_t i = 0U; i < GW_N_RATES; i++) {
+        if ((n[i][0] == 0U) || (n[i][1] == 0U)) continue;
+        const float ml = se[i][0] / (float)n[i][0], mr = se[i][1] / (float)n[i][1];
+        const float sl = sqrtf(fmaxf(se2[i][0] / (float)n[i][0] - ml * ml, 0.0f));
+        const float sr = sqrtf(fmaxf(se2[i][1] / (float)n[i][1] - mr * mr, 0.0f));
+        const float eps = (mr - ml) / (720.0f * (float)turns);        // YAW_SCALE moi = cu x (1 + eps)
+        const float tmean = 0.5f * (st[i][0] / (float)n[i][0] + st[i][1] / (float)n[i][1]);
+        St_Outf("ST_SUM,%.0f do/s: trai %+.3f (lech chuan %.3f), phai %+.3f (%.3f) do -> do nhay sai %+.3f %%, troi chung %+.3f do "
+                "= %+.4f do/s\r\n", (double)rates[i], (double)ml, (double)sl, (double)mr, (double)sr, (double)(-100.0f * eps),
+                (double)(0.5f * (ml + mr)), (double)((tmean > 0.1f) ? 0.5f * (ml + mr) / tmean : 0.0f));
+        eps_sum += eps;
+        if (eps < eps_min) eps_min = eps;
+        if (eps > eps_max) eps_max = eps;
+        n_eps++;
+    }
+    if (n_eps > 0U) {
+        const float eps = eps_sum / (float)n_eps;
+        St_Outf("ST_SUM,=> YAW_SCALE goi y = %.5f / (1 - (%+.5f)) = %.5f (TB %u toc do; chep vao pid.h)\r\n", (double)yaw_scale,
+                (double)eps, (double)(yaw_scale / (1.0f - eps)), (unsigned)n_eps);
+        St_Outf("ST_SUM,Do nhay doi theo toc do quay: %.3f %% (lon nhat - nho nhat). < 0.1 %%: tuyen tinh, 1 YAW_SCALE la du\r\n",
+                (double)(100.0f * (eps_max - eps_min)));
+    } else {
+        St_Out("ST_SUM,Can moi toc do co it nhat 1 lan TRAI va 1 lan PHAI chay xong moi tach duoc do nhay / troi\r\n");
+    }
+    St_Out("ST_SUM,Troi chung (cung dau 2 chieu) = offset gyro con du x thoi gian chay (so voi dong 'Dung yen' o tren) hoac\r\n");
+    St_Out("ST_SUM,  duoi xe khong vuong / can tuong lech deu. Lech chuan = do lap lai cua can tuong + gyro\r\n");
+}
+void Gyro_Wall_Test(uint8_t reps)
+{
+    static const float rates[GW_N_RATES] = GW_RATES;
+    uint8_t ok = 1U;
+    if (!St_HwOk()) return;
+    if (reps < 1U) reps = 1U;
+    if (reps > 3U) reps = 3U;                             // 1 + 3 x 3 x 2 = 19 lần <= ST_MAX_RUNS
+    St_Reset(1U);
+    const uint8_t wc_saved = wall_center;
+    wall_center = 0U;
+    St_Beeps(2U);                                         // Đặt xe đuôi áp tường, che mắt IR trái để chạy
+    (void)St_WaitButton(CURVE_TEST_WAIT_MS);
+    if (St_WaitPlaced(500U)) {
+        Motion_Begin();
+        (void)Move_Straight(CURVE_TEST_SQ_PRE_MM, 150.0f);       // Đuôi đang áp tường: tiến ra rồi lùi chạm làm mốc
+        ok = Back_Align();
+        if (!ok) St_Beeps(3U);
+        {
+            StRun *r = St_NewRun(10U, 0U, 0.0f, 0.0f, 1);
+            if (r != NULL) {
+                r->decim = GW_DECIM;
+                r->ba = *Back_Align_Info();
+                St_Begin(r);
+                St_GyroStatic(&r->gw, GW_STATIC_MS);
+                r->result = (uint8_t)(ok ? MOTION_OK : MOTION_NO_WALL);
+                St_End(r, 0U);
+            }
+        }
+        for (uint8_t rep = 0U; ok && (rep < reps); rep++) {
+            for (uint8_t i = 0U; ok && (i < GW_N_RATES); i++) {
+                for (uint8_t j = 0U; ok && (j < 2U); j++) {
+                    const int8_t d = (j == 0U) ? 1 : -1;
+                    StRun *r = St_NewRun(10U, 1U, rates[i], (float)GW_TURNS, d);
+                    if (r == NULL) { ok = 0U; break; }
+                    r->decim = GW_DECIM;
+                    r->gw.rate = rates[i];
+                    r->gw.turns = GW_TURNS;
+                    r->gw.rep = (uint8_t)(rep + 1U);
+                    St_Begin(r);
+                    const uint32_t t0 = HAL_GetTick();
+                    st_seg = 1U;
+                    uint8_t m = Move_Straight(GW_SPIN_FWD_MM, 150.0f);   // Ra xa tường cho đủ chỗ quay
+                    st_seg = 2U;
+                    if (m) {
+                        const uint32_t ts = HAL_GetTick();
+                        turn_speed_dps = rates[i];
+                        m = Turn_Angle((float)d * 360.0f * (float)GW_TURNS);
+                        turn_speed_dps = TURN_SPEED_DPS;
+                        r->gw.spin_ms = (float)(HAL_GetTick() - ts);
+                    }
+                    st_seg = 3U;
+                    if (m) m = Move_Straight(-GW_SPIN_FWD_MM, 150.0f);   // Về tâm ô
+                    if (m) m = Back_Align();                             // Áp tường lại: hướng thật = mốc + 360 x n
+                    r->ba = *Back_Align_Info();
+                    r->gw.move_ms = (float)(HAL_GetTick() - t0);
+                    r->result = (uint8_t)(m ? MOTION_OK : ((motion_result == MOTION_OK) ? MOTION_ABORT : motion_result));
+                    if (m == 0U && !r->ba.contact && (r->ba.result != 0U)) r->result = (uint8_t)MOTION_NO_WALL;
+                    St_End(r, 3U);
+                    if (!m) {
+                        St_Beeps(3U);                     // Xe không còn ở tường: dừng bài
+                        ok = 0U;
+                    } else {
+                        HAL_Delay(500U);
+                    }
+                }
+            }
+        }
+    }
+    turn_speed_dps = TURN_SPEED_DPS;
+    wall_center = wc_saved;
+    St_Finish();
+}
+
+void Curve_SetSpeedScale(float k)
+{
+    if (k < 0.5f) k = 0.5f;
+    if (k > 3.0f) k = 3.0f;
+    if (motion_mode == MOTION_CURVE) return;           // Không đổi bảng giữa lúc đang cua
+    cv_speed_k = k;
+    Curve_Params();
+}
+
+void Curve_Test(int8_t dir, uint8_t cells, uint8_t grip_runs, uint8_t curve_runs)
+{
+    if (!St_HwOk()) return;
+    if (cells < 1U) cells = 1U;
+    if (cells > 3U) cells = 3U;
+    if (grip_runs > CURVE_TEST_MAX_LEVELS) grip_runs = CURVE_TEST_MAX_LEVELS;
+    if (curve_runs > CURVE_TEST_MAX_LEVELS) curve_runs = CURVE_TEST_MAX_LEVELS;
+    St_Reset(1U);
+    st_cells = cells;
+    const uint8_t wc_saved = wall_center;
+    wall_center = STRAIGHT_TEST_WALL_CENTER;             // Sàn trống: không cân giữa ô theo IR ở đoạn ra cua
+    // ----- Phần A: độ bám (quay tại chỗ hiệu chỉnh gia tốc kế + vòng tròn đều) -----
+    if (grip_runs > 0U) {
+        const float h = 0.5f * TRACK_WIDTH_MM, R = CURVE_TEST_GRIP_R_MM;
+        const float v_spin = CURVE_TEST_SPIN_DPS * DEG2RAD * h;
+        uint8_t placed = St_WaitPlaced(STRAIGHT_TEST_PREP_MS);
+        if (placed) Motion_Begin();
+        for (uint8_t j = 0U; j < 2U; j++) {               // Quay tại chỗ trái rồi phải
+            const int8_t d = (j == 0U) ? 1 : -1;
+            StRun *r = St_NewRun(7U, 0U, 0.0f, v_spin, d);
+            if (r == NULL) break;
+            r->decim = CURVE_TEST_GRIP_DECIM;
+            if (!placed || ((j > 0U) && !St_WaitPlaced(2000U))) { r->skipped = 1U; continue; }
+            St_Circle(r, -(float)d, (float)d, v_spin);
+        }
+        for (uint8_t k = 0U; k < grip_runs; k++) {
+            const float a = CURVE_TEST_GRIP_A0_MMS2 + (float)k * CURVE_TEST_GRIP_DA_MMS2;
+            const int8_t d = (dir != 0) ? ((dir > 0) ? 1 : -1) : (((k & 1U) == 0U) ? 1 : -1);
+            StRun *r = St_NewRun(7U, 1U, a, sqrtf(a * R), d);
+            if (r == NULL) break;
+            r->decim = CURVE_TEST_GRIP_DECIM;
+            if (!St_WaitPlaced(2000U)) { r->skipped = 1U; continue; }
+            St_Circle(r, 1.0f - (float)d * h / R, 1.0f + (float)d * h / R, r->v_cmd);
+        }
+    }
+    // ----- Phần B: hình vuông cua nối, đuôi xe áp tường làm mốc. Mỗi chiều curve_runs lần, mỗi lần CURVE_TEST_SQ_LAPS
+    //       vòng -> về A -> đọc -> lùi chạm tường căn (= mốc của lần sau) -> đọc. Trái rồi phải -----
+    if (curve_runs > 0U) {
+        const float S = (float)cells * CURVE_CELL_MM;
+        const uint8_t sc_saved = curve_side_check;
+        curve_side_check = CURVE_TEST_SIDE_CHECK;         // Sàn trống: mắt bên đọc vật xa / phản xạ -> hủy cua nhầm
+        St_Beeps(2U);                                     // Đặt xe đuôi áp tường, che mắt IR trái để chạy
+        for (uint8_t j = 0U; j < 2U; j++) {
+            const int8_t d = (j == 0U) ? 1 : -1;
+            BackAlignInfo ref;
+            if (((dir > 0) && (d < 0)) || ((dir < 0) && (d > 0))) continue;   // dir: 0 cả 2 chiều, 1 trái, -1 phải
+            (void)St_WaitButton(CURVE_TEST_WAIT_MS);
+            if (!St_WaitPlaced(500U)) continue;
+            Motion_Begin();
+            // Mốc: đuôi đang áp tường -> tiến một đoạn -> lùi chạm tường: vuông góc, gyro chuẩn, đúng tâm ô A
+            (void)Move_Straight(CURVE_TEST_SQ_PRE_MM, 150.0f);
+            (void)Back_Align();
+            ref = *Back_Align_Info();
+            if (ref.result != BACK_ALIGN_OK) St_Beeps(3U);     // Mốc không được (vẫn chạy, báo cáo ghi lại)
+            for (uint8_t i = 0U; i < curve_runs; i++) {
+                StRun *r = St_NewRun(8U, (d > 0) ? 1U : 2U, CURVE_TEST_SQ_K, CURVE_TEST_VMAX_PER_K * CURVE_TEST_SQ_K, d);
+                if (r == NULL) break;
+                StSquare *q = &r->sq;
+                q->laps = CURVE_TEST_SQ_LAPS;
+                q->rep = (uint8_t)(i + 1U);
+                q->side = S;
+                q->k = CURVE_TEST_SQ_K;
+                q->ba0 = ref;                             // Mốc của lần này (lần đầu: căn lúc đầu, sau: căn cuối lần trước)
+                r->decim = CURVE_TEST_SQ_DECIM;
+                St_IrAvg(&q->irl_s, &q->irr_s, &q->irf_s);
+                Curve_SetSpeedScale(q->k);
+                St_Begin(r);
+                const uint32_t t0 = HAL_GetTick();
+                st_seg = 1U;
+                q->done = St_SquareLaps(r, d, S, q->laps);
+                r->max_err = q->err_max;
+                if (!robot_lifted) Motor_SetSpeed(0.0f, 0.0f);
+                Curve_SetSpeedScale(1.0f);
+                HAL_Delay(300U);
+                St_PoseNow(&q->p_along, &q->p_lat);       // Xe tưởng: dừng ở P
+                q->p_herr = heading_target - Robot_Heading();
+                if (q->done && !robot_lifted) {
+                    st_seg = 2U;
+                    (void)Move_Straight(-q->exit_final, 200.0f);   // Lùi về A (trên cạnh đầu)
+                    HAL_Delay(300U);
+                    St_PoseNow(&q->a_along, &q->a_lat);   // Xe tưởng: về đúng A
+                    q->a_herr = heading_target - Robot_Heading();
+                    St_IrAvg(&q->irl0, &q->irr0, &q->irf0);
+                    st_seg = 3U;
+                    (void)Back_Align();                   // Thật: lùi chạm tường đo sai số của lần này, rồi sửa
+                    r->ba = *Back_Align_Info();
+                    HAL_Delay(200U);
+                    St_IrAvg(&q->irl1, &q->irr1, &q->irf1);
+                }
+                r->ms = HAL_GetTick() - t0;
+                if (!q->done) {
+                    r->result = (uint8_t)((motion_result == MOTION_OK) ? MOTION_ABORT : motion_result);
+                } else if (r->ba.result != BACK_ALIGN_OK) {
+                    r->result = (uint8_t)(r->ba.contact ? MOTION_TIMEOUT : MOTION_NO_WALL);
+                } else {
+                    r->result = (uint8_t)MOTION_OK;
+                }
+                St_End(r, 3U);
+                if (r->result != (uint8_t)MOTION_OK) {    // Xe không còn ở tường: thôi chiều này, 3 tiếng bíp
+                    St_Beeps(3U);
+                    break;
+                }
+                ref = r->ba;
+                HAL_Delay(1000U);
+            }
+            if (robot_lifted) break;
+        }
+        curve_side_check = sc_saved;
+    }
+    Curve_SetSpeedScale(1.0f);
+    wall_center = wc_saved;
+    St_Finish();
 }
 
 // ===== TỰ HIỆU CHỈNH ĐỘ NHẠY GYRO BẰNG CÁCH QUAY (Gyro_Spin_Calibrate) =====
@@ -1873,6 +4256,7 @@ void Gyro_Spin_Calibrate(uint8_t turns)
     UART_Print("================ HET ================\r\n");
 }
 
+#if APP_OLD_TESTS   /* bài test động cơ cũ (app_config.h) */
 // ===== THỬ CUA CONG 90 ĐỘ (ngoài floodfill, xem pid.h) =====
 // Xe đứng TÂM 1 ô, nhìn thẳng hành lang; ô góc cách 'cells' ô phía trước, mở phía rẽ. Đứng yên 1s, đo lại gyro, cua
 // (tiếp cận -> rẽ -> dừng ở tâm ô sau cua), rồi in báo cáo qua UART (HC-05, không cần cáp USB)
@@ -1944,3 +4328,4 @@ void Smooth_Turn_Test(int8_t dir, uint8_t cells, float v_max_mms, uint8_t print_
         UART_Print("================ HET ================\r\n");
     }
 }
+#endif /* APP_OLD_TESTS */

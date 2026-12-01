@@ -114,6 +114,14 @@
 #define LIFT_TILT_RATE_DPS    30.0f       // Tốc độ lật roll + pitch (độ/s) quá mức này = tay đang nghiêng xe
 #define LIFT_TILT_RATE_YAW_DPS 80.0f      // Chỉ xét tốc độ lật khi |tốc độ quay quanh trục đứng| dưới mức này
 #define LIFT_CONFIRM_S        0.2f        // Điều kiện nhấc phải đúng LIÊN TỤC chừng này (vấp gờ ngắn hơn -> bỏ qua)
+// XE TỰ TĂNG / HÃM / CUA MẠNH (01/12/2026, hồ sơ tốc độ MPROF_SEARCH / RUN: hãm 0.31-0.36 g, cua tới 0.46 g): gia tốc ngang
+// làm vector gia tốc đã lọc nghiêng (0.36 g -> ~20 độ = LIFT_TILT_DEG) và lọt vào vz qua độ lệch lift_ref (offset ~0.15 g,
+// ~10 độ: 0.3 g x sin 10 độ trong 0.5 s -> vz ~0.12 m/s). Khi gia tốc CHÍNH XE ĐẶT (ramp vận tốc đặt dọc + v w ngang,
+// PID đang chạy) vượt LIFT_GATE_ACCEL_MMS2 thì bỏ 2 điều kiện nghiêng + vz tới LIFT_GATE_HOLD_S sau đó (đủ cho lọc
+// nghiêng tau 0.2 s và rò vz tau 0.3 s tắt). Tốc độ lật (gyro) vẫn xét. Nhấc lúc đang chạy: bánh mất tải quay nhanh hơn
+// lệnh -> FAULT_ENC_SLIP (30 ms) vẫn bắt được; hết gate thì nghiêng / vz bắt như cũ
+#define LIFT_GATE_ACCEL_MMS2  1500.0f     // 0.15 g: nghiêng ~9 độ, vz lọt < 0.08 m/s
+#define LIFT_GATE_HOLD_S      0.6f
 #define LIFT_PLACE_S          1.0f        // Nằm yên chừng này mới coi là đã đặt xuống (s)
 #define LIFT_PLACE_GYRO_DPS   2.0f
 #define LIFT_PLACE_TILT_DEG   10.0f
@@ -166,6 +174,12 @@ uint8_t MPU6500_ZeroGyroZ_Poll(void);
 // Bộ phát hiện nhấc xe khác (encoder / IR, mode_manager.c) báo bị nhấc -> trạng thái như gia tốc kế phát hiện.
 // Chỉ gọi trong ngắt TIM9 (cùng mức ưu tiên với ngắt I2C)
 void    MPU6500_ForceLifted(void);
+// HSM: cổng phát hiện theo cờ tính năng (robot_hsm.c đặt mỗi chu kỳ), zero gyro trong ngắt, offset tin được chưa
+extern volatile uint8_t lift_detect_enable;       // 0: bị nhấc không khóa (FEAT_LIFT_DETECT tắt)
+extern volatile uint8_t collision_detect_enable;  // 0: va chạm không khóa (FEAT_COLLISION_DETECT tắt)
+void    Gyro_Zero_ISR_Begin(uint32_t tick);
+uint8_t Gyro_Zero_ISR_Step(uint32_t tick);       // GYRO_ZERO_RUNNING, HAL_OK, HAL_BUSY (bánh lăn / rung), HAL_TIMEOUT
+uint8_t MPU6500_OffsetsTrusted(void);            // 1: offset gyro từ lần đo nằm yên thật (hiệu chỉnh / đặt xuống)
 
 // ===== GỌI TRONG NGẮT =====
 void MPU6500_Tick(void);                  // Ngắt TIM9 mỗi 2ms: ra lệnh đọc 14 byte bằng DMA

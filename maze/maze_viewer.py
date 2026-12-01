@@ -44,7 +44,7 @@ from tkinter import ttk, filedialog
 N, E, S, W = 0, 1, 2, 3
 DX = (0, 1, 0, -1)
 DY = (1, 0, -1, 0)
-STATE_NAMES = ["IDLE", "DECIDE_PATH", "MOVE_STRAIGHT", "TURN_LEFT", "TURN_RIGHT", "U_TURN", "FINISHED", "ERROR", "PAUSED (bị nhấc)", "ALIGN (căn tường)", "CHECKPOINT (lưu Flash)"]
+STATE_NAMES = ["IDLE", "DECIDE_PATH", "MOVE_STRAIGHT", "TURN_LEFT", "TURN_RIGHT", "U_TURN", "FINISHED", "ERROR", "PAUSED (bị nhấc)", "ALIGN (căn tường)", "CHECKPOINT (lưu Flash)", "BACK_ALIGN (lùi chạm tường)"]
 PHASE_NAMES = ["SEARCH_GOAL (khám phá tới tâm)", "SEARCH_START (khám phá về)", "SPEED_RUN (chạy nhanh)", "DONE (xong)", "RETURN (quay về xuất phát)"]
 STATS_NAMES = ["đoạn thẳng", "ô đã đi", "rẽ 90", "quay đầu", "kéo dài", "rút ngắn", "IR dừng sớm", "ô chạy nhanh"]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -235,6 +235,16 @@ def save_log(lines, _last=[None]):
     return path
 
 
+def save_trace(lines):
+    """Lưu khối ghi vết cờ HSM (#TRACE_BEGIN ... #TRACE_END, xe gửi khi gặp lỗi) vào maze/logs/trace_<giờ>.txt"""
+    d = os.path.join(HERE, "logs")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, time.strftime("trace_%Y%m%d_%H%M%S.txt"))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
 # ===================================================================================== cổng COM (luồng riêng)
 def list_ports():
     """[(cổng, mô tả)]. Cổng Bluetooth: ghi Outgoing (dùng được) / Incoming (không dùng) theo MAC trong hwid"""
@@ -285,6 +295,7 @@ class SerialWorker:
         self.last_req = 0.0
         self.buf = b""
         self.block = []
+        self.trace = None          # Đang nhận khối ghi vết cờ (#TRACE_BEGIN ... #TRACE_END): danh sách dòng
 
     # ----- gọi từ luồng giao diện (không chặn)
     def start(self):
@@ -407,6 +418,21 @@ class SerialWorker:
         while b"\n" in self.buf:
             raw, self.buf = self.buf.split(b"\n", 1)
             line = raw.decode("ascii", errors="replace").rstrip("\r")
+            # Ghi vết cờ HSM khi xe lỗi (robot_hsm.c Trace_Dump): hiện ở khung log + lưu logs/trace_*.txt
+            if line.startswith("#TRACE_BEGIN"):
+                self.trace = [line]
+                self._emit("log", f"xe> {line}")
+                continue
+            if self.trace is not None:
+                self.trace.append(line)
+                self._emit("log", f"xe> {line}")
+                if line.startswith("#TRACE_END"):
+                    try:
+                        self._emit("log", f"Đã lưu ghi vết lỗi: {save_trace(self.trace)}")
+                    except OSError as e:
+                        self._emit("log", f"[!] Không lưu được ghi vết: {e}")
+                    self.trace = None
+                continue
             if not line.startswith("#"):
                 if line.strip():
                     self._emit("log", f"xe> {line}")

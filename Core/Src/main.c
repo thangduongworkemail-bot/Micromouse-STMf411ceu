@@ -13,11 +13,14 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "usbd_cdc_if.h"    // CDC_Transmit_FS, USBD_CDC_HandleTypeDef
+#include "app_config.h"     // APP_MAZE, APP_OLD_TESTS: phần nào được dịch (bản chỉ để test)
 #include "mpu6500.h"        // IMU
 #include "adc.h"            // cảm biến hồng ngoại
 #include "pid.h"            // động cơ + encoder + PID vận tốc
 #include "solving_maze.h"   // giải mê cung flood fill, chạy liên tục
-#include "mode_manager.h"   // chọn chế độ bằng IR trái + còi PB8, MODE 1 / MODE 2, tạm dừng khi nhấc xe
+#include "mode_manager.h"   // dịch vụ còi PB8 / chọn mode / Flash cho HSM
+#include "robot_hsm.h"      // HSM: 1 biến trạng thái g_robot.state, ngắt TIM9 = Robot_ISR_2ms_Update (APP_MAZE 1)
+#include "motor_char.h"     // bài đo đặc tính động cơ mới + PID vận tốc (Motor_Char_Sequence)
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -101,6 +104,25 @@ void CDC_WaitHost(void)
         HAL_Delay(200);
     }
 }
+// Gửi khối dữ liệu lớn qua USB CDC KHÔNG mất dòng (khác CDC_Print: bỏ dòng khi máy tính đọc chậm 20ms):
+// chờ gói trước gửi xong (TxState = 0) rồi mới chép vào bộ đệm riêng (CDC_Transmit_FS gửi trễ, không chép dữ liệu)
+// và gửi. Trả 1 = đã gửi, 0 = hết timeout_ms (máy tính đóng cổng / rút cáp). Chỉ gọi ở luồng chính
+uint8_t CDC_WriteWait(const uint8_t *data, uint16_t len, uint32_t timeout_ms)
+{
+    static uint8_t tx[512];
+    if (len > sizeof(tx)) len = sizeof(tx);
+    if (hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED || hUsbDeviceFS.pClassData == NULL) return 0;
+    USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceFS.pClassData;
+    uint32_t start = HAL_GetTick();
+    while (hcdc->TxState != 0) {
+        if (HAL_GetTick() - start > timeout_ms) return 0;
+    }
+    memcpy(tx, data, len);
+    while (CDC_Transmit_FS(tx, len) == USBD_BUSY) {
+        if (HAL_GetTick() - start > timeout_ms) return 0;
+    }
+    return 1;
+}
 // Gửi chuỗi qua USART1 (PA15 TX -> HC-05), kiểu chờ: ~87us/byte ở 115200 (dòng 70 ký tự ~6ms).
 // HC-05 chưa kết nối vẫn nhận rồi bỏ -> không treo. Chỉ gọi ở luồng chính, KHÔNG gọi trong ngắt.
 // HC-05 mặc định 9600 baud: phải đổi sang 115200 (lệnh AT+UART=115200,0,0) cho khớp, không thì ra ký tự rác.
@@ -183,6 +205,10 @@ int main(void)
   ADC_IR_Start();
   // 2. Động cơ: PWM TIM1/TIM5 + encoder TIM2/TIM3, động cơ ở trạng thái phanh (pid.c)
   Motor_Init();
+#if APP_MAZE
+  // 3a. HSM: dữ liệu trung tâm g_robot (trạng thái đầu ST_BOOT_HW_CHECK, động cơ khóa) trước khi bật ngắt
+  Robot_FSM_Init();
+#endif
   // 3. Bật ngắt TIM9 500Hz SAU CÙNG: nhịp 2ms chạy vòng vận tốc + đọc IMU,
   //    lúc này PWM, encoder đã sẵn sàng (IMU tự chờ imu_ready mới đọc)
   HAL_TIM_Base_Start_IT(&htim9);
@@ -196,12 +222,15 @@ int main(void)
   HAL_Delay(300);
   //
 // KHỞI ĐÔNG MPU LỖI NẾU LED KO SÁNG
-  // Khởi tạo + hiệu chỉnh gyro (~1.2s, để xe đứng yên), xong mới cho ngắt TIM9 đọc IMU bằng DMA (mpu6500.c)
+#if !APP_MAZE
+  // Bản test: khởi tạo + hiệu chỉnh gyro (~1.2s, để xe đứng yên), xong mới cho ngắt TIM9 đọc IMU bằng DMA (mpu6500.c).
+  // Bản đầy đủ: HSM làm ở ST_BOOT_IMU_CALIB (Robot_MainExecute)
   if (MPU6500_Setup() == HAL_OK) {
 	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, 1);
     	      } else {
     	    	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, 0);
     	      }
+#endif
   // Ví dụ chạy PID vận tốc (mm/s, dương = chạy tới):
   // Motor_SetSpeed(300.0f, 300.0f);   // tăng tốc dần lên 300 mm/s
   // Motor_SetSpeed(0.0f, 0.0f);       // giảm tốc dần rồi dừng
@@ -216,7 +245,7 @@ int main(void)
   // MPU6500_Test(60);                 // đo nhiễu IMU khi tắt PWM / PWM băm xung / bánh quay + 60s theo dõi
                                        // bias gyro theo nhiệt độ (KÊ BÁNH LÊN), xong chờ mở cổng COM rồi in
   // Rectangle_Test(300.0f, 200.0f);   // đi hình chữ nhật 30x20cm quay phải, về chỗ cũ (ĐẶT TRÊN SÀN), xong chờ COM rồi in
-  // Straight_Test(500.0f, 250.0f);    // đi thẳng 500mm (âm = lùi), tốc độ 250mm/s, xong chờ COM rồi in báo cáo
+  // Straight_Test(500.0f, 250.0f, 0.0f, 1);   // đi thẳng 1 lần 500mm (âm = lùi), 250mm/s, xong chờ COM USB rồi in
 //   print_mpu6500();                  // in giá trị MPU sau bộ lọc qua USART1 (HC-05), gọi lặp trong while(1)
   // Move_Straight(180.0f, 250.0f); Turn_Right(90.0f); Turn_Left(90.0f);   // các lệnh lẻ (chờ xong mới chạy lệnh sau)
   // Move_Straight(0.0f, 0.0f);       // tốc độ 0: ĐỨNG GIỮ HƯỚNG, trả về ngay, xoay tay thì xe tự quay về
@@ -228,12 +257,46 @@ int main(void)
   // MODE 1 khi Flash trống, MODE 2 khi Flash trống / map chưa có đường tới đích: 3 bíp lỗi, xe không chạy.
   // Bản đồ lưu Flash sector 7 (còn sau khi tắt nguồn) và gửi qua HC-05 cho maze/maze_viewer.py khi xong mỗi lượt và
   // mỗi khi máy tính gửi 1 ký tự lúc xe đứng chờ.
- // ModeManager_Init();
+  // Bản đầy đủ (app_config.h APP_MAZE 1): HSM (robot_hsm.c) điều khiển toàn bộ: khởi động, chọn mode, giải mê cung,
+  // tạm dừng, lỗi. Luồng chính chỉ gọi Robot_MainExecute() trong while(1)
+  // ĐO ĐỘNG CƠ MỚI (motor_char.h): các bài được bật chạy nối tiếp, mỗi bài chờ 5s chuẩn bị, còi 0.3s lúc bắt đầu /
+  // kết thúc, chỉ ghi RAM. Xong thì dừng động cơ, chờ máy tính mở cổng COM USB rồi in CSV (tools/motor_char_report.py).
+  // Chọn bài: CHAR_RUN_STAND (bài 1-3, xe trên GIÁ KÊ), CHAR_RUN_FLOOR (bài 4-5, TRÊN SÀN), CHAR_RUN_ALL (1-5: bật
+  // nguồn trên giá kê, bê xuống sàn trong lúc chờ trước bài 4), hoặc ghép từng bài: CHAR_RUN_SWEEP | CHAR_RUN_PID ...
+ //  Motor_Char_Sequence(CHAR_RUN_STAND);   // (đổi lại: bỏ 2 dòng Straight_Test, bật dòng này + Motor_Char_Poll)
+  // TEST ĐI THẲNG TỐC ĐỘ CAO (pid.h): 3 lần 2 m, trần 800 / 1200 / 1600 mm/s, TRÊN SÀN TRỐNG dài >= 2.5 m. Mỗi lần
+  // chờ 5s (đặt xe ở vạch), còi 0.3s, chạy, còi, tự lùi về vạch. Xong chờ máy tính mở cổng COM USB rồi in CSV
+  // (python tools/motor_char_report.py)
+  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (+ Straight_Test_Poll trong while)
+  // ĐO ĐỘ BÁM + ĐỘ CHÍNH XÁC CUA CONG (pid.h): sàn trống ~1 x 1 m. Bật nguồn, chờ 5s: quay tại chỗ trái / phải, 6 vòng
+  // tròn R 90mm gia tốc ngang 0.15 -> 0.66 g (xe gần như đứng 1 chỗ). Rồi 2 tiếng bíp: đặt xe ĐUÔI ÁP TƯỜNG (trước mặt
+  // trống ~3 x 3 ô mỗi bên), che mắt IR trái -> tiến 30mm, lùi chạm tường làm mốc -> 5 LẦN: chạy 1 vòng hình vuông 2 ô
+  // (4 cua nối, cua TRÁI) -> về chỗ cũ đọc thông số -> lùi chạm tường căn, đọc lại -> lần sau. Che mắt trái lần nữa: làm
+  // lại với cua PHẢI. 3 tiếng bíp = lần đó hỏng (xe không còn ở tường): đặt lại xe đuôi áp tường rồi che mắt.
+  // Xong chờ máy tính mở cổng COM USB (python tools/motor_char_report.py).
+  // Tham số: (chiều 0 = trái rồi phải, cạnh 2 ô, số mức đo độ bám, số vòng). Đo độ bám riêng (sàn trống, KHÔNG sát tường):
+  // Curve_Test(0, 2, 6, 0). Ở đây chỉ chạy phần đo độ chính xác (đuôi áp tường ngay khi bật nguồn):
+  // Curve_Test(0, 2, 0, 5);
+  // ĐO SAI SỐ MPU6500 VỚI 1 TƯỜNG (pid.h): đuôi xe áp tường, trước mặt trống ~0.4 m. 2 tiếng bíp, che mắt IR trái ->
+  // lùi chạm tường làm mốc -> đứng yên 10s -> 3 lần x (180 / 360 / 540 độ/s) x (trái / phải): ra 70mm, quay đúng 1 vòng,
+  // về, lùi chạm tường đo gyro sai bao nhiêu. ~2 phút. Xong chờ máy tính mở cổng COM USB (tools/motor_char_report.py)
+  // Gyro_Wall_Test(3);
+  // LÙI CHẠM TƯỜNG SAU (pid.h, Back_Align): đặt xe ở TÂM 1 ô, tường SAU lưng, mũi ra lối mở. 2 tiếng bíp, che mắt IR trái
+  // để chạy mỗi lần (có thể xoay / dời xe bằng tay trước). 6 lần: thường, giả lệch gyro +4 độ, giả lệch vị trí 15 mm, ...
+  // Xong chờ máy tính mở cổng COM USB (python tools/motor_char_report.py). Dùng trong code: Back_Align() (chặn) hoặc
+  // Back_Align_Begin() + Back_Align_Poll() (không chặn); mê cung: MAZE_BACK_ALIGN_ON_UTURN (solving_maze.h)
+ // Back_Align_Test(6);
   while (1)
   {
-	 // print_LED();
-	  print_SpeedPID();
-	  //ModeManager_Update();             // Không chặn: gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
+	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
+	  print_LED();
+//	   PID_Test(1);
+	  // Motor_Char_Poll();               // Máy tính gửi 1 ký tự qua USB -> in lại CSV (motor_char)
+	  // Curve_Test_Poll();               // (khi chạy bài test) máy tính gửi 1 ký tự qua USB -> in lại CSV
+
+//#if APP_MAZE
+//	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
+//#endif
 
 		  // ===== THU CUA CONG: 1 vong hinh vuong moi lan nhan phim (HC-05) =====
 //		  UART_WaitStart("Dat xe o tam o giua canh, nhan phim de chay vong vuong\r\n");
@@ -518,15 +581,15 @@ static void MX_TIM2_Init(void)
   htim2.Init.Period = 65535;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  sConfig.EncoderMode = TIM_ENCODERMODE_TI1;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC1Filter = 15;
+  sConfig.IC1Filter = 5;
   sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC2Filter = 0;
+  sConfig.IC2Filter = 5;
   if (HAL_TIM_Encoder_Init(&htim2, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -567,11 +630,11 @@ static void MX_TIM3_Init(void)
   htim3.Init.Period = 65535;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  sConfig.EncoderMode = TIM_ENCODERMODE_TI1;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC1Filter = 15;
+  sConfig.IC1Filter = 5;
   sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
@@ -842,12 +905,18 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
     if (htim->Instance == TIM9)
     {
         // Nhịp điều khiển 2ms (ngắt TIM1_BRK_TIM9). Chỉ gọi hàm không chặn, không in USB ở đây.
-        // 1. Đọc encoder + PID vận tốc động cơ (pid.c)
+#if APP_MAZE
+        // HSM (robot_hsm.c), đúng 4 bước: cảm biến + cờ lỗi -> bộ phân xử (người ghi duy nhất g_robot.state)
+        // -> động cơ theo vỏ bọc trạng thái -> DMA đọc IMU
+        Robot_ISR_2ms_Update();
+#else
+        // Bản test: 1. Đọc encoder + PID vận tốc động cơ (pid.c, API chặn cũ cho các bài test)
         Motor_Speed_Tick();
+        // 1b. Bài đo động cơ (motor_char.c): chạy chương trình đo + ghi log, không làm gì khi không đo
+        Motor_Char_Tick();
         // 2. Ra lệnh đọc IMU bằng DMA; đọc xong HAL gọi HAL_I2C_MemRxCpltCallback (mpu6500.c)
         MPU6500_Tick();
-        // 3. Bảo vệ: phát hiện nhấc xe bằng encoder / IR khi đang chạy (mode_manager.c), khóa động cơ ngay
-        (void)Check_Robot_Picked_Up();
+#endif
     }
 }
 /* USER CODE END 4 */

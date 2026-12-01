@@ -49,7 +49,7 @@ lúc biên dịch bằng `_Static_assert`.
 | 272 | `rounds` | `uint8_t` | Số vòng khám phá đã xong (`MazeStats.rounds`) |
 | 273 | `reason` | `uint8_t` | 0 `FLASH_SAVE_NEW`, 1 `GOAL`, 2 `EXPLORED`, 3 `LIFTED`, 4 `ERROR` |
 | 274 | `flags` | `uint8_t` | bit 0 `FLASH_MAP_HAS_PATH`: có đường tới đích chỉ qua cạnh đã biết; bit 1 `FLASH_MAP_EXPLORED`: đường đó đã chắc chắn ngắn nhất |
-| 275 | `reserved` | `uint8_t` | `Save_Map` ghi 0 |
+| 275 | `reserved` | `uint8_t` | `MM_Save_Map` ghi 0 |
 | 276 | `checksum` | `uint32_t` | CRC-32 của 276 byte phía trước |
 
 CRC-32 (`Crc32`): đa thức đảo 0xEDB88320, giá trị đầu 0xFFFFFFFF, đảo bit kết quả, tính từng bit (không dùng bảng tra).
@@ -106,21 +106,29 @@ So với cách "xóa rồi ghi" ở mỗi lần lưu, cách ghi nối tiếp gi�
 
 ## 5. Khi nào lưu, khi nào đọc
 
-### 5.1 Lưu (`Save_Map(reason)` trong [mode_manager.c](../Core/Src/mode_manager.c))
+Từ ngày 30/11/2026, các lần lưu và đọc đều đi qua [robot_hsm.c](../Core/Src/robot_hsm.c) gọi các hàm dịch vụ `MM_*`
+trong [mode_manager.c](../Core/Src/mode_manager.c) (mọi thao tác đều chạy ở trạng thái tĩnh của HSM, động cơ đã được
+`Motion_BrakeHold()` phanh, và chỉ thực hiện khi `FEAT_FLASH_AUTOSAVE` đang bật).
+
+### 5.1 Lưu (`MM_Save_Map(reason)` trong [mode_manager.c](../Core/Src/mode_manager.c))
 
 | Lý do | Gọi từ | Tình huống |
 | :--- | :--- | :--- |
-| `FLASH_SAVE_NEW` | `Start_Mode3` | Bắt đầu MODE 3, ngay sau `Maze_Init()`: bản đồ trống đè bản cũ, để tắt nguồn giữa chừng không bị dò tiếp nhầm mê cung cũ |
-| `FLASH_SAVE_GOAL` | `STATE_EXPLORE` khi `Maze_Step()` = `CHECKPOINT` | Mỗi lần chạm đích trong lúc dò (mỗi vòng khám phá) |
-| `FLASH_SAVE_EXPLORED` | `STATE_EXPLORE` khi `Maze_Step()` = `FINISHED` | Dò xong, đã về (0,0) và quay mũi về Bắc |
-| `FLASH_SAVE_LIFTED` | `Enter_Paused` | Bị nhấc / va chạm / mất tải bánh trong lượt chạy |
-| `FLASH_SAVE_ERROR` | `Enter_Error(…, true)` | Lỗi trong lượt (không còn đường, lệch hướng, quá giờ, không bắt đầu được lệnh) ở MODE 1/2/3 và lúc quay về |
+| `FLASH_SAVE_NEW` | `MM_Mode_Start(MODE_3)` (vào `ST_RUN_DECIDE` từ `ST_PREP_ZERO_GYRO`) | Bắt đầu MODE 3, ngay sau `Maze_Init()`: bản đồ trống đè bản cũ, để tắt nguồn giữa chừng không bị dò tiếp nhầm mê cung cũ |
+| `FLASH_SAVE_GOAL` | `ST_RUN_CHECKPOINT` (`Robot_MainExecute`) | Mỗi lần chạm đích trong lúc dò (mỗi vòng khám phá) |
+| `FLASH_SAVE_EXPLORED` | `ST_RUN_FINISH` (MODE 1 / 3) | Dò xong, đã về (0,0) và quay mũi về Bắc |
+| `FLASH_SAVE_LIFTED` | `ST_PAUSE_SAVE` | Bị nhấc / va chạm / mất tải bánh trong lượt chạy |
+| `FLASH_SAVE_ERROR` | `ST_ERR_LOG_SAVE` (khi `run_active` = true) | Lỗi trong lượt (không còn đường, lệch hướng > 30°, quá giờ kể cả `ST_STRAIGHT_BRAKE` quá 2,5 s) ở MODE 1/2/3 và lúc quay về. Từ 01/12/2026, luồng chính gọi `Trace_Dump()` in `#TRACE_BEGIN…#TRACE_END` qua UART **trước** rồi mới gọi `MM_Save_Map` và `Maze_SendMap()` |
 
-Không lưu: khi chạy nhanh tới đích và khi quay về xong (MODE 2), khi chọn chế độ bị từ chối, khi `Start_Mode2` thất bại
-(`Enter_Error(…, false)`).
+Không lưu: khi `FEAT_FLASH_AUTOSAVE` tắt, khi chạy nhanh tới đích và khi quay về xong (MODE 2), khi chọn chế độ bị từ
+chối (`ERR_UI_INVALID`), khi chờ xuất phát quá 20 s (`ERR_PREP_TIMEOUT`) hoặc khi `MM_Mode_Start(MODE_2)` thất bại
+(`run_active` đặt lại khi thoát hoặc kiểm tra ở `ST_ERR_LOG_SAVE`). (Lưu ý nhỏ trong `ST_RUN_DECIDE`: `run_active = true`
+được bật trước `MM_Mode_Start`, nhưng `MM_Mode_Validate` đã kiểm `Maze_HasPath()` từ bước chọn mode nên trường hợp lỗi ở
+`MM_Mode_Start(MODE_2)` bình thường không xảy ra.)
 
-Trình tự `Save_Map`: `Motor_Stop()` → `Maze_ExportMap` → ô / hướng (`Maze_GetPose`) → `phase` → `rounds` → `reason` →
-`flags` (`Maze_HasPath()`, `Maze_IsExplored()`) → `reserved` = 0 → `Flash_SaveMap` → in
+Trình tự `MM_Save_Map`: kiểm `FEAT_FLASH_AUTOSAVE` → `Maze_ExportMap` → ô / hướng (`Maze_GetPose`) → `phase` →
+`rounds` → `reason` → `flags` (`Maze_HasPath()`, `Maze_IsExplored()`) → `reserved` = 0 → `Flash_SaveMap` → in qua
+`MM_Print` chuỗi
 `LUU FLASH (<lý do>) lan #<sequence>: o (x,y) huong <hướng>, <co / chua co duong>[ (do xong)] -> <kết quả>`. Kết quả lỗi
 chỉ được in, lượt chạy không dừng vì lỗi Flash.
 
@@ -128,9 +136,9 @@ chỉ được in, lượt chạy không dừng vì lỗi Flash.
 
 | Gọi từ | Mục đích |
 | :--- | :--- |
-| `ModeManager_Init` | Chỉ in trạng thái: "Flash: co map (lan luu #…, co / chua co duong[, do xong])" hoặc "Flash: trong (chua co map)" |
-| `Check_Mode(MODE_1)` | Bắt buộc `FLASH_OK`, rồi `Maze_ImportMap` phải nhận bản đồ |
-| `Check_Mode(MODE_2)` | Như MODE 1, thêm cờ `FLASH_MAP_HAS_PATH` trước khi nạp và `Maze_HasPath()` sau khi nạp |
+| `MM_PrintBootInfo` (`ST_BOOT_FLASH_LOAD`) | Chỉ in trạng thái: "Flash: co map (lan luu #…, co / chua co duong[, do xong])" hoặc "Flash: trong (chua co map)" |
+| `MM_Mode_Validate(MODE_1)` (`ST_UI_VALIDATE`) | Bắt buộc `FLASH_OK`, rồi `Maze_ImportMap` phải nhận bản đồ |
+| `MM_Mode_Validate(MODE_2)` (`ST_UI_VALIDATE`) | Như MODE 1, thêm cờ `FLASH_MAP_HAS_PATH` trước khi nạp và `Maze_HasPath()` sau khi nạp |
 
 `Maze_ImportMap` từ chối bản đồ khi một cạnh biên không phải tường đã biết, hoặc một cạnh trong có bit "đã biết" / bit
 tường khác nhau giữa 2 ô kề; khi từ chối, bản đồ RAM giữ nguyên.
@@ -142,7 +150,7 @@ xuất phát từ (0,0) hướng Bắc). Trường `phase` và `rounds` được
 
 STM32F411 chỉ có 1 bank Flash. Trong lúc ghi (vài ms) hoặc xóa (1–2 s), CPU không đọc được lệnh từ Flash nên mọi ngắt
 (PID 2 ms, IMU, SysTick) bị hoãn; timer PWM vẫn xuất giá trị CCR cũ. Vì vậy:
-- `Save_Map` luôn gọi `Motor_Stop()` (PWM = 0, phanh) trước khi ghi.
-- Mọi lần lưu xảy ra khi xe đã dừng (đích, dò xong, tạm dừng, lỗi, trước khi bắt đầu MODE 3). Không có lần lưu nào
-  trong lúc xe đang chạy.
+- Các lần lưu đều gọi ở trạng thái tĩnh của HSM (`ST_RUN_DECIDE` / `ST_RUN_CHECKPOINT` / `ST_RUN_FINISH` /
+  `ST_PAUSE_SAVE` / `ST_ERR_LOG_SAVE`), nơi `Motor_Reflex_ISR()` chạy `Motion_BrakeHold()` giữ phanh (PWM = 0). Ở `ST_ERR_LOG_SAVE`, xe đứng phanh ~4 s trong lúc `Trace_Dump()` in vết cờ qua UART rồi mới ghi Flash.
+- Không có lần lưu nào xảy ra trong lúc xe đang chạy.
 - Chỉ gọi các hàm `Flash_*` từ luồng chính, không gọi trong ngắt.

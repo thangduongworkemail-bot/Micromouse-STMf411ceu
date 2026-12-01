@@ -6,18 +6,21 @@
   *          quay đầu (hoặc ô đích). Trong lúc chạy vẫn đọc IR để vạch tường từng ô mà không làm xe dừng.
   *
   * Chia 2 lớp (trong solving_maze.c):
-  *   - Lớp thuật toán: bản đồ tường, flood fill, chọn hướng, gộp ô thẳng, máy trạng thái. Không gọi phần cứng.
-  *   - Lớp phần cứng (HW_*): bọc các hàm có sẵn của dự án (pid.c, adc.c, mpu6500.c). Đổi phần cứng chỉ sửa lớp này.
+  *   - Lớp thuật toán: bản đồ tường, flood fill, chọn hướng, gộp ô thẳng. Không gọi phần cứng.
+  *   - Lớp phần cứng (HW_*): đọc IR + gửi lệnh cho HSM (robot_hsm.c): điền g_robot.goal rồi bật CMD_REQ_*.
   *
-  * Cách dùng: do mode_manager.c điều khiển (xe ở TÂM ô xuất phát, mũi hướng Bắc = ra lối mở, đứng yên):
-  *     MODE 3 (dò mới):   Maze_Init()          -> Maze_Step() lặp tới FINISHED (khám phá xong, về (0,0), nhìn Bắc)
-  *     MODE 1 (dò tiếp):  Maze_ImportMap() + Maze_StartContinue() -> như trên nhưng giữ các vách đã biết
-  *     Chạm đích lúc dò: MAZE_STATE_CHECKPOINT (xe đứng yên) -> người gọi lưu Flash -> Maze_CheckpointDone()
-  *     MODE 2 (chạy nhanh): Maze_StartSpeedRun() -> Maze_Step() lặp tới FINISHED (tới đích)
-  *     Quay về:          Maze_StartReturn()   -> Maze_Step() lặp tới FINISHED (quay 180, về (0,0), nhìn Bắc)
-  * Maze_Step() KHÔNG CHẶN ở mọi trạng thái (đi thẳng, quay, căn tường đều bắt đầu rồi theo dõi): gọi càng dày càng tốt.
-  * Bị nhấc xe -> MAZE_STATE_PAUSED (giữ bản đồ + ô hiện tại); Maze_Resume() -> chạy tiếp từ ô đó.
-  * Gyro: Maze_Init / Maze_StartSpeedRun chỉ lấy hướng hiện tại làm gốc (không đo lại gyro) - người gọi đo trước.
+  * KHÔNG CÒN MÁY TRẠNG THÁI RIÊNG (30/11/2026, HSM): trạng thái xe duy nhất là g_robot.state. Luồng chính của HSM
+  * (Robot_MainExecute, robot_hsm.c) gọi:
+  *     bắt đầu lượt: Maze_Init() (MODE 3) / Maze_ImportMap() + Maze_StartContinue() (MODE 1) / Maze_StartSpeedRun() (MODE 2)
+  *     ST_RUN_DECIDE (vào):        Maze_OnEnterDecide(g_robot.last_motion_result) - chốt kết quả lệnh trước (ô + hướng mới,
+  *                                 tường trước nếu IR chặn), flood fill, gửi lệnh tiếp (CMD_REQ_STRAIGHT / PIVOT / ALIGN_FRONT
+  *                                 / ALIGN_BACK / CHECKPOINT / GOAL_BEEP / FINISH; không còn đường: ERR_NO_PATH)
+  *     ST_STRAIGHT_* / ST_CURVE_*: Maze_SenseWalls_OnStraight() mỗi vòng lặp - đọc tường ở điểm đọc, kéo dài / rút ngắn
+  *                                 đoạn đang chạy, nối cua cong (CMD_REQ_CURVE)
+  *     ST_PAUSE_SAVE (vào):        Maze_OnPauseRecordPose(trạng thái bị ngắt) - chốt ô theo quãng đã đi
+  *     ST_PAUSE_RESUMING (vào):    Maze_OnResume()
+  *     ST_RUN_GOAL_BEEP xong:      Maze_StartReturn() (quay 180 rồi đường ngắn nhất về (0,0))
+  * Gốc hướng: bộ phân xử đặt (Motion_SetOriginISR) lúc bắt đầu lượt / chạy tiếp, sau khi zero gyro.
   ******************************************************************************
   */
 #ifndef SOLVING_MAZE_H
@@ -25,6 +28,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "robot_hsm.h"      /* RobotState_t */
 
 /* ===== MÊ CUNG ===== */
 #define MAZE_SIZE                 16U        /* Số ô mỗi cạnh */
@@ -36,19 +40,35 @@
 
 /* ===== TỐC ĐỘ / VÒNG KHÁM PHÁ ===== */
 #ifndef MAZE_SEARCH_SPEED_MMS
-#define MAZE_SEARCH_SPEED_MMS     500.0f     /* Tốc độ khi khám phá (24/10/2026: 400 -> 500). Chỉ đạt trên các ô đã biết
-                                                tường trước; ô chưa biết vẫn chạy ở tốc độ vào cua (Smooth_Turn_Speed) */
+#define MAZE_SEARCH_SPEED_MMS     800.0f     /* Tốc độ khi khám phá (người dùng 01/12/2026: 0.8 m/s; trước 500). Chỉ đạt trên
+                                                các ô đã biết tường trước; ô chưa biết chạy ở tốc độ vào cua của hồ sơ
+                                                MPROF_SEARCH (480 mm/s, pid.h) */
 #endif
 #ifndef MAZE_RUN_SPEED_MMS
-#define MAZE_RUN_SPEED_MMS        500.0f     /* Tốc độ chạy nhanh (~sức động cơ, xem STRAIGHT_PWM_HEADROOM). Ô rẽ theo kế
-                                                hoạch có điểm hãm từ xa; chỉ khi kế hoạch đổi bất ngờ ở điểm đọc mới cần
-                                                v^2/(2*MOVE_DECEL) < MAZE_SENSE_BEFORE_MM (90mm -> <= ~420 mm/s) */
+#define MAZE_RUN_SPEED_MMS        2000.0f    /* Tốc độ chạy nhanh tới đích (người dùng 01/12/2026: 2 m/s; trước 1000). Hồ sơ
+                                                MPROF_RUN: hãm 3500 mm/s^2, vào cua 518 mm/s -> ô rẽ theo kế hoạch có điểm
+                                                hãm từ ~3 ô trước (2000 -> 518: 533 mm). Đường đã biết hết nên không có rẽ
+                                                bất ngờ; chỉ đạt 2000 trên đoạn thẳng >= ~6 ô */
 #endif
 #ifndef MAZE_MAX_ROUNDS
 #define MAZE_MAX_ROUNDS           3U         /* Số vòng khám phá tối đa (đi tâm + về) trước khi chạy nhanh */
 #endif
 #ifndef MAZE_RETURN_SPEED_MMS
-#define MAZE_RETURN_SPEED_MMS     400.0f     /* Tốc độ quay về ô xuất phát sau khi chạy nhanh */
+#define MAZE_RETURN_SPEED_MMS     MAZE_SEARCH_SPEED_MMS   /* Tốc độ quay về ô xuất phát sau khi chạy nhanh (01/12/2026:
+                                                bằng tốc độ dò map 0.8 m/s, hồ sơ MPROF_SEARCH; trước 400) */
+#endif
+#ifndef MAZE_STOP_SHORT_MM
+#define MAZE_STOP_SHORT_MM        10.0f      /* Đoạn thẳng DỪNG ở ô có tường trước đã biết (ngõ cụt / quay đầu / không kịp cua):
+                                                dừng sớm chừng này trước tâm ô. Quay tại chỗ quét 80.6 mm, vách cách tâm
+                                                84 -> chỉ hở ~3 mm; dừng lố vài mm là chạm (mô phỏng 01/12/2026 sau khi tắt căn
+                                                tường trước). Phía sau luôn trống (xe vừa đi qua). Sau quay đầu, lùi chạm
+                                                tường sau đưa xe về đúng tâm ô; sau quay 90 lệch 10 mm về phía trống, cân
+                                                giữa ô theo tường bên sửa dần. Ô làm tròn theo quãng đã đi nên không đổi */
+#endif
+#ifndef MAZE_UTURN_PICK_SIDE
+#define MAZE_UTURN_PICK_SIDE      1          /* 1: quay đầu về phía mép thân - vách RỘNG hơn (mắt bên, mm). Quay trái thì góc mũi
+                                                xe chỉ quét vách trước + trái, quay phải chỉ quét trước + phải -> lệch ngang
+                                                thành chỗ hở thêm thay vì bớt (xe giữa ô chỉ hở ~3.4 mm). 0: luôn quay trái */
 #endif
 #ifndef MAZE_TURN_TIMEOUT_MS
 #define MAZE_TURN_TIMEOUT_MS      4000U      /* Mỗi lần quay tại chỗ / cua cong tối đa (kẹt bánh -> lỗi) */
@@ -70,35 +90,49 @@
 
 /* ===== ĐỌC TƯỜNG BẰNG IR (giá trị IR_*_Filt, thang đã quy đổi; IR lớn = gần tường) =====
  * Đọc tường của ô k khi TRỤC BÁNH còn cách tâm ô k đúng MAZE_SENSE_BEFORE_MM (90 = đúng biên giữa 2 ô):
- *   - 2 mắt bên (gắn xiên ~45 độ, nhìn trước trục ~90mm) thấy giữa vách bên của ô k
+ *   - 2 mắt bên (chếch 20 độ về trước so với phương ngang, đặt 70 mm trước trục: nhìn trước trục 91.5mm, xem
+ *     SIDE_EYE_* ở pid.h) thấy giữa vách bên của ô k
  *   - 2 mắt trước cách mặt tường trước của ô k ~114mm
  * Biết ô k phải rẽ thì còn MAZE_SENSE_BEFORE_MM để hãm: cần v^2 / (2 * MOVE_DECEL_MMS2) < MAZE_SENSE_BEFORE_MM
  * (MOVE_DECEL 1000: 90mm cho phép tới ~420 mm/s).
  * HIỆU CHỈNH (print_LED): đặt trục bánh đúng trên biên ô, có / không có vách bên và tường trước của ô kế tiếp, ghi
  * giá trị rồi đặt ngưỡng ở giữa. Mắt bên nhìn ngang (không xiên) thì giảm MAZE_SENSE_BEFORE_MM (~40). */
 #ifndef MAZE_SENSE_BEFORE_MM
-#define MAZE_SENSE_BEFORE_MM      90.0f
+#define MAZE_SENSE_BEFORE_MM      SIDE_EYE_LOOK_MM   /* 91.5 mm (pid.h) */
 #endif
-#ifndef MAZE_SIDE_WALL_IR
-#define MAZE_SIDE_WALL_IR         WALL_SIDE_PRESENT_IR   /* IRL thô / IRR (print_LED) >= mức này = có vách bên, dưới =
-                                                            không có (170, pid.h - chung với cân giữa ô) */
+#ifndef MAZE_SIDE_WALL_MM
+#define MAZE_SIDE_WALL_MM         WALL_SIDE_PRESENT_MM   /* Mép thân - vách bên (mm, IR_L_MM / IR_R_MM) <= mức này = có
+                                                            vách, xa hơn = không (80, pid.h - chung với cân giữa ô) */
 #endif
+/* 2 ngưỡng tường trước theo bảng IRFR - mũi xe của người dùng (01/12/2026, xem pid.h WALL_STOP_IR; sai số 5-10 %):
+ *   ĐANG CHẠY, điểm đọc ô k (trục 91.5 mm trước tâm ô): tường trước ô k cách mũi 105.5 mm -> IR ~670 (-10 %: ~600);
+ *   không có -> tường gần nhất là của ô k+1, 285.5 mm -> ~165 (+10 %: ~180). Ngưỡng 400 (~15 cm): dư 1.5 / 2.2 lần
+ *   ĐỨNG ở ô (lệch tâm tới 40 mm): có tường mũi 14-54 mm -> IR >= ~1500; không có -> mũi >= 194 mm, IR <= ~310.
+ *   Ngưỡng 700 (~10 cm): dư ~2 lần mỗi phía. (Người dùng đặt 500 / 600 trước khi có bảng; LED cũ 120 / 400) */
 #ifndef MAZE_FRONT_FAR_IR
-#define MAZE_FRONT_FAR_IR         120.0f     /* TB 2 mắt trước khi cách tường ~114mm: trên mức này = có tường */
+#define MAZE_FRONT_FAR_IR         400.0f     /* TB 2 mắt trước ở điểm đọc: trên mức này = ô k có tường trước */
 #endif
 #ifndef MAZE_FRONT_NEAR_IR
-#define MAZE_FRONT_NEAR_IR        400.0f     /* TB 2 mắt trước khi đứng ở tâm ô (tường cách ~24mm) */
+#define MAZE_FRONT_NEAR_IR        700.0f     /* TB 2 mắt trước lúc đứng ở tâm ô: trên mức này = có tường trước */
 #endif
 #ifndef MAZE_ALIGN_ON_FRONT_WALL
-#define MAZE_ALIGN_ON_FRONT_WALL  1          /* 1: khi xe vào ngõ cụt (U-turn) có tường trước thì Wall_Align (sửa hướng gyro + khoảng
-                                                cách tới tường); đặt WALL_TARGET_IR = IR ở tâm ô */
+#define MAZE_ALIGN_ON_FRONT_WALL  0          /* 1: khi xe vào ngõ cụt (U-turn) có tường trước thì Wall_Align (sửa hướng gyro + khoảng
+                                                cách tới tường); đặt WALL_TARGET_IR = IR ở tâm ô. 0 (người dùng 01/12/2026:
+                                                TẮT căn tường trước; ngưỡng IR tường trước của LED mới chưa đo). Lùi chạm
+                                                tường sau (MAZE_BACK_ALIGN_ON_UTURN) vẫn sửa hướng + tâm ô sau quay đầu */
+#endif
+#ifndef MAZE_BACK_ALIGN_ON_UTURN
+#define MAZE_BACK_ALIGN_ON_UTURN  1          /* 1: quay đầu xong ở ngõ cụt (tường sau đã biết) thì lùi chạm tường sau (Back_Align,
+                                                pid.h): vuông góc cơ học, đặt lại hướng gyro + offset, về đúng tâm ô. Bật
+                                                30/11/2026 (đã chạy trên xe trong Curve_Test / Gyro_Wall_Test).
+                                                BACK_AXLE_TO_TAIL_MM vẫn CHƯA ĐO: sai bao nhiêu thì tâm ô lệch bấy nhiêu */
 #endif
 #ifndef MAZE_ALIGN_MIN_INTERVAL_MS
 #define MAZE_ALIGN_MIN_INTERVAL_MS 0U        /* Căn tường cách nhau ít nhất chừng này (mỗi lần căn ~1-1.5s gồm 0.5s đo
                                                 lại gyro). 0 = lần nào có tường trước cũng căn (hướng chuẩn nhất) */
 #endif
 
-/* ===== MÁY TRẠNG THÁI ===== */
+/* ===== BÁO CÁO (CHỈ để in / maze_viewer.py: #STATE). KHÔNG phải máy trạng thái - xem robot_hsm.h ===== */
 typedef enum
 {
     MAZE_STATE_IDLE = 0,       /* Chưa Maze_Init */
@@ -111,7 +145,8 @@ typedef enum
     MAZE_STATE_ERROR,          /* Không có đường / chuyển động hỏng (lệch hướng, kẹt, quá giờ) */
     MAZE_STATE_PAUSED,         /* Bị nhấc xe: dừng, giữ bản đồ + ô hiện tại, chờ Maze_Resume() */
     MAZE_STATE_ALIGN,          /* Căn tường trước (không chặn) trước khi rẽ */
-    MAZE_STATE_CHECKPOINT      /* Đang dò map, vừa chạm đích: xe đứng yên chờ lưu Flash, Maze_CheckpointDone() để đi tiếp */
+    MAZE_STATE_CHECKPOINT,     /* Đang dò map, vừa chạm đích: xe đứng yên chờ lưu Flash, Maze_CheckpointDone() để đi tiếp */
+    MAZE_STATE_BACK_ALIGN      /* Vừa quay đầu ở ngõ cụt: lùi chạm tường sau (Back_Align) rồi về tâm ô (MAZE_BACK_ALIGN_ON_UTURN) */
 } MazeState;
 
 typedef enum
@@ -141,17 +176,18 @@ typedef struct
 void      Maze_Init(void);             /* Dò map mới (MODE 3): xóa bản đồ, xe ở (0,0) hướng Bắc, khám phá */
 void      Maze_StartContinue(uint8_t x, uint8_t y, uint8_t h);  /* Dò tiếp (MODE 1): GIỮ bản đồ, xe ở ô (x,y) hướng h */
 bool      Maze_IsExplored(void);       /* Đường ngắn nhất đã chắc chắn (chỉ qua cạnh đã biết = lạc quan): hết cần dò */
-void      Maze_CheckpointDone(void);   /* Đã lưu xong ở MAZE_STATE_CHECKPOINT: đi tiếp */
 void      Maze_ExportMap(uint8_t out[MAZE_CELLS]);       /* Chép bản đồ RAM ra (byte ô x*MAZE_SIZE+y) */
 bool      Maze_ImportMap(const uint8_t in[MAZE_CELLS]);  /* Nạp bản đồ vào RAM. false: dữ liệu sai (giữ bản đồ cũ) */
 bool      Maze_HasPath(void);          /* Đã có đường ngắn nhất xuất phát -> đích CHỈ qua cạnh đã biết */
 bool      Maze_StartSpeedRun(void);    /* MODE 2: xe ở (0,0) hướng Bắc, chạy nhanh tới đích. false: chưa có đường */
 void      Maze_StartReturn(void);      /* Đang ở đích: quay 180 rồi chạy đường ngắn nhất về (0,0) */
-void      Maze_Pause(void);            /* Dừng lượt đang chạy (bị nhấc): chốt ô hiện tại, giữ bản đồ */
-void      Maze_Resume(void);           /* Chạy tiếp từ ô đã chốt (xe phải được đặt lại đúng ô, đúng hướng) */
 void      Maze_GetPose(uint8_t *x, uint8_t *y, uint8_t *h);   /* Ô + hướng hiện tại (0 Bắc 1 Đông 2 Nam 3 Tây) */
-MazeState Maze_Step(void);             /* 1 bước máy trạng thái - gọi lặp trong while(1) */
-MazeState Maze_GetState(void);
+/* Điều phối từ HSM (luồng chính, xem đầu file) */
+void      Maze_OnEnterDecide(uint8_t last_motion_result);     /* MRES_* (robot_hsm.h) */
+void      Maze_SenseWalls_OnStraight(void);
+void      Maze_OnPauseRecordPose(RobotState_t interrupted);   /* g_robot.prev_state lúc vào ST_PAUSE_SAVE */
+void      Maze_OnResume(void);
+MazeState Maze_GetState(void);         /* Chỉ để báo cáo */
 MazePhase Maze_GetPhase(void);
 const MazeStats *Maze_GetStats(void);
 void      Maze_PrintMap(void);         /* In bản đồ + vị trí qua UART (chặn ~2s ở 9600 baud): chỉ gọi khi xe đứng */

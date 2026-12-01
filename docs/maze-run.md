@@ -7,230 +7,230 @@ xem [business-flows.md](business-flows.md). Mọi tên hàm, trạng thái và s
 
 ## 1. Ba tầng và nguyên tắc chia việc
 
+Từ 30/11/2026 (`APP_MAZE = 1`), firmware gom toàn bộ điều phối về một Single-Arbiter HSM trong [robot_hsm.c](../Core/Src/robot_hsm.c):
+
 ```mermaid
 flowchart TD
-    subgraph MAINLOOP["Luồng chính: while 1 trong main.c, chỉ QUYẾT ĐỊNH, không chờ"]
-        MMU["ModeManager_Update: chọn mode, lưu Flash, tạm dừng, còi"]
-        MST["Maze_Step: bản đồ, flood fill, chọn đường, ra lệnh chuyển động"]
-        MMU --> MST
+    subgraph MAINLOOP["Luồng chính: Robot_MainExecute trong while 1, chỉ QUYẾT ĐỊNH, không chờ"]
+        RME["Robot_MainExecute: UI còi, Flash, UART, gọi hook Maze_*"]
+        MZ["solving_maze: bản đồ, flood fill, kế hoạch, gửi goal/CMD_REQ_*"]
+        RME --> MZ
     end
-    subgraph TIM9ISR["Ngắt TIM9 mỗi 2 ms: THI HÀNH lệnh"]
-        MSC["Motor_Speed_Control: encoder, IR_Tick"]
-        MUP["Motion_Update: đi thẳng, cua, quay, giữ hướng"]
-        PIDW["Ramp, Wheel_PID, Motor_SetPWM"]
-        MSC --> MUP --> PIDW
+    subgraph TIM9ISR["Ngắt TIM9 mỗi 2 ms: Robot_ISR_2ms_Update, PHÂN XỬ và THI HÀNH"]
+        B1["Bước 1: Motor_Sensors_Tick, Faults, MM_UI_Debounce_ISR, Gyro_Zero_ISR_Step"]
+        B2["Bước 2: Robot_DecideNextState (HSM single writer, Motion_Load*, Motion_LoadChainExit) + Trace_Log"]
+        B3["Bước 3: Motion_PID_Step_2ms (Motion_Update + Wall_FrameUpdate + Wall_Avoid + Ramp + PID) hoặc Motion_BrakeHold"]
+        B1 --> B2 --> B3
     end
     subgraph I2CCB["Callback I2C sau mỗi mẫu IMU: AN TOÀN"]
-        LUP["Lift_Update: nhấc xe, đặt xuống"]
-        COLU["Collision_Update: va chạm"]
+        LUP["Lift_Update (LIFT_GATE_* khi tăng/hãm/cua mạnh): nhấc xe, đặt xuống"]
+        COLU["Collision_Update: va chạm (tắt mặc định trong FEAT_DEFAULT)"]
         LUP --> COLU
     end
-    MST -->|"Move_Straight_Begin, SetTarget, SetSlowPoint, ChainTurn, Turn_Angle_Begin, Wall_Align_Begin"| MUP
-    MUP -->|"Motion_Status, Move_Straight_Traveled, Motion_CurveExits"| MST
-    COLU -->|"trả 1"| LLK["Lift_Lock: robot_lifted = 1, Motion_OnLifted hủy lệnh và gọi Motor_Stop"]
+    MZ -->|"Robot_SubmitMotionCmd / Robot_SetCmd (g_robot.goal + cmd_flags)"| B2
+    B2 -->|"g_robot.state, last_motion_result, chain_status, HW_Traveled, HW_CurveExits"| MZ
+    COLU -->|"trả 1"| LLK["Lift_Lock: chỉ set robot_lifted = 1, imu_state, tắt LED PB15"]
     LUP --> LLK
-    LLK -->|"ModeManager_Update thấy robot_lifted"| MMU
-    PIDW --> MOTOR["Động cơ"]
+    LLK -->|"HSM TIM9 bước 1 -> FAULT_*"| B1
+    B3 --> MOTOR["Động cơ"]
 ```
 
-- **Luồng chính** chỉ ra lệnh rồi trả về ngay. Mỗi vòng `while(1)` gọi `ModeManager_Update()` một lần; khi đang chạy, hàm
-  này gọi `Maze_Step()` một lần. Mọi hàm chuyển động dùng ở đây là loại "bắt đầu rồi theo dõi" (`*_Begin`, `*_Poll`,
-  `Motion_Status`), không hàm nào chờ xe chạy xong.
-- **Ngắt TIM9** (2 ms) mới là nơi tính vận tốc từng bánh theo lệnh đang chạy (`Motion_Update`) và xuất PWM. Lệnh đổi giữa
-  chừng (kéo dài đoạn thẳng, đặt điểm hãm, nối cua) có hiệu lực ở chu kỳ 2 ms kế tiếp.
-- **Callback I2C** (sau mỗi mẫu IMU, ~2 ms) giám sát nhấc xe và va chạm. Phát hiện → `Lift_Lock` khóa động cơ ngay trong
-  ngắt; luồng chính chỉ biết qua cờ `robot_lifted` ở lần `ModeManager_Update` sau.
-- **Vì sao luồng chính phải nhanh:** quyết định cua được đưa ra ở điểm đọc ô góc, chỉ 8,2 mm trước đầu cung. Ở 334 mm/s,
-  quãng đó còn 24,5 ms. Nếu vòng lặp bị chặn lâu hơn (ví dụ in UART khi đang chạy), xe lỡ nối cua và phải dừng, quay tại chỗ.
+- **Luồng chính** (`Robot_MainExecute`) chỉ thực thi tác vụ "lúc vào lá" (`leaf_entered`), tính toán mê cung rồi điền
+  `g_robot.goal` + bật `CMD_REQ_*` rồi trả về ngay. Không gọi hàm chuyển động kiểu chờ nào trong giải mê cung.
+- **Ngắt TIM9** (`Robot_ISR_2ms_Update`, mỗi 2 ms) vừa làm **bộ phân xử** chuyển trạng thái HSM (chỉ `HSM_Transition()`
+  ghi `g_robot.state`), vừa nạp lệnh `Motion_Load*` / `Motion_UpdateStraight` / `Motion_ChainCurve`, rồi tính vận tốc
+  từng bánh (kèm `Wall_Avoid`) và xuất PWM ở chu kỳ 2 ms.
+- **Callback I2C** (sau mỗi mẫu IMU, ~2 ms) giám sát nhấc xe và va chạm. Phát hiện → `Lift_Lock` **chỉ** đặt cờ
+  `robot_lifted`, `imu_state` và tắt LED PB15 (từ 30/11/2026 không trực tiếp gọi `Motion_OnLifted` / `Motion_OnPlaced`);
+  ngắt TIM9 của HSM đọc cờ để bật `FAULT_LIFTED`/`FAULT_CRASHED`, chuyển `ST_PAUSE_SAVE` và gọi `Motion_BrakeHold()`.
+- **Vì sao luồng chính phải nhanh:** với mắt bên nghiêng 20° từ 30/11/2026 (`SIDE_EYE_LOOK_MM = 91,5 mm`), quyết định cua
+  được đưa ra ở điểm đọc ô góc, khoảng **9,7 mm** (`91,5 − D 81,8`) trước đầu cung. Ở tốc độ vào cua dò map **480 mm/s** (`MPROF_SEARCH`, `01/12/2026`), quãng đó còn ~**20 ms** (ở `334,6 mm/s` bản test `BASE` ~29 ms).
+  Nếu vòng lặp bị chặn lâu hơn (ví dụ in UART khi đang chạy), xe lỡ nối cua (`CHAIN_REFUSED`) và phải dừng, quay tại chỗ.
 
 ## 2. Một lượt chạy từ bật nguồn tới xong
 
 ```mermaid
 flowchart TD
-    BOOT["Bật nguồn: ADC_IR_Start, Motor_Init, bật TIM9, ADC_IR_EmittersOn, MPU6500_Setup"] --> MINIT["ModeManager_Init: in lỗi IMU / động cơ nếu có, Flash_LoadMap để in, Enter_Idle"]
-    MINIT --> IDLE["STATE_IDLE: Motor_Stop, Serve_MapRequest nếu PC gửi 1 ký tự"]
-    IDLE -->|"che mắt IR trái: UI_Pressed"| UIB["STATE_UI_BEEP / UI_WINDOW: Beep_Press mỗi lần che"]
-    UIB -->|"3 s không che"| SELM["Select_Mode, Check_Mode: IMU, động cơ, Flash, Maze_ImportMap, Maze_HasPath"]
-    SELM -->|"không hợp lệ"| ERRS["In KHONG CHAY, 3 bíp, về IDLE"]
-    SELM -->|"hợp lệ"| STARTS["STATE_START: chờ 0,5 s, Start_WaitReason rỗng, còi tắt, rồi MPU6500_ZeroGyroZ_Start, Poll"]
-    STARTS -->|"chờ quá 20 s: KHONG CHAY"| ERRS
-    STARTS -->|"MODE 1"| M1["Start_Mode1: Maze_StartContinue 0 0 Bắc"]
-    STARTS -->|"MODE 3"| M3["Start_Mode3: Maze_Init, Save_Map NEW"]
-    STARTS -->|"MODE 2"| M2["Start_Mode2: Maze_StartSpeedRun"]
-    M1 --> EXPL["STATE_EXPLORE: Maze_Step mỗi vòng"]
-    M3 --> EXPL
-    EXPL -->|"MAZE_STATE_CHECKPOINT: chạm đích"| CKP["Save_Map GOAL, Maze_CheckpointDone"]
-    CKP --> EXPL
-    EXPL -->|"MAZE_STATE_FINISHED: về 0 0 nhìn Bắc"| FIN1["Save_Map EXPLORED, Maze_SendMap, Enter_Idle"]
-    M2 --> RUN2["STATE_MODE2_RUN: Maze_Step"]
-    RUN2 -->|"FINISHED tại đích"| GB["STATE_GOAL_BEEP: còi 2 nhịp"]
-    GB --> RET["Maze_StartReturn, STATE_RETURN_HOME: Maze_Step"]
-    RET -->|"FINISHED tại 0 0"| FIN2["Maze_SendMap, Enter_Idle"]
-    EXPL -->|"MAZE_STATE_ERROR"| ERRR["Enter_Error: in LOI, Save_Map ERROR, Maze_SendMap, 3 bíp"]
-    RUN2 -->|"ERROR"| ERRR
-    RET -->|"ERROR"| ERRR
-    FIN1 --> IDLE
-    FIN2 --> IDLE
-    ERRS --> IDLE
-    ERRR --> IDLE
+    BOOT["Bật nguồn: ADC_IR_Start, Motor_Init, Robot_FSM_Init, TIM9, LED IR"] --> HB["ST_BOOT_HW_CHECK -> IMU_CALIB: MPU6500_Setup"]
+    HB --> FLD["ST_BOOT_FLASH_LOAD: MM_PrintBootInfo, CMD_BOOT_DONE"]
+    FLD -->|"OK"| IDLE["ST_IDLE_READY: Motion_BrakeHold, UART_TryRead -> Maze_SendMap"]
+    FLD -->|"FAULT_HARD_MASK"| ERRS["ST_ERR_LOG_SAVE -> ST_ERR_ALARM_BEEP -> IDLE"]
+    IDLE -->|"EVT_UI_IR_PRESSED"| UIB["ST_UI_BEEP_COUNT / WAIT_WINDOW: MM_Beep_Press"]
+    UIB -->|"3 s không che"| SELM["ST_UI_VALIDATE: MM_Mode_Validate (IMU, động cơ, Flash, Maze_ImportMap)"]
+    SELM -->|"không hợp lệ"| ERRS
+    SELM -->|"hợp lệ"| STARTS["ST_PREP_WAIT_SAFE: đợi 500 ms bỏ tay + an toàn + offset tin (quá 20 s -> lỗi)"]
+    STARTS --> ZG["ST_PREP_ZERO_GYRO: Gyro_Zero_ISR_Begin/Step, Motion_SetOriginISR"]
+    ZG -->|"ST_RUN_DECIDE: MM_Mode_Start(run_mode)"| DEC["Decide / Maze_OnEnterDecide"]
+    DEC -->|"MODE 1 / 3, chạm đích dò"| CKP["ST_RUN_CHECKPOINT: MM_Save_Map GOAL -> DECIDE"]
+    DEC -->|"MODE 1 / 3, xong về 0 0 nhìn Bắc"| FIN1["ST_RUN_FINISH: MM_Save_Map EXPLORED, Maze_SendMap -> IDLE"]
+    DEC -->|"MODE 2, tới đích"| GB["ST_RUN_GOAL_BEEP: MM_Beep_Goal, Maze_StartReturn -> DECIDE"]
+    DEC -->|"MODE 2, về 0 0 nhìn Bắc"| FIN2["ST_RUN_FINISH: Maze_SendMap -> IDLE"]
+    DEC -->|"lỗi / quá giờ / lệch hướng"| ERRR["ST_ERR_LOG_SAVE: in LOI, Trace_Dump #TRACE_*, MM_Save_Map ERROR, Maze_SendMap, 3 bíp -> IDLE"]
 ```
 
-| Bước | Hàm Mode Manager | Hàm giải mê cung | Chuyển động / phần cứng |
+| Bước | Trạng thái / Dịch vụ HSM | Hàm giải mê cung | Chuyển động / phần cứng |
 | :--- | :--- | :--- | :--- |
-| Bật nguồn | `ModeManager_Init` | — | `MPU6500_Setup` (hiệu chỉnh gyro, xe phải nằm yên) |
-| Chọn mode | `UI_Pressed`, `Beep_Press`, `Select_Mode`, `Check_Mode` | `Maze_ImportMap`, `Maze_HasPath` (MODE 1 / 2) | `Flash_LoadMap` |
-| Chuẩn bị chạy | `State_Start`, `Start_WaitReason` (xe chưa nằm yên / tay còn che mắt trái; từ 3 s in "CHO CHAY" mỗi 3 s) | — | `MPU6500_ZeroGyroZ_Start` / `Poll` (~0,5 s, xe đứng yên) |
-| Bắt đầu | `Start_Mode1/2/3` | `Maze_StartContinue` / `Maze_StartSpeedRun` / `Maze_Init` | `Motion_SetOrigin` (hướng hiện tại = Bắc của bản đồ) |
-| Đang chạy | `ModeManager_Update` (kiểm tra `robot_lifted` trước) | `Maze_Step` | xem mục 3–5 |
-| Chạm đích lúc dò | `Save_Map(FLASH_SAVE_GOAL)` | `MAZE_STATE_CHECKPOINT` → `Maze_CheckpointDone` | xe đã phanh (`Motor_Stop`) |
-| Xong | `Save_Map`, `Enter_Idle` | `Maze_SendMap` | `Motor_Stop` |
-| MODE 2 tới đích | còi đích | `Maze_StartReturn` (quay 180° rồi về) | — |
+| Bật nguồn | `ST_BOOT_HW_CHECK` → `ST_BOOT_IMU_CALIB` → `ST_BOOT_FLASH_LOAD`, `MM_PrintBootInfo` | — | `MPU6500_Setup` (hiệu chỉnh gyro, xe phải nằm yên) |
+| Chọn mode | `MM_UI_Debounce_ISR` (> 3300 / < 2700), `MM_Beep_Press`, `ST_UI_VALIDATE` (`MM_Mode_Validate`) | `Maze_ImportMap`, `Maze_HasPath` (MODE 1 / 2) | `Flash_LoadMap` |
+| Chuẩn bị chạy | `ST_PREP_WAIT_SAFE` (in `"CHO CHAY"` mỗi 3 s nếu kẹt), `ST_PREP_ZERO_GYRO` | — | `Gyro_Zero_ISR_Begin/Step` (~0,5 s, xe đứng yên), `Motion_SetOriginISR` |
+| Bắt đầu | `ST_RUN_DECIDE` gọi `MM_Mode_Start(run_mode)` | `Maze_StartContinue` / `Maze_StartSpeedRun` / `Maze_Init` | Gốc hướng = Bắc của bản đồ; `Motion_SetProfile` đặt hồ sơ |
+| Đang chạy | `Robot_MainExecute` (`SUPER_ACTIVE_RUN`) + `Robot_ISR_2ms_Update` (kèm `Trace_Log`) | `Maze_OnEnterDecide`, `Maze_SenseWalls_OnStraight` | xem mục 3–5 |
+| Chạm đích lúc dò | `ST_RUN_CHECKPOINT` → `MM_Save_Map(FLASH_SAVE_GOAL)` | `ACT_CHECKPOINT` → `ST_RUN_DECIDE` | xe đã phanh (`Motion_BrakeHold`) |
+| Xong | `ST_RUN_FINISH` → `MM_Save_Map(EXPLORED)`, `CMD_REQ_IDLE` | `Maze_SendMap` | `Motion_BrakeHold` |
+| MODE 2 tới đích | `ST_RUN_GOAL_BEEP` (`MM_Beep_Goal`) | `Maze_StartReturn` (`Uturn_Deg` quay 180° rồi về) | — |
+| Lỗi trong lượt | `ST_ERR_LOG_SAVE` → `Trace_Dump()`, `MM_Save_Map(ERROR)`, `ST_ERR_ALARM_BEEP` | `Maze_SendMap` | `Motion_BrakeHold`, in 64 bản ghi `#TRACE_BEGIN..END` |
 
-## 3. Vòng giải mê cung: `Maze_Step` và các trạng thái
+## 3. Điều phối giải mê cung dưới HSM (`robot_hsm.c` + `solving_maze.c`)
 
-`Maze_Step()` chỉ gọi đúng một hàm theo trạng thái hiện tại rồi trả trạng thái mới:
+Từ 30/11/2026, HSM điều khiển vòng chạy bằng các trạng thái `SUPER_ACTIVE_RUN`, còn `solving_maze.c` phản hồi qua hai hook
+chính (`Maze_OnEnterDecide` ở `ST_RUN_DECIDE` và `Maze_SenseWalls_OnStraight` ở `ST_STRAIGHT_*` / `ST_CURVE_*`):
 
 ```mermaid
 flowchart TD
-    STEP["Maze_Step"] --> SW{"maze_state"}
-    SW -->|"DECIDE_PATH"| DEC["State_DecidePath: xe đứng ở tâm ô"]
-    SW -->|"MOVE_STRAIGHT"| MOV["State_MoveStraight: đang chạy thẳng hoặc đang cua nối"]
-    SW -->|"TURN_LEFT, TURN_RIGHT, U_TURN"| TRN["State_Turn: quay tại chỗ 90 hoặc 180"]
-    SW -->|"ALIGN"| ALN["State_Align: căn tường trước trước khi quay đầu"]
-    SW -->|"CHECKPOINT, PAUSED, FINISHED, ERROR"| WAITS["Không làm gì: chờ Mode Manager"]
-    DEC -->|"đi thẳng"| STS["Straight_Start: Move_Straight_Begin n x 180, Straight_SetSlow"]
-    STS --> MOV
-    DEC -->|"rẽ hoặc quay đầu tại chỗ"| TTW["Turn_Toward"]
-    TTW -->|"quay đầu, trước mặt có tường"| ALN
-    TTW --> TRN
-    ALN -->|"Wall_Align_Poll xong, kể cả thất bại"| TRN
-    TRN -->|"Motion_Status DONE"| DEC
-    MOV -->|"dừng ở tâm ô: Straight_Finish"| DEC
-    MOV -->|"cua bị chặn / tường trước: Curve_Finish"| DEC
-    DEC -->|"tới ô đích khi dò map"| CKPT["CHECKPOINT"]
-    DEC -->|"xong giai đoạn cuối"| FINS["FINISHED"]
-    MOV -->|"FAIL: Motion_Failed, hoặc quá giờ"| ERRP["ERROR, riêng Motion_Failed lúc xe đang bị nhấc thì PAUSED"]
-    TRN -->|"FAIL, hoặc quá 4 s"| ERRP
+    DEC["ST_RUN_DECIDE: Maze_OnEnterDecide (Motion_SetProfile) -> Decide"] -->|"đi thẳng"| STS["Straight_Start / Straight_Send (trừ 10 mm nếu tường trước đã biết) -> ST_STRAIGHT_CRUISE"]
+    STS -->|"trong lúc chạy"| MOV["Maze_SenseWalls_OnStraight: đọc tường tại 91.5 mm, kéo dài/rút ngắn, CMD_REQ_CURVE"]
+    MOV -->|"nối cua (CHAIN_ACCEPTED)"| CRV["ST_CURVE_ENTRY -> ST_CURVE_ARC -> Motion_LoadChainExit -> ST_STRAIGHT_CRUISE"]
+    MOV -->|"dừng ở tâm ô / tường trước / cua bị chặn"| BRK["ST_STRAIGHT_BRAKE (tối đa 2.5 s) -> EVT_MOTION_DONE -> ST_RUN_DECIDE"]
+    DEC -->|"rẽ hoặc quay đầu tại chỗ"| TTW["Turn_Toward (Uturn_Deg chọn phía rộng hơn)"]
+    TTW -->|"chỉ khi MAZE_ALIGN_ON_FRONT_WALL!=0 (đã tắt 01/12)"| ALN["ST_ALIGN_FRONT_WALL -> ST_RUN_DECIDE -> Pivot_Start"]
+    TTW -->|"quay 90 / 180 độ"| TRN["ST_PIVOT_TURN_90 / ST_PIVOT_UTURN_180"]
+    TRN -->|"U-turn xong + có tường sau + MAZE_BACK_ALIGN_ON_UTURN=1"| BALN["ST_ALIGN_BACK_PUSH -> ZERO -> FWD"]
+    BALN --> DEC
+    TRN -->|"không back-align / rẽ 90"| DEC
+    DEC -->|"tới ô đích khi dò map"| CKPT["ST_RUN_CHECKPOINT"]
+    DEC -->|"xong giai đoạn cuối"| FINS["ST_RUN_FINISH / ST_RUN_GOAL_BEEP"]
+    STS -->|"lệch hướng / quá giờ / BRAKE quá 2.5 s"| ERRP["ST_ERR_LOG_SAVE (FAULT_MOTION_ABORT / TIMEOUT + Trace_Dump)"]
+    STS -->|"bị nhấc / va chạm / trượt bánh"| PAUS["ST_PAUSE_SAVE"]
 ```
 
-| Trạng thái | Hàm xử lý | Gọi xuống `pid.c` (qua `HW_*`) | Xong thì sang |
+| Trạng thái / Pha (`HSM` / `maze_report`) | Hàm xử lý chính | Điều khiển ở `pid.c` (`MOTION_HSM`) | Xong thì sang |
 | :--- | :--- | :--- | :--- |
-| `DECIDE_PATH` | `State_DecidePath`: đọc tường ô hiện tại, `Phase_Advance` nếu tới đích giai đoạn, `Flood_Fill`, `Plan_BestDir` | `IR_*_Filt` (đọc tường), `Motor_Stop` (khi chạm đích), `Motor_SetSpeed(0,0)` (khi xong) | `MOVE_STRAIGHT` / `TURN_*` / `ALIGN` / `CHECKPOINT` / `FINISHED` / `ERROR` |
-| `MOVE_STRAIGHT` | `State_MoveStraight` (mục 4) | `Move_Straight_Traveled`, `Motion_Status`, `Move_Straight_SetTarget`, `Move_Straight_SetSlowPoint`, `Move_Straight_ChainTurn`, `Motion_CurveExits` | `DECIDE_PATH` (đã dừng) hoặc ở lại (đang chạy, kể cả sau cua) |
-| `TURN_LEFT` / `TURN_RIGHT` / `U_TURN` | `State_Turn(±90 / 180)` | `Turn_Angle_Begin` (lần đầu), `Motion_Status` (các lần sau) | `DECIDE_PATH` |
-| `ALIGN` | `State_Align` | `Wall_Align_Begin`, `Wall_Align_Poll` | trạng thái quay đã chọn (`align_next`) |
-| `CHECKPOINT` | — (chờ `Maze_CheckpointDone`) | — | `DECIDE_PATH` |
-| `PAUSED` | — (chờ `Maze_Resume`) | — | `DECIDE_PATH` |
+| `ST_RUN_DECIDE` (`DECIDE_PATH`) | `Maze_OnEnterDecide`: gọi `Motion_SetProfile` (`RUN` / `SEARCH`), chốt lệnh vừa rồi, đọc 3 hướng (`<= 80 mm` / `700`), `Phase_Advance`, `Flood_Fill`, `Plan_BestDir` | `Motion_BrakeHold` (xe đứng yên), đọc `IR_*_MM`, `IR_*_Filt` | `ST_STRAIGHT_CRUISE` / `ST_PIVOT_*` / `ST_ALIGN_*` / `CHECKPOINT` / `GOAL_BEEP` / `FINISH` / `ERR` |
+| `ST_STRAIGHT_*` (`MOVE_STRAIGHT`) | `Maze_SenseWalls_OnStraight` (mục 4) | `Motion_LoadStraight`, `Motion_UpdateStraight`, `Motion_LoadBrake` (sửa rung + timeout 2,5 s), `Stop_Profile`, `Wall_FrameUpdate`, `Motion_ChainCurve`, `Wall_Avoid` (mm) | `ST_CURVE_*` / `ST_STRAIGHT_BRAKE` → `ST_RUN_DECIDE` |
+| `ST_CURVE_*` | `Curve_Update` (TIM9), `Maze_SenseWalls_OnStraight` (chờ ra cung) | `Motion_LoadCurve` hoặc `Motion_ChainCurve`, `Motion_LoadChainExit`, bảng cung theo hồ sơ | `ST_STRAIGHT_CRUISE` (nối cua) hoặc `ST_RUN_DECIDE` |
+| `ST_PIVOT_TURN_90` / `UTURN_180` (`TURN_*`) | `Pivot_Start` (`Uturn_Deg` chọn phía rộng) → TIM9 quay tại chỗ | `Motion_LoadPivot`, theo dõi tối đa `HSM_PIVOT_TIMEOUT_TICKS` (4 s) | `ST_RUN_DECIDE` (hoặc tiếp `ST_ALIGN_BACK_*`) |
+| `ST_ALIGN_FRONT_WALL` (`ALIGN`, **đã tắt từ 01/12/2026**) | `MAZE_ALIGN_ON_FRONT_WALL = 0` và bỏ `FEAT_FRONT_WALL_ALIGN`; nếu bật lại: `Turn_Toward` → `CMD_REQ_ALIGN_FRONT` | `Motion_LoadAlignFront`, timeout nhóm `ALIGN` = 6 s | `ST_RUN_DECIDE` → `Pivot_Start(180)` |
+| `ST_ALIGN_BACK_*` (`BACK_ALIGN`, `MAZE_BACK_ALIGN_ON_UTURN = 1`) | `Maze_OnEnterDecide` (tự bật sau U-turn nếu có tường sau) | `Motion_LoadAlignBack`, `Motion_AlignBackSnap` (lệch `≥ 1,5°`), `Motion_AlignBackZeroDone`, `Motion_LoadAlignBackFwd` | `ST_RUN_DECIDE` (quá giờ 6 s → `MRES_FAILED`, không phải lỗi cứng) |
+| `ST_RUN_CHECKPOINT` / `ST_PAUSE_*` | `MM_Save_Map` / `Maze_OnPauseRecordPose`, `Maze_OnResume` | `Motion_BrakeHold`, `Motion_SetOriginISR` lúc chạy tiếp | `ST_RUN_DECIDE` |
 
-Quy tắc chọn hướng trong `State_DecidePath` (sau khi đọc tường, xe đứng yên ở tâm ô):
+Quy tắc chọn hướng trong `Decide` (sau khi đọc tường, xe đứng yên ở tâm ô):
 - `Plan_BestDir` = hướng đang nhìn → `Straight_Start(Plan_StraightCells(...))`: **một lệnh** đi hết mọi ô thẳng phía trước.
 - `Plan_BestDir` = trái / phải / sau → `Turn_Toward(d)` → quay tại chỗ. Lúc chạy bình thường chỉ gặp **quay đầu** (ngõ cụt,
   hoặc flood fill thấy quay lại ngắn hơn); quay 90° tại chỗ chỉ còn khi xe đã đứng ở ô góc (sau khi chạm đích, cua bị
-  chặn, lỡ nối cua, sau tạm dừng).
-- Không có hướng nào → `ERROR` ("không còn đường").
+  chặn, lỡ nối cua `CHAIN_REFUSED`, sau tạm dừng).
+- Không có hướng nào → `Robot_RequestError(ERR_NO_PATH)` ("không còn đường").
 
 ## 4. Trong một đoạn thẳng: việc xảy ra ở từng ô
 
-Ví dụ: xe đứng ở tâm ô 0, `Straight_Start(3)` ra lệnh đi 540 mm. s = quãng đã đi tính từ tâm ô 0.
+Ví dụ: xe đứng ở tâm ô 0, `Straight_Start(3)` ra lệnh đi 540 mm. s = quãng đã đi tính từ tâm ô 0. Điểm đọc ô k đặt tại
+`k × 180 − 91,5 mm` (`SIDE_EYE_LOOK_MM = 91,5 mm`, cập nhật 30/11/2026):
 
 ```
-s (mm):   0          90         180        270        360        450        540
+s (mm):   0         88,5       180       268,5      360       448,5      540
           |----------|----------|----------|----------|----------|----------|
-       tâm ô 0   ĐỌC ô 1     tâm ô 1   ĐỌC ô 2     tâm ô 2   ĐỌC ô 3     tâm ô 3
-                 (biên 0|1)            (biên 1|2)            (biên 2|3)
+       tâm ô 0    ĐỌC ô 1    tâm ô 1    ĐỌC ô 2    tâm ô 2    ĐỌC ô 3    tâm ô 3
 ```
 
-Mỗi lần `State_MoveStraight` được gọi:
+Mỗi lần `Maze_SenseWalls_OnStraight()` được gọi (ở `ST_STRAIGHT_*` / `ST_CURVE_*`):
 
 ```mermaid
 flowchart TD
-    A0{"st_curving: đang cua nối?"} -->|"có"| A1{"Motion_CurveExits đổi?"}
+    A0{"st_curving: đang cua nối?"} -->|"có"| A1{"HW_CurveExits đổi?"}
     A1 -->|"có: vừa ra khỏi cung"| A2["Straight_FromCorner: đoạn thẳng mới từ ô góc, Flood_Fill, Straight_SetSlow"]
-    A1 -->|"không, Motion_Status khác RUNNING"| A3["Curve_Finish: chặn / tường trước / hỏng"]
-    A1 -->|"không, vẫn chạy"| A4["Chờ, cua quá 4 s thì ERROR"]
-    A0 -->|"không"| B1{"Move_Straight_Traveled >= k x 180 - 90?"}
+    A1 -->|"không, chain_status == CHAIN_REFUSED"| A3["HSM đã đặt đích = tâm ô góc; gỡ st_curving"]
+    A1 -->|"không, đang cua"| A4["Thoát, chờ ra cung hoặc ST_RUN_DECIDE"]
+    A0 -->|"không"| B1{"HW_Traveled >= (k + 1) x 180 - 91.5?"}
     A2 --> B1
+    A3 --> B1
     B1 -->|"có"| B2["Straight_SenseCell k: đọc vách trái, phải và tường trước của ô k, chỉ ghi cạnh chưa biết"]
     B2 --> B3["Straight_Replan k: Flood_Fill, Plan_BestDir tại ô k"]
-    B3 -->|"vẫn đi thẳng"| B4["want = k + Plan_StraightCells: Move_Straight_SetTarget nếu khác"]
-    B3 -->|"rẽ trái / phải"| B5["Straight_ChainTurn: Move_Straight_ChainTurn"]
-    B5 -->|"nhận"| B6["st_curving = true: ngắt tự cua rồi đi thẳng tiếp"]
-    B5 -->|"từ chối: không kịp hãm"| B7["want = k: Move_Straight_SetTarget k x 180, dừng ở tâm ô k"]
+    B3 -->|"vẫn đi thẳng"| B4["want = k + Plan_StraightCells"]
+    B3 -->|"rẽ trái / phải"| B5["Straight_ChainTurn -> HW_ChainCurve (CMD_REQ_CURVE)"]
+    B5 -->|"HSM: CHAIN_ACCEPTED"| B6["st_curving = true: ST_CURVE_ENTRY -> ST_CURVE_ARC -> Motion_LoadChainExit"]
+    B5 -->|"HSM: CHAIN_REFUSED / không kịp hãm"| B7["want = k: dừng ở tâm ô k, rồi quay tại chỗ"]
     B3 -->|"quay đầu / tới đích"| B7
-    B4 --> B8["Straight_SetSlow: Move_Straight_SetSlowPoint tới tốc độ vào cua ở ô có thể phải rẽ"]
+    B4 --> B8["Straight_SetSlow -> HW_Straight (cập nhật Motion_UpdateStraight)"]
     B7 --> B8
     B8 --> B1
-    B1 -->|"chưa"| C1{"Motion_Status"}
-    C1 -->|"DONE / WALL / FAIL"| C2["Straight_Finish: làm tròn ô, WALL thì ghi tường trước, FAIL thì Motion_Failed, còn lại sang DECIDE_PATH"]
-    C1 -->|"RUNNING"| C3["Chờ, quá giờ đoạn thẳng thì ERROR"]
+    B1 -->|"chưa"| C1["Ngắt TIM9 tiếp tục Motion_Update + Wall_Avoid tới khi có EVT_* -> ST_RUN_DECIDE"]
 ```
+
+Ghi chú tốc độ và hồ sơ tốc độ (`01/12/2026`):
+- Dò map & quay về (`MAZE_SEARCH_SPEED_MMS` = `MAZE_RETURN_SPEED_MMS` = **800 mm/s**) dùng hồ sơ `MPROF_SEARCH` (hãm **3000 mm/s²**, vào cua **480 / 396 mm/s**). Từ điểm đọc `91,5 mm` hãm dừng kịp tới `√(2 × 3000 × 91,5) ≈ 741 mm/s`.
+- Chạy nhanh (`MAZE_RUN_SPEED_MMS` = **2000 mm/s**) dùng hồ sơ `MPROF_RUN` (hãm **3500 mm/s²**, vào cua **518 / 428 mm/s**): từ 2000 về `518 mm/s` cần ~**533 mm** (~3 ô, mô hình `prof.py`), nên `Straight_SetSlow` gài điểm hãm từ ~3 ô trước ô rẽ đã biết (đoạn thẳng chỉ đạt 2000 mm/s khi dài ≥ ~6–7 ô).
+- Khi dừng hẳn ở đích đoạn có tường trước đã biết, `Straight_Send()` trừ bớt `MAZE_STOP_SHORT_MM` (**10 mm**) và `Stop_Profile()` hãm 2 bậc tới `MP_STOP_TAIL_MMS` (**200 mm/s** ở ~20 mm cuối với `1000 mm/s²`).
+- Kết quả **mô phỏng `hsmsim`** trên 13 mê cung (chưa chạy xe thật; chế độ dò + chạy nhanh + quay về): với đầy đủ bộ sửa đổi ngày 01/12/2026 (tắt căn tường trước + `Wall_FrameUpdate` + hãm 2 bậc + dừng sớm + quay đầu phía rộng + bảng IRFR ×0,9 / 1,0 / 1,1) đạt **39/39 lượt hoàn thành, 0 lỗi, 0 va chạm ngoài cú ép tường sau**; so với cấu hình cũ, tổng thời gian chạy nhanh giảm **337 → 235 s (−30 %)**, quay về giảm **486 → 329 s (−32 %)**, dò map nhanh hơn ~25 % (đỉnh tốc độ trong mô phỏng: 814 mm/s khi dò, 1272–1638 mm/s khi chạy nhanh).
 
 Các mốc trên đường đi của một cua nối tiếp (ô góc = ô k, tính từ tâm ô k):
 
 | Vị trí trục bánh | Sự kiện | Hàm |
 | :--- | :--- | :--- |
-| Trước điểm đọc | Xe hãm về tốc độ vào cua ~335 mm/s nếu ô k có thể phải rẽ | `Move_Straight_SetSlowPoint` (đặt từ lần tính lại trước) |
-| −90 mm (biên ô) | Đọc tường ô k, tính lại, quyết định rẽ. Nối cua bị từ chối nếu còn < 2 mm tới đầu cung hoặc xe quá nhanh để hãm về tốc độ vào cua | `Straight_SenseCell`, `Straight_Replan`, `Move_Straight_ChainTurn` |
-| Chu kỳ 2 ms kế tiếp (trước đầu cung ≤ 8,2 mm) | Ngắt kiểm tra mắt bên phía rẽ còn trống (khi `wall_guard` bật); có tường thì hủy cua, dừng ở tâm ô k | `Curve_Update` pha A (trong ngắt) |
-| −81,8 → +81,8 mm (dọc đường cong 140 mm) | Cung 90°: vận tốc theo bảng, 335 → 243 ở giữa → 335 | `Curve_Update` pha B, `Curve_ArcSpeed` |
-| +81,8 mm trên hướng mới | Hết cung: ngắt tự chuyển sang đi thẳng, gốc quãng đường = tâm ô góc, giữ tốc độ cuối cung tới khi luồng chính đặt điểm hãm mới | `Curve_ChainExit`, `Motion_CurveExits` tăng |
-| Lần `Maze_Step` sau đó | Bộ giải nhận đoạn mới | `Straight_FromCorner` |
-| +90 mm | Đọc ô đầu tiên sau cua | `Straight_SenseCell`, `Straight_Replan` |
+| Trước điểm đọc | Xe hãm theo `MP->decel_mms2` về tốc độ vào cua (SEARCH **480**, RUN **518**, BASE **334,6 mm/s**) nếu ô k có thể phải rẽ | `Straight_SetSlow` → `Motion_LoadStraight` / `Motion_UpdateStraight` |
+| −91,5 mm (`SIDE_EYE_LOOK_MM`) | Đọc tường ô k (bên `<= 80 mm`, trước `> 400`), tính lại, quyết định rẽ. Nối cua bị từ chối (`CHAIN_REFUSED`) nếu còn < 2 mm tới đầu cung hoặc xe quá nhanh để hãm theo `MP->decel_mms2` về tốc độ vào cua | `Straight_SenseCell`, `Straight_Replan`, `HW_ChainCurve` → `Motion_ChainCurve` |
+| Chu kỳ 2 ms kế tiếp (còn ~9,7 mm trước đầu cung) | Ngắt kiểm tra mắt bên phía rẽ còn trống (`IR_L_MM/R_MM > 80 mm` khi `wall_guard` bật); có tường thì phát `EVT_CURVE_BLOCKED`, hãm tới tâm ô k | `Curve_Update` pha A (`ST_CURVE_ENTRY`), `Motion_LoadBrakeFromCurve` |
+| −81,8 → +81,8 mm (dọc đường cong 140 mm) | Cung 90°: vận tốc theo bảng hồ sơ (`SEARCH` 480→396→480, `RUN` 518→428→518, `BASE` 335→243→335) | `Curve_Update` pha B (`ST_CURVE_ARC`), `Curve_ArcSpeed` |
+| +81,8 mm trên hướng mới | Hết cung: `EVT_PHASE_DONE` kích `Motion_LoadChainExit()` trong ngắt, chuyển sang `ST_STRAIGHT_CRUISE`, gốc quãng đường = tâm ô góc, giữ tốc độ cuối cung | `Motion_LoadChainExit`, `Curve_ChainExit`, `cv_exits` tăng |
+| Lần `Robot_MainExecute` sau đó | Bộ giải nhận đoạn mới | `Straight_FromCorner` (khi `HW_CurveExits()` đổi) |
+| +88,5 mm (`180 − 91,5`) | Đọc ô đầu tiên sau cua (chỉ cách điểm ra cung ~6,7 mm) | `Straight_SenseCell`, `Straight_Replan` |
 
 ## 5. Bảng tra: tình huống → hàm được gọi
 
 | Tình huống | Hàm được gọi | Ghi chú |
 | :--- | :--- | :--- |
-| Xe đứng ở tâm ô, đường tốt nhất là đi thẳng | `Straight_Start` → `Move_Straight_Begin(n × 180, tốc độ giai đoạn)` | Gộp mọi ô thẳng thành một lệnh |
-| Đang chạy, trục bánh tới biên ô k | `Straight_SenseCell(k)` → `Straight_Replan(k)` | Đọc tường lúc chạy chỉ điền cạnh chưa biết |
-| Kế hoạch dài ra / ngắn lại | `Move_Straight_SetTarget(want × 180)` | Dài ra: chạy tiếp không giảm tốc; ngắn lại: hãm vừa kịp |
-| Phía trước có ô có thể phải rẽ | `Straight_SetSlow` → `Move_Straight_SetSlowPoint(j × 180 − 90, v_vào)` | Ô còn dưới 2 ô: giữ đều tốc độ vào cua |
-| Phải rẽ trái / phải ở ô k khi đang chạy | `Straight_ChainTurn` → `Move_Straight_ChainTurn` | Không dừng; ngắt tự cua rồi đi thẳng tiếp |
-| Nối cua bị từ chối (còn < 2 mm tới đầu cung / quá nhanh để hãm kịp) | `Move_Straight_SetTarget(k × 180)`, rồi `State_DecidePath` → `Turn_Toward` → `Turn_Angle_Begin(±90)` | Dừng ở tâm ô k rồi quay tại chỗ |
-| Vừa ra khỏi cung | `Straight_FromCorner` (khi `Motion_CurveExits` đổi) | Đoạn thẳng mới, xe vẫn chạy |
-| Mắt bên thấy tường phía rẽ ngay trước cung | `Curve_Finish` (`MOTION_STATUS_CURVE_BLOCKED`) | Dừng ở tâm ô góc, ghi tường không đè |
-| IR trước chặn xe giữa đường | `Straight_Finish` / `Curve_Finish` (`MOTION_STATUS_WALL`) | Ghi tường trước chắc chắn (đè) |
-| Đứng ở tâm ô, phải quay | `Turn_Toward` → `State_Turn` → `Turn_Angle_Begin` | Theo dõi bằng `Motion_Status`, tối đa 4 s |
-| Quay đầu, trước mặt có tường (trên bản đồ hoặc IR trước > 400) | `Turn_Toward` → `State_Align` (`Wall_Align_Begin` / `Poll`) → `State_Turn(180)` | `MAZE_ALIGN_MIN_INTERVAL_MS` = 0: lần nào cũng căn. Căn không được vẫn quay |
-| Tới ô đích khi đang dò | `State_DecidePath`: `Phase_Advance`, `Motor_Stop` → `CHECKPOINT` | Mode Manager `Save_Map` rồi `Maze_CheckpointDone` |
+| Xe đứng ở tâm ô (`ST_RUN_DECIDE`), chuẩn bị bước kế | `Maze_OnEnterDecide` → `Motion_SetProfile` (`RUN` / `SEARCH`) | Đặt hồ sơ hãm / ramp / cung trước khi tính điểm hãm |
+| Xe đứng ở tâm ô (`ST_RUN_DECIDE`), đi thẳng | `Straight_Start` → `Straight_Send` (trừ 10 mm nếu ô đích có tường trước đã biết) → `HW_Straight` → `Motion_LoadStraight` | Gộp mọi ô thẳng thành một lệnh |
+| Đang chạy thẳng, mỗi chu kỳ 2 ms | `Motion_PID_Step_2ms` → `Motion_Update` (`Stop_Profile` + `Wall_FrameUpdate` + `Wall_Avoid`) | `Wall_FrameUpdate` sửa `yaw_angle` dọc vách `≤ 70 mm`; `Wall_Avoid` dùng mm (`AVOID_RATE_HOLD_MS` 20 ms) ngoài `HEADING_MAX_DPS` |
+| Đang chạy, trục bánh tới điểm đọc ô k (`k × 180 − 91,5 mm`) | `Straight_SenseCell(k)` → `Straight_Replan(k)` | Đọc tường lúc chạy chỉ điền cạnh chưa biết (`≤ 80 mm`, trước `> 400`) |
+| Kế hoạch dài ra / ngắn lại | `Straight_Send` → `HW_Straight` → `Motion_UpdateStraight` | Dài ra: chạy tiếp không giảm tốc; ngắn lại: hãm vừa kịp |
+| Phía trước có ô có thể phải rẽ | `Straight_SetSlow` → `slow_dist_mm = j × 180 − 91,5`, `exit_speed_mms = v_vào` | Ô còn dưới 2 ô: giữ đều tốc độ vào cua theo hồ sơ |
+| Phải rẽ trái / phải ở ô k khi đang chạy | `Straight_ChainTurn` → `HW_ChainCurve` → `Motion_ChainCurve` | Không dừng; ngắt tự cua rồi `Motion_LoadChainExit` |
+| Nối cua bị từ chối (`CHAIN_REFUSED`) | `Robot_DecideNextState` đặt đích = tâm ô k, rồi `Turn_Toward` → `HW_Pivot` → `Motion_LoadPivot` | Dừng ở tâm ô k rồi quay tại chỗ |
+| Vừa ra khỏi cung | `Straight_FromCorner` (khi `HW_CurveExits()` đổi) | Đoạn thẳng mới, xe vẫn chạy |
+| Đứng im rung / dừng ở `ST_STRAIGHT_BRAKE` | `Motion_Update` (`STRAIGHT_BRAKE_HOLD_MMS` 50 mm/s, `straight_hit` + `MOVE_RETRY_MM` 10 mm) | Hết rung quanh 0; quá `HSM_BRAKE_TIMEOUT_TICKS` (2,5 s) → lỗi quá giờ |
+| Mắt bên thấy tường phía rẽ ngay trước cung | `EVT_CURVE_BLOCKED` → `Motion_LoadBrakeFromCurve` → `Straight_Done(MRES_CURVE_BLOCKED)` | Dừng ở tâm ô góc, ghi tường không đè |
+| IR trước chặn xe giữa đường (`≥ WALL_TARGET_IR` 3000) | `EVT_FRONT_WALL_STOP` → `Motion_LoadBrake(1)` → `Straight_Done(MRES_FRONT_WALL)` | Ghi tường trước chắc chắn (đè) |
+| Đứng ở tâm ô, phải quay / quay đầu | `Turn_Toward` → `Uturn_Deg` (`MAZE_UTURN_PICK_SIDE = 1`) → `HW_Pivot` → `Motion_LoadPivot` | Quay đầu về phía mép thân – vách rộng hơn; HSM giới hạn 4 s (`HSM_PIVOT_TIMEOUT_TICKS`) |
+| Căn tường trước khi quay đầu (**đã tắt 01/12/2026**) | `MAZE_ALIGN_ON_FRONT_WALL` = 0 và bỏ `FEAT_FRONT_WALL_ALIGN` (trước đây: `CMD_REQ_ALIGN_FRONT`) | Chỉ kích hoạt lại nếu đặt `MAZE_ALIGN_ON_FRONT_WALL` ≠ 0 |
+| Quay đầu xong ở ngõ cụt có tường sau (`MAZE_BACK_ALIGN_ON_UTURN = 1`) | `Maze_OnEnterDecide` → `CMD_REQ_ALIGN_BACK` (`ST_ALIGN_BACK_PUSH` → `ZERO` → `FWD`) | Lùi ép tường sau, `Motion_AlignBackSnap` (khi lệch `≥ 1,5°`), zero gyro, tiến về tâm ô; quá 6 s → `MRES_FAILED` |
+| Tới ô đích khi đang dò | `Decide`: `Phase_Advance`, `CMD_REQ_CHECKPOINT` | HSM `ST_RUN_CHECKPOINT` gọi `MM_Save_Map(GOAL)` |
 | Xong giai đoạn cuối ở (0,0) nhưng chưa nhìn Bắc | `Turn_Toward(DIR_N)` | Sẵn sàng cho lượt sau |
-| Bị nhấc / va chạm khi đang chạy | (ngắt) `Lift_Lock` → (luồng chính) `Enter_Paused` → `Maze_Pause` | Chạy tiếp: `Maze_Resume` sau 3 s đứng im |
-| Lệnh trả FAIL hoặc không bắt đầu được (quay / cua lệch quá 30°, động cơ bị khóa) | `Motion_Failed` → `MAZE_STATE_ERROR` → `Enter_Error` | Đang bị nhấc thì `PAUSED` thay vì `ERROR` |
-| Quá giờ: đoạn thẳng (3 s + 2 lần thời gian chạy), quay / cua (4 s) | `MAZE_STATE_ERROR` trực tiếp → `Enter_Error` | Không qua `Motion_Failed` |
+| Bị nhấc / va chạm / mất tải bánh khi đang chạy | `Lift_Lock` / `MM_EncSlip_ISR` → TIM9 `FAULT_*` → `ST_PAUSE_SAVE` → `Maze_OnPauseRecordPose` | Chạy tiếp: `Motion_SetOriginISR` + `Maze_OnResume` sau 3 s đứng im |
+| Lệch hướng > 30° khi quay / cua hoặc quá giờ (gồm `ST_STRAIGHT_BRAKE` 2,5 s) | `FAULT_MOTION_ABORT` / `FAULT_MOTION_TIMEOUT` → `ST_ERR_LOG_SAVE` | In lỗi, `Trace_Dump()` (`#TRACE_BEGIN..END`), lưu Flash `ERROR`, gửi bản đồ, 3 bíp |
 
 ## 6. Hàm KHÔNG dùng khi giải mê cung
 
-Các hàm dưới đây **chặn luồng chính** (chờ xe chạy xong, hoặc có `HAL_Delay`, hoặc in nhiều qua UART). Gọi chúng trong lúc
-xe đang chạy mê cung sẽ làm `Maze_Step` bị trễ, xe lỡ điểm đọc / lỡ nối cua. Chúng chỉ dành cho bài test và ví dụ trong
-`main`:
+Các hàm dưới đây **chặn luồng chính** (chờ xe chạy xong, hoặc có `HAL_Delay`, hoặc in nhiều qua UART). Trong bản build mặc
+định `APP_MAZE == 1` (`MOTION_HSM`), HSM dùng bộ API không chặn `Motion_Load*` / `Robot_SubmitMotionCmd` và các hàm blocking
+(`Move_Straight`, `Turn_Angle`, `Wall_Align`, `Back_Align`) đã bị khóa không cho chạy mê cung; còn các bài test cũ đã tắt bởi
+`APP_OLD_TESTS = 0` trong `app_config.h`:
 
-| Hàm | Vì sao không dùng | Bộ giải dùng thay bằng |
+| Hàm | Vì sao không dùng | Bộ giải / HSM dùng thay bằng |
 | :--- | :--- | :--- |
-| `Move_Straight` | Chờ tới khi xong, cuối đoạn còn tự `Wall_Align` | `Move_Straight_Begin` + `Motion_Status` |
-| `Turn_Angle`, `Turn_Left`, `Turn_Right` | Chờ tới khi xong; `Turn_Left(90)` / `Turn_Right(90)` còn là cua cong đứng riêng (đi 1 ô tới ô góc, cua, dừng ở tâm ô sau cua) | `Turn_Angle_Begin` + `Motion_Status` |
-| `Smooth_Turn_Begin`, `Smooth_Turn_Left_90`, `Smooth_Turn_Right_90`, `Smooth_Turn_Test` | Cua bắt đầu và kết thúc đứng yên | `Move_Straight_ChainTurn` (cua nối từ đoạn đang chạy) |
-| `Wall_Align` | Chờ tới khi căn xong | `Wall_Align_Begin` + `Wall_Align_Poll` |
-| `Motion_Begin`, `MPU6500_ZeroGyroZ` | Chờ đo lại gyro 0,5 s | `Motion_SetOrigin` + `MPU6500_ZeroGyroZ_Start` / `Poll` (ở `STATE_START`, xe đứng yên) |
-| `PID_Test`, `Rectangle_Test`, `Straight_Test`, `Gyro_Spin_Calibrate`, `MPU6500_Test` | Bài test riêng, có `HAL_Delay`, chờ máy tính | — |
+| `Move_Straight` | Chờ tới khi xong, cuối đoạn còn tự `Wall_Align` | `HW_Straight` → `Motion_LoadStraight` / `Motion_UpdateStraight` |
+| `Turn_Angle`, `Turn_Left`, `Turn_Right` | Chờ tới khi xong; `Turn_Left(90)` / `Turn_Right(90)` còn là cua cong đứng riêng | `HW_Pivot` → `Motion_LoadPivot` |
+| `Smooth_Turn_Begin`, `Smooth_Turn_Left_90`, `Smooth_Turn_Right_90`, `Smooth_Turn_Test` | Cua bắt đầu và kết thúc đứng yên (`Smooth_Turn_Test` đã bọc `#if APP_OLD_TESTS`) | `HW_ChainCurve` → `Motion_ChainCurve` (cua nối từ đoạn đang chạy) |
+| `Wall_Align`, `Wall_Align_Begin`, `Back_Align`, `Back_Align_Begin` | Hàm test / API blocking (hoặc polling ngoài HSM khi `APP_MAZE == 0`) | `CMD_REQ_ALIGN_FRONT` / `CMD_REQ_ALIGN_BACK` (`Motion_LoadAlignFront` / `Motion_LoadAlignBack`) |
+| `Motion_Begin`, `MPU6500_ZeroGyroZ` | Chờ đo lại gyro 0,5 s | `Motion_SetOriginISR` + `Gyro_Zero_ISR_Begin` / `Gyro_Zero_ISR_Step` (không chặn trong ngắt) |
+| `PID_Test`, `Rectangle_Test`, `Straight_Test`, `Curve_Test`, `Back_Align_Test`, `Gyro_Wall_Test`, `Gyro_Spin_Calibrate`, `Motor_Char_Sequence`, `MPU6500_Test` | Bài test riêng (`APP_MAZE == 0` hoặc `APP_OLD_TESTS`), có `HAL_Delay` / chờ cổng | — |
 | `print_LED`, `print_mpu6500`, `print_collision`, `print_SpeedPID`, `Maze_PrintMap`, `Collision_LogPrint` | In qua UART 9600 baud: 60–100 ms mỗi dòng | Chỉ gọi khi xe đứng yên |
 
-Ngược lại, vài hàm chặn **được** Mode Manager dùng nhưng chỉ khi xe đã dừng: `UART_Print` (thông báo), `Save_Map`
-(`Flash_SaveMap`: vài ms, xóa sector khi đầy 1–2 s), `Maze_SendMap` (~1 s).
+Ngược lại, vài hàm chặn **được** HSM dùng nhưng chỉ ở trạng thái tĩnh khi xe đã phanh: `UART_Print` / `MM_Print` (thông báo),
+`MM_Save_Map` (`Flash_SaveMap`: vài ms, xóa sector khi đầy 1–2 s), `Maze_SendMap` (~1 s), `MPU6500_Setup` (`ST_BOOT_IMU_CALIB`).
 
 ## 7. An toàn trong lúc chạy
 
 ```mermaid
 flowchart TD
-    S1["Callback I2C: Lift_Update hoặc Collision_Update phát hiện"] --> S2["Lift_Lock: robot_lifted = 1, LED PB15 tắt, Motion_OnLifted: hủy lệnh, Motor_Stop"]
-    S2 --> S3["Bộ giải: lệnh đang chạy trả FAIL, Motion_Failed thấy bị nhấc thì PAUSED"]
-    S2 --> S4["ModeManager_Update vòng sau: đang chạy mà robot_lifted, gọi Enter_Paused"]
-    S4 --> S5["Maze_Pause chốt ô, in TAM DUNG và ô cần đặt lại, va chạm thì in VA CHAM, Collision_Clear, Save_Map LIFTED"]
-    S5 --> S6{"Đứng im liên tục 3 s: IR, bánh, rung, gyro không đổi, và robot_lifted = 0?"}
-    S6 -->|"chưa"| S6
-    S6 -->|"rồi"| S7["STATE_RESUME: Maze_Resume, in CHAY TIEP, DECIDE_PATH đọc lại tường, tính lại đường"]
+    S1["Callback I2C: Lift_Update (lệch nghiêng/vz khi lift_gate_t<=0, hoặc lật) hoặc Collision_Update (nếu FEAT_COLLISION_DETECT=1)"] --> S2["Lift_Lock: chỉ set robot_lifted = 1, imu_state, tắt LED PB15"]
+    S2 --> S3["HSM TIM9 bước 1 (+ MM_EncSlip_ISR): bật FAULT_LIFTED / CRASHED / ENC_SLIP"]
+    S3 --> S4["Robot_DecideNextState: từ SUPER_ACTIVE_RUN -> ST_PAUSE_SAVE (trừ ST_ALIGN_BACK_PUSH chỉ xét FAULT_LIFTED), bước 3 Motion_BrakeHold"]
+    S4 --> S5["Main ST_PAUSE_SAVE: Maze_OnPauseRecordPose chốt ô, in TAM DUNG (+ VA CHAM), MM_Save_Map LIFTED"]
+    S5 --> S6["ST_PAUSE_WAIT_FLAT -> ST_PAUSE_HOLD_3S: đứng im 3 s (MM_Still_Holding_ISR) và hết nhấc"]
+    S6 -->|"EVT_STILL_3S_DONE"| S7["ST_PAUSE_RESUMING: Motion_SetOriginISR, Maze_OnResume, in CHAY TIEP -> ST_RUN_DECIDE"]
 ```
 
 - Người dùng phải đặt xe lại đúng ô và hướng đã in; code không tự kiểm tra vị trí sau khi đặt lại.
 - Đi thẳng **không** còn bị hủy vì lệch hướng > 30°. Đi thẳng chỉ dừng vì: tới đích đoạn, IR trước chặn,
-  quá giờ đoạn thẳng, bị nhấc hoặc va chạm. Quay tại chỗ và cua vẫn hủy khi lệch quá `MOTION_ABORT_DEG` (30°).
-- Ngưỡng va chạm (`COLLISION_*`) chưa hiệu chỉnh trên xe; xem [hardware-integration.md](hardware-integration.md).
+  quá giờ đoạn thẳng, bị nhấc, mất tải bánh hoặc va chạm (khi bật). Quay tại chỗ và cua vẫn hủy khi lệch quá `MOTION_ABORT_DEG` (30°).
+- Ngưỡng va chạm (`COLLISION_*`) chưa hiệu chỉnh trên xe nên `FEAT_COLLISION_DETECT` mặc định **TẮT** trong `FEAT_DEFAULT`
+  (từ 30/11/2026); xem [hardware-integration.md](hardware-integration.md).
