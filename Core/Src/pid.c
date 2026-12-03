@@ -167,6 +167,9 @@ uint8_t wall_center = 1;
 volatile float wall_ctr_l_mm = SIDE_WALL_EDGE_MM;   // Mốc giữa ô theo LED (pid.h LEDCAL_*): MODE 3 đo, MODE 1 / 2 nạp Flash
 volatile float wall_ctr_r_mm = SIDE_WALL_EDGE_MM;
 static float wall_center_e = 0.0f;               // Lệch ngang tương đối đã lọc (dương = lệch trái, xem WALL_CENTER_)
+volatile uint8_t wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;   // 1: đang đi giữa ô (MPU+Encoder), 0: IR đang kéo về giữa
+volatile uint8_t test_override_isr = 0U;         // 1: bài test độc lập tạm mượn ngắt TIM9 (chạy được cả khi APP_MAZE = 1)
+static void WallScan_Log_ISR(void);
 uint8_t wall_frame_enable = MOTION_HSM;          // Sửa hệ hướng theo vách bên (pid.h WALL_FRAME_*): chỉ bản mê cung
 volatile uint16_t wall_frame_fixes = 0U;
 volatile float wall_frame_last_deg = 0.0f;
@@ -504,22 +507,22 @@ static void Motor_Sensors_Update(int16_t delta_left, int16_t delta_right)
 
     // 1c. Lọc nhiễu IR (vòng ngoài dùng để dừng trước tường / tránh tường bên / căn tường)
     IR_Tick();
+    WallScan_Log_ISR();
 }
 static void Motor_Control_Step(void);
-// Bản test (APP_MAZE 0): ngắt TIM9 -> Motor_Speed_Tick -> đây (cảm biến + điều khiển như trước)
+// Bản test (APP_MAZE 0 hoặc test_override_isr = 1): ngắt TIM9 -> Motor_Speed_Tick -> đây (cảm biến + điều khiển)
 void Motor_Speed_Control(int16_t delta_left, int16_t delta_right)
 {
     Motor_Sensors_Update(delta_left, delta_right);
-#if !MOTION_HSM
-    // 1d. Lưới an toàn nhấc xe ở ngắt TIM9 (callback I2C chỉ bật cờ robot_lifted, không gọi sang pid.c nữa):
-    //     bị nhấc mà còn lệnh chạy -> hủy, phanh; vừa đặt xuống (cờ về 0) -> hướng + vị trí lúc đặt làm gốc
+#if MOTION_HSM
+    if (test_override_isr != 0U)
+#endif
     {
         static uint8_t lifted_prev = 0;
         if (robot_lifted && (motor_pid_enable || motion_mode != MOTION_IDLE)) Motion_OnLifted();
         if (lifted_prev && !robot_lifted) Motion_OnPlaced();
         lifted_prev = robot_lifted;
     }
-#endif
     Motor_Control_Step();
 }
 // 2-6. ĐIỀU KHIỂN: vòng ngoài (theo motion_mode) + ramp + PID vận tốc + PWM. HSM: bước 3 của ngắt TIM9
@@ -715,17 +718,19 @@ static float Stop_Profile(float remaining, float v_max)
 static void Motion_Finish(MotionResult r, uint32_t evt, uint8_t mres)
 {
 #if MOTION_HSM
-    motion_result = r;
-    if (!mech_done) {
-        mech_done = 1;
-        Robot_MotionReport(evt, mres);
+    if (test_override_isr == 0U) {
+        motion_result = r;
+        if (!mech_done) {
+            mech_done = 1;
+            Robot_MotionReport(evt, mres);
+        }
+        return;
     }
-#else
+#endif
     (void)evt;
     (void)mres;
     motion_mode   = MOTION_IDLE;
     motion_result = r;
-#endif
 }
 #if MOTION_HSM
 #define MFIN(r, evt, mres)    Motion_Finish((r), (evt), (mres))
@@ -852,17 +857,39 @@ void Wall_CenterRef_Default(void)
 static float Wall_CenterOffset(float v, float front)
 {
     const float dl = IR_L_MM(), dr = IR_R_MM();          // Mép thân - vách trái / phải (mm, bảng mắt bên)
-    uint8_t has_l = dl <= WALL_SIDE_PRESENT_MM;
-    uint8_t has_r = dr <= WALL_SIDE_PRESENT_MM;
+    const uint8_t has_l = dl <= WALL_SIDE_PRESENT_MM;
+    const uint8_t has_r = dr <= WALL_SIDE_PRESENT_MM;
     if (front > WALL_CENTER_FRONT_IR || (!has_l && !has_r)) {
         wall_center_e = 0.0f;
+        wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
         return 0.0f;
     }
-    float el = has_l ? (wall_ctr_l_mm - dl) / SIDE_EYE_WALL_MM : 0.0f;       // Lệch trái theo tường trái (mốc LED)
-    float er = has_r ? (dr - wall_ctr_r_mm) / SIDE_EYE_WALL_MM : 0.0f;       // Lệch trái theo tường phải
-    float e  = (has_l && has_r) ? 0.5f * (el + er) : el + er;
+    // Độ lệch ngang so với mốc MODE 3 (mm, dương = lệch TRÁI, âm = lệch PHẢI)
+    const float err_l_mm = has_l ? (wall_ctr_l_mm - dl) : 0.0f;
+    const float err_r_mm = has_r ? (dr - wall_ctr_r_mm) : 0.0f;
+    const float err_mm   = (has_l && has_r) ? (0.5f * (err_l_mm + err_r_mm)) : (err_l_mm + err_r_mm);
+
+    // Chạy chính bằng MPU6500 + Encoder; chỉ can thiệp IR khi lệch trái hoặc phải > 10 mm so với mốc MODE 3,
+    // kéo mượt về trong +-WALL_CENTER_RETURN_MM (3 mm) rồi trả cờ WALL_CENTER_STATE_IN_CENTER = 1
+    const uint8_t trig_l = has_l && (fabsf(err_l_mm) > WALL_CENTER_DEADBAND_MM);
+    const uint8_t trig_r = has_r && (fabsf(err_r_mm) > WALL_CENTER_DEADBAND_MM);
+    if (wall_center_in_cell == WALL_CENTER_STATE_IN_CENTER) {
+        if (trig_l || trig_r) {
+            wall_center_in_cell = WALL_CENTER_STATE_CORRECT;
+        } else {
+            wall_center_e = 0.0f;
+            return 0.0f;
+        }
+    } else {
+        if (fabsf(err_mm) <= WALL_CENTER_RETURN_MM) {
+            wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
+            wall_center_e = 0.0f;
+            return 0.0f;
+        }
+    }
+    const float e = err_mm / SIDE_EYE_WALL_MM;
     wall_center_e += (CONTROL_DT / (WALL_CENTER_TAU_S + CONTROL_DT)) * (e - wall_center_e);
-    float k_v = fminf(v / WALL_CENTER_FULL_MMS, 1.0f);   // Chậm thì lái ít (đứng yên: 0)
+    const float k_v = fminf(v / WALL_CENTER_FULL_MMS, 1.0f);   // Chậm thì lái ít (đứng yên: 0)
     return Clamp(-WALL_CENTER_KP * wall_center_e, WALL_CENTER_MAX_DEG) * k_v;
 }
 // ===== ĐỨNG GIỮ HƯỚNG + TƯỜNG TRƯỚC (MOTION_HOLD, chạy trong ngắt TIM9 mỗi 2ms) =====
@@ -1520,7 +1547,7 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
         float c = 0.0f;
         lat_deg = Clamp(-CURVE_LAT_KP_DEG_PER_MM * cv_elat, CURVE_LAT_MAX_DEG);
         if (cv_phase == CV_EXIT && s - cv_s_arc1 > CURVE_EXIT_BLEND_MM && wall_center && v > 0.0f) c = Wall_CenterOffset(v, front);
-        else wall_center_e = 0.0f;
+        else { wall_center_e = 0.0f; wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER; }
         if (c != 0.0f) lat_deg = c;
     }
 
@@ -1742,10 +1769,11 @@ static void Motion_Update(void)
     if (motion_mode == MOTION_IDLE) {
         mo_settle_ticks = 0;
         wall_center_e = 0.0f;
+        wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
         return;
     }
 #if MOTION_HSM
-    if (mech_done) {                                      // Đã báo xong: đứng yên chờ bộ phân xử đổi trạng thái (<= 2 ms)
+    if ((test_override_isr == 0U) && mech_done) {         // Đã báo xong: đứng yên chờ bộ phân xử đổi trạng thái (<= 2 ms)
         target_speed_left = target_speed_right = 0.0f;
         return;
     }
@@ -1790,16 +1818,18 @@ static void Motion_Update(void)
         float remaining = move_target_mm - traveled;
         arrived = fabsf(remaining) < MOVE_TOL_MM;
 #if MOTION_HSM
-        if (straight_brake) {                             // ST_STRAIGHT_BRAKE "dừng ngay" (tường trước): tiến 0, giữ hướng
-            arrived = 1;                                  // ... chỉ khi còn chạy; chậm rồi thì phanh hẳn (pid.h)
-            w_dps   = (fabsf(0.5f * (speed_left_mms + speed_right_mms)) > STRAIGHT_BRAKE_HOLD_MMS)
-                    ? Clamp(w_pd, HEADING_MAX_DPS) : 0.0f;
-        } else if (straight_in_brake) {                   // ST_STRAIGHT_BRAKE hãm tới đích: chốt "đã tới" có trễ (pid.h)
-            if (arrived) straight_hit = 1;
-            if (straight_hit) arrived = fabsf(remaining) < MOVE_RETRY_MM;
-        } else if (arrived && !straight_arrived_evt) {    // ST_STRAIGHT_CRUISE tới đích -> bộ phân xử sang BRAKE
-            straight_arrived_evt = 1;
-            MEVT(EVT_PHASE_DONE);
+        if (test_override_isr == 0U) {
+            if (straight_brake) {                         // ST_STRAIGHT_BRAKE "dừng ngay" (tường trước): tiến 0, giữ hướng
+                arrived = 1;                              // ... chỉ khi còn chạy; chậm rồi thì phanh hẳn (pid.h)
+                w_dps   = (fabsf(0.5f * (speed_left_mms + speed_right_mms)) > STRAIGHT_BRAKE_HOLD_MMS)
+                        ? Clamp(w_pd, HEADING_MAX_DPS) : 0.0f;
+            } else if (straight_in_brake) {               // ST_STRAIGHT_BRAKE hãm tới đích: chốt "đã tới" có trễ (pid.h)
+                if (arrived) straight_hit = 1;
+                if (straight_hit) arrived = fabsf(remaining) < MOVE_RETRY_MM;
+            } else if (arrived && !straight_arrived_evt) {// ST_STRAIGHT_CRUISE tới đích -> bộ phân xử sang BRAKE
+                straight_arrived_evt = 1;
+                MEVT(EVT_PHASE_DONE);
+            }
         }
 #endif
         if (!arrived) {
@@ -1831,6 +1861,7 @@ static void Motion_Update(void)
                 w_pd += HEADING_KP * c_deg;
             } else {
                 wall_center_e = 0.0f;
+                wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
             }
             w_dps = Clamp(w_pd, HEADING_MAX_DPS);
             // Né tường tức thời theo mắt bên: cộng NGOÀI giới hạn của PD giữ hướng
@@ -3806,6 +3837,178 @@ void Straight_Test(float dist_mm, float v_first_mms, float v_step_mms, uint8_t r
     }
     wall_center = wc_saved;
     St_Finish();
+}
+
+// ===== BÀI TEST QUÉT TƯỜNG 4 Ô TỪ SÁT TƯỜNG SAU (03/12/2026) =====
+// Ghi 16 byte / mẫu vào bộ đệm mượn từ Spin_BorrowBuffer (36 KB -> ~2250 mẫu = 4.5 s ở nhịp 2 ms, không tốn RAM tĩnh).
+typedef struct {
+    uint16_t t_flags;    // [14:0] thời điểm ms (0..32767 ms), [15] cờ wall_center_in_cell (1 = giữa ô, 0 = đang kéo)
+    int16_t  s_x10;      // Quãng đường đã đi tính từ vị trí xuất phát x 10 (0.1 mm)
+    int16_t  v_mms;      // Vận tốc thực trung bình 2 bánh (mm/s)
+    int16_t  yaw_x100;   // Góc hướng gyro so với lúc xuất phát x 100 (0.01 độ)
+    uint16_t ir_fl;      // Giá trị ADC gốc mắt trước-trái (adc_value[0])
+    uint16_t ir_l;       // Giá trị ADC gốc mắt trái       (adc_value[1])
+    uint16_t ir_r;       // Giá trị ADC gốc mắt phải       (adc_value[2])
+    uint16_t ir_fr;      // Giá trị ADC gốc mắt trước-phải (adc_value[3])
+} WallScanRec;
+
+static WallScanRec      *ws_rec_buf = NULL;
+static uint16_t          ws_rec_cap = 0U;
+static volatile uint16_t ws_rec_n   = 0U;
+static volatile uint8_t  ws_logging = 0U;
+static uint8_t           ws_decim   = 1U;
+static uint8_t           ws_div     = 0U;
+static uint32_t          ws_ticks   = 0U;
+static float             ws_s0      = 0.0f;
+static float             ws_h0      = 0.0f;
+
+static void WallScan_Log_ISR(void)
+{
+    if (ws_logging == 0U) return;
+    const uint32_t tk = ws_ticks++;
+    if (++ws_div < ws_decim) return;
+    ws_div = 0U;
+    if (ws_rec_n < ws_rec_cap) {
+        WallScanRec *p = &ws_rec_buf[ws_rec_n++];
+        const uint32_t ms = (tk * 2U <= 32767U) ? (tk * 2U) : 32767U;
+        const float s = Robot_Distance() - ws_s0;
+        const float v = 0.5f * (speed_left_mms + speed_right_mms);
+        const float y = Robot_Heading() - ws_h0;
+        p->t_flags  = (uint16_t)(ms | ((wall_center_in_cell != 0U) ? 0x8000U : 0U));
+        p->s_x10    = (int16_t)Clamp(rintf(s * 10.0f), 32767.0f);
+        p->v_mms    = (int16_t)Clamp(rintf(v), 32767.0f);
+        p->yaw_x100 = (int16_t)Clamp(rintf(y * 100.0f), 32767.0f);
+        p->ir_fl    = adc_value[0];
+        p->ir_l     = adc_value[1];
+        p->ir_r     = adc_value[2];
+        p->ir_fr    = adc_value[3];
+    }
+}
+
+void Wall_Scan_4Cells_Test(float speed_mms)
+{
+    char line[160];
+    uint32_t buf_bytes = 0U;
+    const float v_cmd = (speed_mms > 1.0f) ? speed_mms : WALL_SCAN_DEFAULT_MMS;
+
+    if (!imu_ready) {
+        (void)MPU6500_Setup();                            // Tự khởi tạo IMU nếu đang build với APP_MAZE = 1
+    }
+    if (!motor_hw_ok || !imu_ready) {
+        UART_Print("\r\n#WALL_SCAN_ERROR: dong co bi khoa hoac IMU chua san sang!\r\n");
+        HAL_Delay(1000U);
+        return;
+    }
+    ws_rec_buf = (WallScanRec *)Spin_BorrowBuffer(&buf_bytes);
+    ws_rec_cap = (ws_rec_buf != NULL) ? (uint16_t)(buf_bytes / (uint32_t)sizeof(WallScanRec)) : 0U;
+    if (ws_rec_cap == 0U) {
+        UART_Print("\r\n#WALL_SCAN_ERROR: khong muon duoc bo dem RAM!\r\n");
+        HAL_Delay(1000U);
+        return;
+    }
+
+    while (UART_TryRead() >= 0) {}                        // Xóa ký tự thừa trong bộ đệm nhận USART
+    snprintf(line, sizeof(line),
+             "\r\n=== WALL SCAN 4 CELLS (%.0f mm, v=%.0f mm/s) ===\r\n"
+             "Dat duoi xe ap sat tuong sau -> gui 1 ky tu USART (hoac che mat IR trai) de chay...\r\n",
+             (double)WALL_SCAN_TEST_DIST_MM, (double)v_cmd);
+    UART_Print(line);
+
+    // Chờ kích hoạt bằng 1 ký tự USART HOẶC che rồi bỏ tay khỏi mắt IR trái
+    {
+        uint8_t hand_seen = 0U;
+        uint32_t hand_t0 = 0U;
+        while (1) {
+            if (UART_TryRead() >= 0) break;
+            if (adc_value[1] > UI_IR_PRESS_RAW) {
+                if (!hand_seen) {
+                    hand_seen = 1U;
+                    hand_t0 = HAL_GetTick();
+                } else if ((HAL_GetTick() - hand_t0) >= UI_DEBOUNCE_MS) {
+                    St_Beep(150U);
+                    while (adc_value[1] >= UI_IR_RELEASE_RAW) { HAL_Delay(10U); }
+                    break;
+                }
+            } else {
+                hand_seen = 0U;
+            }
+            HAL_Delay(10U);
+        }
+    }
+
+    // Mượn ngắt TIM9, chờ tay rút hẳn + xe nằm phẳng 0.8 s, zero lại gyro tại tường sau
+    test_override_isr = 1U;
+    if (!St_WaitPlaced(800U)) {
+        test_override_isr = 0U;
+        UART_Print("#WALL_SCAN_ABORT: xe chua nam yen tren san!\r\n");
+        return;
+    }
+#if MOTION_HSM
+    Motion_SetProfile(MPROF_SEARCH);
+#endif
+    Motion_Begin();                                       // Zero gyro Z (0.5 s) + đặt gốc tại vị trí sát tường sau
+    St_Beep(250U);
+
+    const uint8_t wc_saved = wall_center;
+    const uint8_t wg_saved = wall_guard;
+    wall_center = 1U;
+    wall_guard  = 1U;
+
+    ws_decim   = (v_cmd < 200.0f) ? 2U : 1U;              // >= 200 mm/s: ghi mọi chu kỳ 2 ms (500 Hz)
+    ws_div     = (uint8_t)(ws_decim - 1U);                // Ghi ngay mẫu đầu ở t = 0 ms
+    ws_ticks   = 0U;
+    ws_rec_n   = 0U;
+    ws_s0      = Robot_Distance();
+    ws_h0      = Robot_Heading();
+    ws_logging = 1U;
+
+    const uint32_t timeout_ms = Straight_Prepare(WALL_SCAN_TEST_DIST_MM, v_cmd);
+    const uint32_t t0 = HAL_GetTick();
+    if (Motion_Start(MOTION_STRAIGHT)) {
+        (void)Motion_Wait(timeout_ms);
+    }
+    const uint32_t run_ms = HAL_GetTick() - t0;
+    HAL_Delay(100U);                                      // Ghi thêm 100 ms sau khi xe dừng hẳn
+    ws_logging = 0U;
+    Motor_Stop();
+
+    const float s_final = Robot_Distance() - ws_s0;
+    const uint8_t res   = (uint8_t)motion_result;
+    wall_center       = wc_saved;
+    wall_guard        = wg_saved;
+    test_override_isr = 0U;
+
+    St_Beep(200U);
+    HAL_Delay(120U);
+    St_Beep(200U);
+
+    // Gửi toàn bộ dữ liệu qua USART
+    UART_Print("\r\n#WALL_SCAN_BEGIN\r\n");
+    snprintf(line, sizeof(line),
+             "#INFO,dist_cmd_mm=%.1f,dist_meas_mm=%.1f,v_cmd_mms=%.0f,run_ms=%lu,samples=%u,dt_ms=%u,result=%s\r\n",
+             (double)WALL_SCAN_TEST_DIST_MM, (double)s_final, (double)v_cmd, (unsigned long)run_ms,
+             (unsigned)ws_rec_n, (unsigned)(ws_decim * 2U), motion_result_str[res]);
+    UART_Print(line);
+    snprintf(line, sizeof(line),
+             "#REF,tail_to_axle_mm=%.1f,wall_ctr_l_mm=%.1f,wall_ctr_r_mm=%.1f\r\n",
+             (double)BACK_AXLE_TO_TAIL_MM, (double)wall_ctr_l_mm, (double)wall_ctr_r_mm);
+    UART_Print(line);
+    UART_Print("t_ms,s_mm,v_mms,yaw_deg,in_center,IRFL,IRL,IRR,IRFR,dL_mm,dR_mm,dF_mm\r\n");
+
+    for (uint16_t i = 0U; i < ws_rec_n; i++) {
+        const WallScanRec *p = &ws_rec_buf[i];
+        const uint16_t t_ms  = (uint16_t)(p->t_flags & 0x7FFFU);
+        const uint8_t  in_c  = (uint8_t)((p->t_flags >> 15U) & 1U);
+        const float    d_l   = IR_L_RawToMM(p->ir_l);
+        const float    d_r   = IR_R_RawToMM(p->ir_r);
+        const float    d_f   = fminf(IR_FL_RawToMM(p->ir_fl), IR_FR_RawToMM(p->ir_fr));
+        snprintf(line, sizeof(line), "%u,%.1f,%d,%+.2f,%u,%u,%u,%u,%u,%.0f,%.0f,%.0f\r\n",
+                 (unsigned)t_ms, (double)p->s_x10 * 0.1, (int)p->v_mms, (double)p->yaw_x100 * 0.01,
+                 (unsigned)in_c, (unsigned)p->ir_fl, (unsigned)p->ir_l, (unsigned)p->ir_r, (unsigned)p->ir_fr,
+                 (double)d_l, (double)d_r, (double)d_f);
+        UART_Print(line);
+    }
+    UART_Print("#WALL_SCAN_END\r\n");
 }
 
 void Back_Align_Test(uint8_t runs)

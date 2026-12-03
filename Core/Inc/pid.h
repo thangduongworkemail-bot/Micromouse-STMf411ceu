@@ -286,6 +286,8 @@
 #define LEDCAL_MAX_MM         75.0f
 #define LEDCAL_SUM_TOL_MM     30.0f           // |dL + dR - 2 x SIDE_WALL_EDGE_MM| <= mức này (bề rộng lối đi 168 - thân 80 = 88)
 #define LEDCAL_MIN_SAMPLES    100U            // Ít nhất chừng này mẫu 2 ms (0.2 s) xe đứng yên
+#define WALL_CENTER_DEADBAND_MM 10.0f         // Lệch trái/phải > 10 mm so với mốc MODE 3 mới can thiệp IR (03/12/2026)
+#define WALL_CENTER_RETURN_MM   3.0f          // Đang can thiệp -> kéo về trong +-3 mm rồi trả lại MPU6500 + Encoder
 #define WALL_CENTER_KP        60.0f           // Độ lái thêm cho lệch tương đối 1.0 (lệch 5% khoảng cách -> 3 độ)
 #define WALL_CENTER_MAX_DEG   5.0f            // Góc lái thêm tối đa
 #define WALL_CENTER_TAU_S     0.02f           // Lọc thông thấp lệch ngang (s)
@@ -534,6 +536,12 @@ extern uint8_t curve_side_check;         // 1 (mặc định): cua cong kiểm m
 extern uint8_t wall_center;               // 1 (mặc định): đi thẳng tới thì cân giữa ô theo tường bên (WALL_CENTER_), 0: tắt
 extern volatile float wall_ctr_l_mm;      // Mốc giữa ô (mép thân - vách khi giữa ô) bên trái / phải (mm), xem LEDCAL_*
 extern volatile float wall_ctr_r_mm;
+// Cờ trạng thái đi giữa ô (WALL_CENTER_DEADBAND_MM = 10 mm):
+//   WALL_CENTER_STATE_IN_CENTER (1): xe đang đi giữa ô (chạy thuần MPU6500 + Encoder)
+//   WALL_CENTER_STATE_CORRECT   (0): lệch > 10 mm so với mốc trái/phải MODE 3 -> IR đang kéo về giữa ô
+#define WALL_CENTER_STATE_CORRECT   0U
+#define WALL_CENTER_STATE_IN_CENTER 1U
+extern volatile uint8_t wall_center_in_cell;
 void Wall_CenterRef_Set(float l_mm, float r_mm);   // Luồng chính, xe đứng yên (2 float ghi lúc tắt ngắt)
 void Wall_CenterRef_Default(void);                 // Về SIDE_WALL_EDGE_MM cả 2 bên
 extern uint8_t wall_frame_enable;         // 1 (bản mê cung HSM): sửa hệ hướng gyro theo vách bên khi đi thẳng (WALL_FRAME_*)
@@ -782,6 +790,17 @@ void Rectangle_Test(float length_mm, float width_mm);
 // dừng kịp trước tường. Một lần chạy: Straight_Test(500, 250, 0, 1)
 void Straight_Test(float dist_mm, float v_first_mms, float v_step_mms, uint8_t runs);
 void Straight_Test_Poll(void);            // Gọi trong while(1): máy tính gửi ký tự bất kỳ -> in lại
+
+// BÀI TEST QUÉT TƯỜNG 4 Ô TỪ VỊ TRÍ ĐUÔI ÁP SÁT TƯỜNG SAU (03/12/2026):
+// Đặt đuôi xe áp sát vào tường sau, gọi Wall_Scan_4Cells_Test(speed_mms) (truyền <= 0 dùng mặc định 400 mm/s).
+// Chờ nhận 1 ký tự qua USART (hoặc che mắt IR trái rồi bỏ tay) -> đứng yên 0.8 s -> zero gyro 0.5 s -> còi 1 tiếng ->
+// đi thẳng đúng 4 ô (720.0 mm), ghi RAM mỗi 2 ms (t_ms, s_mm, v_mms, yaw, cờ giữa ô, 4 giá trị LED gốc) -> dừng hẳn ->
+// còi 2 tiếng -> gửi toàn bộ bảng số liệu CSV qua USART (UART_Print). Chạy được ở cả APP_MAZE = 1 và APP_MAZE = 0.
+#define WALL_SCAN_TEST_CELLS       4U
+#define WALL_SCAN_TEST_DIST_MM     ((float)WALL_SCAN_TEST_CELLS * CURVE_CELL_MM)   // 720.0 mm
+#define WALL_SCAN_DEFAULT_MMS      400.0f
+extern volatile uint8_t test_override_isr;
+void Wall_Scan_4Cells_Test(float speed_mms);
 #define STRAIGHT_TEST_PREP_MS      5000   // Chuẩn bị trước mỗi lần chạy (ms)
 #define STRAIGHT_TEST_READY_MAX_MS 20000  // Chờ hết khóa nhấc tối đa (ms), quá thì bỏ lần đó (3 tiếng bíp ngắn)
 #define STRAIGHT_TEST_BEEP_MS      300    // Còi lúc bắt đầu / hết mỗi lần chạy

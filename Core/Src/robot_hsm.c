@@ -680,6 +680,11 @@ static void Trace_Log(RobotState_t st0, uint32_t evt, uint32_t cmd, uint8_t mres
 
 void Robot_ISR_2ms_Update(void)
 {
+    if (test_override_isr != 0U) {                 /* Bài test độc lập tạm mượn ngắt TIM9 (không ghi g_robot.state) */
+        Motor_Speed_Tick();
+        MPU6500_Tick();
+        return;
+    }
     Sensors_And_Faults_Update_ISR();               /* 1 */
     {
         const RobotState_t st0 = g_robot.state;    /* Cờ trước khi bộ phân xử ăn -> ghi vết */
