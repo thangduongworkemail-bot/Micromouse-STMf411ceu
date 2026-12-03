@@ -59,9 +59,12 @@ void Error_Handler(void);
 // In qua USB CDC (main.c). Chỉ gọi ở luồng chính, KHÔNG gọi trong ngắt/callback HAL
 void CDC_Print(const char *str);
 void CDC_WaitHost(void);
+uint8_t CDC_WriteWait(const uint8_t *data, uint16_t len, uint32_t timeout_ms);   // Khối lớn, không mất dòng
+extern volatile uint32_t cdc_rx_count;   // Số byte máy tính đã gửi xuống qua USB CDC (usbd_cdc_if.c)
 // In / nhận qua USART1 (HC-05, main.c). Chỉ gọi ở luồng chính
 void UART_Print(const char *str);
 void UART_WaitStart(const char *prompt);  // Chờ nhận 1 ký tự bất kỳ, in prompt mỗi 2s
+int  UART_TryRead(void);                  // 1 ký tự đã nhận, -1 = chưa có (không chờ)
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/

@@ -8,6 +8,7 @@
 #define PID_H
 
 #include "main.h"
+#include "app_config.h"     // APP_OLD_TESTS
 
 // ===== PID VẬN TỐC ĐỘNG CƠ =====  (CONTROL_DT = 2ms nằm trong main.h)
 // Đường kính HIỆU DỤNG từng bánh (mm): bánh cao su bị nén dưới sức nặng xe nên lăn nhỏ hơn 30mm danh định.
@@ -18,25 +19,48 @@
 //   lệch 2 bánh (gyro giữ thẳng mà bánh phải đi nhiều hơn x%) -> trái nhân (1 + x/200), phải nhân (1 - x/200)
 #define WHEEL_DIAMETER_L      29.24f
 #define WHEEL_DIAMETER_R      29.03f
-#define WHEEL_DIAMETER        (0.5f * (WHEEL_DIAMETER_L + WHEEL_DIAMETER_R))   // Trung bình (để in / tham khảo)
-#define ENCODER_CPR           700.0f          // Số xung encoder / 1 vòng bánh
+// Động cơ mới (29/11/2026, người dùng: 70 xung / vòng). Là số TIM3/TIM2 đếm được khi bánh quay 1 vòng ở chế độ
+// encoder hiện tại. 01/12/2026 người dùng đổi CubeMX sang TIM_ENCODERMODE_TI12 (đếm cả 2 cạnh của 2 kênh A, B;
+// trước: TI1, chỉ kênh A = 70) -> 140. Kiểm trên giá kê cùng ngày: ở mọi mức duty vận tốc báo ra gấp 2.0 lần các lần
+// đo trước (PWM_MAX: 6720 / 7627 so với 3374 / 3757 mm/s), tau không đổi -> đúng gấp đôi số đếm, không phải động cơ
+// nhanh hơn. Bài 1 (Motor_Char_Sequence): quay tay bánh đúng 10 vòng phải ra ~10 x ENCODER_CPR
+#define ENCODER_CPR           140.0f          // Số đếm encoder / 1 vòng bánh (TI1: 70; động cơ cũ 700)
 #define MM_PER_COUNT_L        (3.14159265f * WHEEL_DIAMETER_L / ENCODER_CPR)
 #define MM_PER_COUNT_R        (3.14159265f * WHEEL_DIAMETER_R / ENCODER_CPR)
-#define MM_PER_COUNT          (3.14159265f * WHEEL_DIAMETER / ENCODER_CPR)    // Trung bình
-#define SPEED_LPF_ALPHA       0.3f            // Hệ số lọc thông thấp vận tốc đo (0..1, nhỏ = lọc mạnh)
-#define PWM_MAX               2999            // = ARR của TIM1 và TIM5
-#define MAX_SPEED_MMS         350.0f          // Giới hạn vận tốc đặt (mm/s). Đo được: 300 mm/s đã cần ~72% PWM
-                                              // -> tối đa ~400 mm/s, chừa lại phần PWM cho PID tăng tốc/bù tải
+// Vận tốc đo = quãng đường của SPEED_WIN_TICKS chu kỳ 2ms gần nhất / thời gian đó, rồi lọc SPEED_LPF_ALPHA.
+// 140 đếm/vòng (TI12): 1 đếm trong 2ms = ~328 mm/s; cửa sổ 10 (20ms) + lọc 0.3: 1 đếm = 33 mm/s, trễ ~14ms.
+// (Lúc chọn cửa sổ 10 là 70 đếm/vòng: 1 đếm = 66 mm/s, nhiễu ~8-23 mm/s - tính lượng tử, chưa đo; giờ nhiễu còn ~1/2.)
+// 1 = lấy hiệu 1 chu kỳ như động cơ cũ
+#define SPEED_WIN_TICKS       10
+#define SPEED_LPF_ALPHA      0.3f            // Hệ số lọc thông thấp vận tốc đo (0..1, nhỏ = lọc mạnh)
+// Giới hạn duty cho động cơ 6V: điện áp trung bình trên động cơ = điện áp nguồn cầu H x |duty| / PWM_PERIOD.
+// Không có ADC đo pin -> tính theo điện áp pin ĐẦY để không lúc nào vượt 6V (pin vơi thì động cơ nhận ít hơn 6V).
+#define PWM_ARR               2999            // = ARR của TIM1 và TIM5 (version1.ioc)
+#define PWM_PERIOD            (PWM_ARR + 1)   // CCR = PWM_PERIOD: chân ở mức cao 100%
+#define MOTOR_RATED_V         6.0f            // Điện áp định mức động cơ
+#define MOTOR_SUPPLY_V        8.3f            // Điện áp pin 2S lúc đầy (người dùng, 29/11/2026)
+#define PWM_MAX               ((int)((float)PWM_PERIOD * MOTOR_RATED_V / MOTOR_SUPPLY_V))  // Duty tối đa (= 2168)
+// Các số "~550 mm/s ở PWM_MAX" / "~470 PWM" trong comment cũ là của động cơ cũ (700 số đếm/vòng, duty tới 100%).
+// Động cơ mới: ~3300-3700 mm/s không tải ở PWM_MAX, trên sàn Ks 384/292, quay tại chỗ thêm ~650 PWM/bánh (ROT_*).
+// Ks/Kf/Ka/Kp/Ki (pid.c) đã đo lại cho động cơ mới trên sàn (motor_char.c, 30/11/2026)
+// Giới hạn vận tốc đặt của Motor_SetSpeed / quay / giữ hướng (mm/s). Move_Straight KHÔNG bị giới hạn bởi số này
+// (xem STRAIGHT_PWM_HEADROOM). 600 -> 2000 (30/11/2026, người dùng): động cơ mới trên sàn tới ~2600 mm/s (bánh trái,
+// chừa 200 PWM) khi pin như lúc đo, ~2000 khi pin tụt 20% (mô hình từ docs/motor-data, chưa chạy thật tới đó)
+#define MAX_SPEED_MMS         2000.0f
 // ===== TEST PID (PID_Test) =====
 #define PID_TEST_STAGES       5               // Số bước thử, vận tốc từng bước ở mảng pid_test_speeds[]
 #define PID_TEST_STAGE_LEN    200             // Số mẫu mỗi bước (200 x 2ms = 0.4s)
 #define PID_LOG_SIZE          (PID_TEST_STAGES * PID_TEST_STAGE_LEN)  // 1000 mẫu x 12 byte = 12KB RAM
-#define PID_SETTLE_BAND       20.0f           // Ngưỡng coi là đã ổn định (mm/s), lớn hơn nhiễu encoder ~±12 mm/s
+#define PID_SETTLE_BAND       20.0f           // Ngưỡng coi là đã ổn định (mm/s). Động cơ cũ (700/vòng): nhiễu encoder ~±12 mm/s.
+                                              // 70/vòng: nhiễu lớn hơn nhiều, phải đo lại trước khi tin số "t_od"
 #define MAX_ACCEL_MMS2        2000.0f         // Gia tốc tối đa khi đổi vận tốc đặt (mm/s^2)
+// Lúc TĂNG |vận tốc đặt|, ramp còn bị giới hạn để Ks + Kf|v| + I + Ka a <= PWM_MAX - STRAIGHT_PWM_HEADROOM
+// (Ramp_AccelLimit, pid.c; cùng 1 giới hạn cho 2 bánh để đi thẳng không lệch). Động cơ mới trên sàn Ka ~0.42:
+// 2000 mm/s^2 cần ~850 PWM -> từ ~1200 mm/s (bánh trái) ramp 2000 làm bão hòa PWM, mất chỗ để giữ hướng.
+// Dưới ~1200 mm/s giới hạn này không tác dụng (cua, quay, mê cung như cũ). Hết PWM: vận tốc đặt đứng lại
 // Driver kiểu IN1/IN2: GPIO nối IN1, chân PWM nối IN2
 // Cả IN1 và IN2 đều là PWM trên cùng 1 timer -> mỗi chu kỳ là đẩy/phanh (slow decay) ở CẢ 2 chiều
 // (CubeMX: PB0 = TIM1_CH2N, PA3 = TIM5_CH4)
-#define PWM_PERIOD            (PWM_MAX + 1)   // CCR = PWM_PERIOD: chân ở mức cao 100%
 #define MOTOR_L_IN1_CCR       (TIM1->CCR2)    // Trái: IN1 = PB0 (TIM1 CH2N)
 #define MOTOR_L_IN2_CCR       (TIM1->CCR3)    //       IN2 = PB1 (TIM1 CH3N)
 #define MOTOR_R_IN1_CCR       (TIM5->CCR4)    // Phải: IN1 = PA3 (TIM5 CH4)
@@ -59,25 +83,36 @@
 #define TRACK_WIDTH_MM        76.0f           // Khoảng cách giữa tâm 2 bánh (mm)
                                               // (chỉ ảnh hưởng tốc độ quay/sửa hướng, góc cuối cùng do gyro quyết định)
 // Hướng xe = YAW_SCALE * yaw_angle, dương = quay trái. Chiều của yaw chỉnh bằng YAW_SIGN trong mpu6500.h
-// (sai dấu: giữ hướng bị ngược, xe lệch hướng > MOTION_ABORT_DEG là tự dừng và báo lỗi)
+// (sai dấu: quay tại chỗ / cua lệch > MOTION_ABORT_DEG thì tự dừng và báo lỗi; đi thẳng không còn hủy theo lệch hướng)
 // Hiệu chỉnh độ nhạy gyro (MPU6500 sai số tới +-3%: 4 lần quay 90 có thể lệch thật tới ~10 độ dù xe tưởng đúng).
 // Cách chỉnh: chạy Rectangle_Test, đo góc THẬT xe đã quay tổng cộng (4 lần quay phải = 360 nếu đúng)
 //   YAW_SCALE mới = YAW_SCALE cũ x (góc thật / 360). Ví dụ xe về chỗ cũ mà mũi còn lệch trái 7 độ
 //   (mới quay thật 353) -> YAW_SCALE = 1.0 x 353/360 = 0.981
 // Hoặc TỰ ĐỘNG: Gyro_Spin_Calibrate(10) - xe tự quay 10 vòng, lấy tường làm mốc, tính và áp dụng ngay
 // (biến yaw_scale), in số mới để chép vào đây (mất khi reset nếu không chép)
-#define YAW_SCALE             1.0f
+#define YAW_SCALE             1.0016f   // 30/11/2026 Gyro_Wall_Test (15 lần quay 360 độ áp tường): gyro đọc thiếu
+                                        // 0.16 % +- 0.05. Curve_Test cùng ngày ra 1.0044 (chỉ 2 lần hợp lệ bên phải)
 // Gyro_Spin_Calibrate: quay tại chỗ, mỗi lần mũi xe đối diện tường thì IR trước (FL+FR) đạt đỉnh = đúng 1 vòng
 // thật. So góc gyro giữa đỉnh vòng đầu và vòng cuối với N x 360 độ -> độ nhạy gyro (quán tính không ảnh hưởng:
 // chỉ lấy vị trí các đỉnh lúc đang quay đều, không dùng chỗ dừng)
 #define SPIN_CAL_DPS          150.0f          // Tốc độ quay (độ/s)
 #define SPIN_CAL_DECIM        5               // Ghi 1 mẫu / 5 chu kỳ 2ms (10ms ~ 1.5 độ ở 150 độ/s)
 #define SPIN_CAL_MAX          3000            // Số mẫu tối đa (12 byte/mẫu = 36KB, đủ cho 10 vòng)
-#define SPIN_CAL_MIN_CONTRAST 40.0f           // Đỉnh IR phải cao hơn nền ít nhất chừng này (số ADC) mới tin
+#define SPIN_CAL_MIN_CONTRAST 100.0f           // Đỉnh IR phải cao hơn nền ít nhất chừng này (số ADC) mới tin
 #define SPIN_CAL_WINDOW_DEG   45.0f           // Tìm đỉnh vòng sau trong +-45 độ quanh chỗ dự kiến
 #define MOVE_SPEED_MMS        250.0f          // Vận tốc đi thẳng mặc định (Rectangle_Test, ví dụ trong main)
 #define MOVE_DECEL_MMS2       1000.0f         // Gia tốc hãm dùng để tính điểm giảm tốc (< MAX_ACCEL_MMS2 để bánh kịp bám)
 #define MOVE_TOL_MM           2.0f            // Sai số quãng đường chấp nhận
+// ĐI THẲNG KHÔNG GIỚI HẠN TỐC ĐỘ (người dùng 18/10/2026): Move_Straight chạy đúng tốc độ đặt, chỉ bị chặn bởi sức
+// động cơ (~550 mm/s ở PWM_MAX theo số đo PID_Test, phụ thuộc pin). Đặt quá sức động cơ thì 2 bánh cùng hết PWM ->
+// không còn chỗ lệch tốc 2 bánh để giữ hướng (mô phỏng 1000 mm/s: lệch ngang 43mm, quệt tường bên). Nên: bánh nào
+// còn < STRAIGHT_PWM_HEADROOM tới PWM_MAX thì hạ trần vận tốc về tốc độ thật đang chạy, hết bão hòa thì nâng trần lại
+// dần theo STRAIGHT_VLIM_RISE_MMS2. Trần không xuống dưới STRAIGHT_VLIM_MIN_MMS -> đặt <= số đó chạy y như trước
+#define STRAIGHT_PWM_HEADROOM 200             // PWM chừa cho khâu sửa hướng + PID (> rung PWM đo được ~104/chu kỳ)
+// Sàn của trần trên, cũng là ngưỡng "đặt nhanh hơn mức chắc chắn chạy tới" của Wall_SpeedLimit và tốc độ tính giới
+// hạn thời gian đoạn thẳng. Trước 30/11/2026 là MAX_SPEED_MMS (600); tách ra khi nâng MAX_SPEED_MMS
+#define STRAIGHT_VLIM_MIN_MMS 600.0f
+#define STRAIGHT_VLIM_RISE_MMS2 300.0f        // Nâng trần lại chậm (khâu Ka nhỏ) để không vọt bão hòa lại ngay
 // PD GIỮ HƯỚNG (gyro MPU6500): dùng khi đi thẳng và khi đứng giữ hướng (Move_Straight với tốc độ 0).
 // Ra tốc độ sửa hướng w (độ/s) -> 2 bánh +-w*TRACK_WIDTH/2:
 //   w = KP*lệch - KD*tốc độ quay (gyro, lọc thông thấp HEADING_D_TAU_S)
@@ -95,8 +130,24 @@
 #define HEADING_KD            0.5f            // (độ/s) / (độ/s)
 #define HEADING_D_TAU_S       0.02f           // Lọc thông thấp tốc độ quay cho khâu D (s)
 #define HEADING_MAX_DPS       90.0f           // Giới hạn tốc độ sửa hướng khi đi thẳng
+// FEEDFORWARD PHẦN QUAY (vi sai 2 bánh, 30/11/2026, Curve_Test trên xe thật: cuối mỗi cung xe ngừng quay sớm, hụt 10-15
+// độ, mất ~0.5 s mới bù xong; quay tại chỗ cần PWM ~1000-1400 mỗi bánh trong khi mô hình đi thẳng chỉ ra 350-520).
+// Ks/Kf/Ka của từng bánh đo khi ĐI THẲNG (cả 2 bánh cùng chiều). Khi thân xe QUAY khác ở 2 điểm:
+//   - quán tính quay nhỏ hơn: Ka áp cho phần vi sai (gia tốc lái) chỉ còn ROT_KA_FACTOR lần. Ka đủ thì cuối cung (phần
+//     lái giảm tốc) đẩy quá tay -> thân ngừng quay sớm
+//   - ma sát chống quay (lốp miết / vật trượt dưới thân bị kéo ngang): thêm +-ROT_FRICTION_PWM x g mỗi bánh, g = q /
+//     sqrt(v^2 + q^2 + ROT_FRICTION_V0_MMS^2), q = tốc độ quay x ROT_FRICTION_LEVER_MM (vận tốc ngang của điểm trượt),
+//     v = vận tốc tâm xe -> quay tại chỗ: ~đủ ROT_FRICTION_PWM; đi thẳng sửa hướng nhỏ: gần 0
+// Mô phỏng (scratchpad charsim, mô hình xe có quán tính quay x0.3 + ma sát chống quay 650 PWM/bánh): tái hiện đúng xe
+// thật (lệch max 12.6 độ, hình dạng như log). Số đo từ 1 log, CHƯA kiểm trên xe. ROT_KA_FACTOR 1 + ROT_FRICTION_PWM 0
+// = như cũ
+#define ROT_KA_FACTOR         0.3f            // Ka phần quay / Ka đi thẳng
+#define ROT_FRICTION_PWM      650.0f          // PWM thêm mỗi bánh chống ma sát quay (quay tại chỗ: đo 580-750 thừa so với Ks)
+#define ROT_FRICTION_LEVER_MM 50.0f           // Cánh tay đòn điểm trượt (chưa đo, mô phỏng 30-80 kết quả giống nhau)
+#define ROT_FRICTION_V0_MMS   30.0f           // Vận tốc ngang dưới mức này: bù tăng dần (không giật dấu khi gần 0)
 // ĐỨNG GIỮ HƯỚNG (Move_Straight tốc độ 0 hoặc quãng đường 0): bị xoay (tay, va chạm) thì tự quay về hướng cũ.
-// Bánh đứng yên cần ~470 PWM mới quay -> sửa từng chút sẽ rung tại chỗ. Nên: lệch > HOLD_START_DEG mới
+// Bánh đứng yên cần nhiều PWM mới quay (động cơ mới trên sàn: Ks 384/292 + ~650 chống quay) -> sửa từng chút sẽ
+// rung tại chỗ. Nên: lệch > HOLD_START_DEG mới
 // sửa, quay ít nhất HOLD_MIN_DPS, vào trong HOLD_TOL_DEG thì phanh đứng yên
 #define HOLD_START_DEG        2.0f            // Lệch quá mức này mới bắt đầu quay về
 #define HOLD_TOL_DEG          0.7f            // Về trong mức này thì phanh, ngừng sửa
@@ -107,14 +158,26 @@
 #define TURN_TOL_DEG          1.0f            // Sai số góc quay chấp nhận
 #define MOTION_STOP_MMS       10.0f           // 2 bánh chậm hơn mức này ...
 #define MOTION_SETTLE_MS      60              // ... liên tục chừng này ms (và đã tới đích) thì coi là xong 1 đoạn
-#define MOTION_ABORT_DEG      30.0f           // Lệch hướng vượt quá mức này (sai YAW_SIGN, bị va/kẹt) -> dừng
+// ST_STRAIGHT_BRAKE (bản mê cung HSM; người dùng 01/12/2026: "xe đứng im rung, không báo lỗi"). Feedforward Ks.sign(vận
+// tốc đặt) nhảy bậc: vận tốc đặt chỉ cần khác 0 một chút (vd giữ hướng lệch 0.1 độ -> +-1.3 mm/s) là bánh nhận ngay
+// +-Ks (384 / 292, bánh trái lùi 600) -> bánh giật, lệch đổi dấu, giật lại: đứng tại chỗ mà rung mãi, không bao giờ đủ
+// MOTION_SETTLE_MS dưới MOTION_STOP_MMS
+//   - Hãm NGAY (tường trước, straight_brake): chậm hơn STRAIGHT_BRAKE_HOLD_MMS thì thôi giữ hướng (vận tốc đặt đúng 0
+//     -> Wheel_PID phanh hẳn). Trước đây giữ hướng không vùng chết tới khi đứng yên
+//   - Hãm tới ĐÍCH: đã vào MOVE_TOL_MM 1 lần thì chỉ sửa lại khi trôi quá MOVE_RETRY_MM. Trước đây ra khỏi +-2 mm (3 xung)
+//     là đường hãm sqrt ra lệnh ~65 mm/s ngược lại (ramp 3750: Ka.a ~1300 PWM) -> giật qua lại quanh đích
+//   - Cả trạng thái có giới hạn HSM_BRAKE_TIMEOUT_TICKS (robot_hsm.h): quá thì lỗi quá giờ (có ghi vết cờ), không treo
+#define STRAIGHT_BRAKE_HOLD_MMS 50.0f
+#define MOVE_RETRY_MM         10.0f
+#define MOTION_ABORT_DEG      30.0f           // Quay tại chỗ (quá góc đích + mức này) / cua lệch quá mức này -> dừng.
+                                              // Không áp dụng cho đi thẳng (25/10/2026); va chạm: collision.h
 #define MOTION_TIMEOUT_MS     5000            // Mỗi đoạn tối đa: chừng này ms + 2 lần thời gian chạy hết đoạn ở tốc độ tối đa
 
 // ===== TƯỜNG (IR, adc.h): DỪNG TRƯỚC TƯỜNG + TRÁNH TƯỜNG BÊN + TỰ CĂN VUÔNG GÓC =====
 // Mọi giá trị IR là thang chuẩn ĐÃ LỌC (IR_*_Filt): trước = thang IRFR, bên = thang IRR. IR lớn = gần tường.
 // ĐỨNG GIỮ HƯỚNG (Move_Straight tốc độ 0 / quãng đường 0) khi wall_guard = 1, chạy nền trong ngắt:
 //   - mắt trước > WALL_STOP_IR: lùi chậm WALL_CREEP_MMS (vẫn giữ hướng) tới dưới WALL_TARGET_IR
-//   - CÓ TƯỜNG = cả 2 mắt trước >= WALL_PRESENT_IR (600). Đứng yên WALL_SETTLE_MS: còn xa thì tiến chậm tới
+//   - CÓ TƯỜNG = cả 2 mắt trước >= WALL_PRESENT_IR (800). Đứng yên WALL_SETTLE_MS: còn xa thì tiến chậm tới
 //     ~WALL_TARGET_IR rồi dừng, tự căn vuông góc, đo lại offset gyro Z, ĐẶT LẠI HƯỚNG MPU (hướng vuông góc với tường
 //     = hướng đang giữ). Bị xoay tay -> quay về rồi căn lại; tường bị xoay đi > WALL_REALIGN_DEG -> căn lại;
 //     đưa tường mới tới trước mặt -> căn theo tường đó
@@ -123,43 +186,145 @@
 //   - mắt trước (lớn hơn của FL, FR) vượt WALL_SLOW_IR: giảm tốc dần, tới WALL_TARGET_IR còn WALL_APPROACH_MMS
 //     (giảm theo 1/sqrt(IR) ~ khoảng cách nếu IR ~ 1/d^2 -> gia tốc hãm gần đều)
 //   - mắt trước >= WALL_TARGET_IR: dừng -> Wall_Align() -> Move_Straight trả về 2
-//   - mắt bên > WALL_SIDE_IR: lái lệch ra xa tường đó (tối đa WALL_SIDE_MAX_DEG), về dưới ngưỡng thì đi lại song song
+//   - mép thân gần tường bên hơn WALL_SIDE_MM: lái lệch ra xa tường đó (tối đa WALL_SIDE_MAX_DEG), xa ra thì đi lại song song
 //     (hướng đích không đổi -> hệ hướng tuyệt đối vẫn đúng)
 // CẦN ĐỦ CHỖ HÃM: từ WALL_SLOW_IR tới WALL_TARGET_IR xe phải có ~v^2/(2*1500) mm (250 mm/s: ~20mm, 400: ~50mm).
-//   Chưa đo IR theo mm -> chạy thử 250 mm/s trước; xe đâm/dừng quá gần thì giảm WALL_SLOW_IR (thấy tường sớm hơn)
-// 14/10/2026 (người dùng chọn): căn ở 1700, lùi khi > 2000 (trước: 1100 / 1200). LƯU Ý: IRFR ~1700 là chỗ IRFL bắt đầu
-// vào "gối" gần bão hòa (adc.c, lần đo 5: thô ~3775, > ~1850 bão hòa hẳn) -> độ chính xác căn tường phụ thuộc bảng ở
-// đúng chỗ khó nhất; căn lệch thì đo r lúc vuông góc thật ở 1700 ghi vào WALL_R_OFFSET, hoặc hạ đích về ~1600
-#define WALL_STOP_IR          2000.0f         // GIỚI HẠN: không đi gần tường trước hơn mức này
-#define WALL_TARGET_IR        1700.0f         // Dừng / đứng cách tường trước ở mức này (< WALL_STOP_IR)
-#define WALL_SLOW_IR          300.0f          // Bắt đầu giảm tốc. > mức không có tường (FR ~20-60, FL quy đổi ~80-110)
+// 14/10/2026 (người dùng chọn): căn ở 1700, lùi khi > 2000 (trước: 1100 / 1200).
+// !!! 01/12/2026: ĐÃ ĐỔI LED CẢ 4 MẮT. NGƯỠNG TƯỜNG TRƯỚC TÍNH LẠI theo bảng người dùng IRFR - khoảng cách MŨI XE - tường
+// (adc.c ir_front_*: 15 cm 400, 10 cm 700, 8 cm 970, 6 cm 1417, 5 cm 1580, 4 cm 1950, 3 cm 3090, 2.5 cm 3620; sai số khi
+// chạy 5-10 %). Hình học: mũi = trục + 70 mm, mặt tường trước của ô = tâm ô + 84 mm (giữa ô: mũi cách tường 14 mm, IR bão
+// hòa). Tính bằng mô phỏng 1 chiều (scratchpad curve2/front_thr.py: đường hãm 2 bậc, Wall_SpeedLimit, dừng khẩn có phanh
+// sớm theo tốc độ tăng IR, IR x 0.9 / 1.0 / 1.1):
+//   - Ngõ cụt đã biết (từ điểm đọc ở 480 mm/s): dừng khẩn IR luôn xảy ra trước điểm dừng kế hoạch (IR tăng rất dốc gần
+//     tường) -> dừng ở mũi 29-32 mm (trục hụt tâm ô 13-16 mm; MAZE_STOP_SHORT_MM 10 kế hoạch mũi 24 mm). Ngưỡng cũ 1700:
+//     37-45 mm. Lùi chạm tường sau quay đầu đưa xe về đúng tâm ô
+//   - Tường BẤT NGỜ (đọc trượt / bản đồ sai) ở 800 mm/s: còn cách 17-25 mm (ngưỡng cũ SLOW 1000 / TARGET 1700: đâm);
+//     480 mm/s: 28-32 mm. Ở 2000 mm/s (chạy nhanh) không mắt IR nào đủ tầm (cần ~570 mm để hãm): chạy nhanh dựa vào bản đồ
+//   - Trần Wall_SpeedLimit ở điểm đọc trước cua có tường trước (IR ~670): >= 507 mm/s (> 480 vào cua dò map); khi đã
+//     nối cua (MOTION_CURVE) không còn trần này
+#define WALL_STOP_IR          3500.0f         // GIỚI HẠN (đứng giữ hướng / căn tường): gần hơn ~2.6 cm thì lùi ra (trước 2500)
+#define WALL_TARGET_IR        3000.0f         // Dừng khẩn / đứng cách tường trước: ~3.1 cm mũi - tường (trước 1700 ~4.7 cm)
+#define WALL_SLOW_IR          450.0f          // Bắt đầu giảm tốc: ~13.8 cm mũi - tường (trước 1000 ~7.7 cm). Không tường
+                                              // phía trước ô kế: ~165 (ô sau nữa, 28.5 cm)
 #define WALL_APPROACH_MMS     80.0f           // Vận tốc lúc tới WALL_TARGET_IR (phanh từ đây trôi ~2-3mm)
 // Phanh SỚM theo tốc độ tăng của IR: dừng khi IR + (IR tăng / s) x WALL_STOP_LEAD_S >= WALL_TARGET_IR.
 // Đoạn trôi khi phanh (mm) x độ dốc IR (/mm) = IR tăng thêm -> tự đúng với mọi độ dốc IR, không cần đổi IR ra mm
 #define WALL_STOP_LEAD_S      0.04f           // ~ thời gian phanh hiệu dụng (~30ms) + trễ bộ lọc IR (~9ms)
 #define WALL_RATE_TAU_S       0.01f           // Lọc thông thấp tốc độ tăng IR (s)
-#define WALL_SIDE_IR          1200.0f         // Tường bên gần hơn mức này thì lái ra xa
-#define WALL_SIDE_DEG_PER_IR  0.1f            // Lệch hướng ra xa tường (độ) cho mỗi đơn vị IR vượt WALL_SIDE_IR
+// NÉ TƯỜNG / VẬT TỨC THỜI (Wall_Avoid, ngắt TIM9 mỗi 2 ms, 30/11/2026, người dùng: "hàm tức thời không phải để dừng
+// mà để tránh tường, vật thể tức thời"). KHÔNG dừng, KHÔNG giảm tốc: cộng tốc độ quay NÉ vào lệnh lái, vượt giới hạn
+// HEADING_MAX_DPS của PD giữ hướng, và phần lái 2 bánh đổi nhanh AVOID_DIFF_ACCEL_MMS2 (thay MAX_ACCEL_MMS2) khi đang né.
+//  - Mắt bên (gần ngang, ở mũi xe, SIDE_EYE_*): khe mép thân - vách ngay ở mũi c = IR_L_MM() / IR_R_MM() (bảng đo theo mm,
+//    01/12/2026; xe giữa ô: 44 mm. Trước đó: luật 59 x sqrt(IR giữa ô / IR) - 15 - với LED mới ước sai: khe thật 15 mm
+//    đọc ra 24 / 35 mm -> phản xạ không bao giờ chạy). Tốc độ khép = max(v sin(góc lệch về phía vách), -dc/dt theo
+//    IR). Phần theo IR chỉ dùng khi vách đã thấy liên tục AVOID_SETTLE_MS (vách xuất hiện lại sau ô trống không bị coi
+//    là lao vào), kẹp v sin 30 độ. Khe dự đoán sau AVOID_LOOK_S < AVOID_GAP_MM -> quay ra xa
+//    AVOID_KP_DPS_PER_MM x (AVOID_GAP_MM - khe dự đoán). 2 bên cùng hẹp: cộng 2 lệnh (lệch về bên rộng hơn)
+//  - KHÔNG dùng 2 mắt trước: nón hẹp, nhìn thẳng ở +-15 mm -> vật chồng vào mép thân (15-40 mm ngang) nằm ở điểm mù tới
+//    lúc chạm; thấy được (IR >= 300, ~70 mm) thì ở 500 mm/s chỉ còn ~0.14 s = dời ngang ~15 mm. Mô phỏng: né theo mắt
+//    trước không lần nào tránh được, còn cọ lâu hơn -> bỏ. Tường chắn thẳng trước mặt: dừng trước tường như cũ
+//  - Tốc độ quay né kẹp theo bám ngang: <= CURVE_A_LAT_MAX_MMS2 / v (và AVOID_MAX_DPS)
+// Có ở: đi thẳng có xét tường, cua ngoài đoạn cung (trong cung mắt quét ngang). Hướng đích gyro
+// KHÔNG đổi: né xong PD giữ hướng đưa xe về hướng cũ
+#define AVOID_ENABLE              1               // Mặc định của wall_avoid_enable (đổi lúc chạy được)
+#define ROBOT_HALF_W_MM           40.0f           // Nửa bề rộng thân xe ở mũi
+#define SIDE_EYE_WALL_MM          (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - SIDE_EYE_LAT_MM)   // Mắt -> vách khi giữa ô (59)
+#define SIDE_WALL_EDGE_MM         (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - ROBOT_HALF_W_MM)    // Mép thân -> vách khi giữa ô (44)
+#define AVOID_GAP_MM              15.0f           // Khe mép thân - vách dự đoán dưới mức này thì né
+#define AVOID_LOOK_S              0.12f           // Nhìn trước (s)
+#define AVOID_KP_DPS_PER_MM       15.0f           // Độ/s quay né cho mỗi mm thiếu khe
+#define AVOID_MAX_DPS             300.0f
+#define AVOID_MIN_MMS             100.0f          // Tâm xe chậm hơn: không né (căn tường, bò tới tường)
+#define AVOID_SETTLE_MS           40              // Vách thấy liên tục chừng này mới dùng tốc độ đổi IR
+// 01/12/2026: trong AVOID_RATE_HOLD_MS đầu (vách vừa hiện) không lọc tốc độ đổi khe (giữ 0). Với ngưỡng có vách 80 mm,
+// lúc vách hiện khe nhảy 80 -> 44 mm trong vài ms; lọc ngay thì sau 40 ms vẫn còn ~-350 mm/s -> né nhầm 3-5 chu kỳ
+// mỗi lần vách bên đổi (mô phỏng ô trống xen kẽ: 32 chu kỳ / 1.5 m)
+#define AVOID_RATE_HOLD_MS        20
+#define AVOID_RATE_TAU_S          0.02f           // Lọc tốc độ đổi khe theo IR
+#define AVOID_DIFF_ACCEL_MMS2     6000.0f         // Phần lái 2 bánh đổi nhanh tới mức này khi đang né
+// Tránh tường bên kiểu cũ (lệch hướng tỉ lệ, cộng trong giới hạn PD): mép thân gần tường hơn WALL_SIDE_MM thì lái ra xa
+// WALL_SIDE_DEG_PER_MM độ cho mỗi mm thiếu. 01/12/2026 đổi từ IR (WALL_SIDE_IR 1200, 0.1 độ / đơn vị IR với LED cũ ~ khe
+// vài mm: mô phỏng cũ xiên 3 độ vào vách lên IR ~1235, khe 2.5 mm) sang mm theo bảng mắt bên
+#define WALL_SIDE_MM          5.0f            // Mép thân gần tường hơn mức này thì lái ra xa
+#define WALL_SIDE_DEG_PER_MM  2.0f            // Lệch hướng ra xa tường (độ) cho mỗi mm gần hơn WALL_SIDE_MM
 #define WALL_SIDE_MAX_DEG     10.0f           // Lệch hướng tối đa khi tránh tường bên
-// (mô phỏng: xe đi xiên 3 độ vào tường bên: 0.03 -> IR bên lên ~1305, 0.1 -> ~1235, không dao động; tắt -> đâm)
-// CÂN GIỮA Ô khi đi thẳng tới (wall_center = 1), đồng thời vẫn giữ hướng gyro. Mắt bên lúc xe đứng GIỮA Ô (người dùng
-// đo 14/10/2026): IRL thô 240, IRR 280. Lệch ngang ước lượng theo IR ~ 1/d^2 (đúng thứ nguyên khoảng cách):
-//   tường trái: eL = 1 - sqrt(L0 / L), tường phải: eR = sqrt(R0 / R) - 1  (= lệch / khoảng cách tới tường, dương = lệch TRÁI)
+// CÂN GIỮA Ô khi đi thẳng tới (wall_center = 1), đồng thời vẫn giữ hướng gyro. Từ 01/12/2026 (LED mới, bảng mắt bên theo
+// mm) lệch ngang tính THẲNG từ khoảng cách mép thân - vách dL / dR (IR_L_MM / IR_R_MM), giữa ô = SIDE_WALL_EDGE_MM (44):
+//   tường trái: eL = (44 - dL) / 59, tường phải: eR = (dR - 44) / 59  (= lệch / khoảng cách mắt - vách, dương = lệch TRÁI)
+//   -> cùng thứ nguyên với luật cũ eL = 1 - sqrt(L0 / L) (IR ~ 1/d^2) nên WALL_CENTER_KP giữ nguyên. Luật cũ với LED mới
+//   chỉ ra 55-70% lệch thật (IR giảm chậm hơn 1/d^2) -> đã bỏ
 //   2 bên có tường: e = (eL + eR) / 2; 1 bên: theo bên đó; không có tường: chỉ giữ hướng gyro
 // Góc lái thêm -WALL_CENTER_KP x e (độ, kẹp WALL_CENTER_MAX_DEG) cộng vào lệnh lái của PD giữ hướng; hướng đích
 // gyro KHÔNG đổi (hệ hướng tuyệt đối giữ nguyên). Lệch ngang hội tụ theo quãng đường đi, gần như không phụ thuộc tốc độ
-#define WALL_CENTER_L_IR      240.0f          // IRL THÔ (cột IRL của print_LED) khi xe ở giữa ô
-#define WALL_CENTER_R_IR      280.0f          // IRR khi xe ở giữa ô
-// CÓ / KHÔNG CÓ TƯỜNG BÊN (người dùng đặt 14/10/2026): IRL thô hoặc IRR (số của print_LED, đã lọc) DƯỚI mức này = bên
-// đó KHÔNG có tường, từ mức này trở lên = có tường. Dùng chung cho cân giữa ô và giải mê cung (MAZE_SIDE_WALL_IR).
-// Giữa ô đọc 240 / 280, không tường ~40-80 -> xe lệch về phía bên kia ~10-20mm thì tường bên này coi như mất
-#define WALL_SIDE_PRESENT_IR  170.0f
+// HÌNH HỌC MẮT BÊN (LED chéo, người dùng 30/11/2026): chếch 20 độ VỀ TRƯỚC so với phương ngang (gần như nhìn sang
+// ngang), đặt cách trục bánh 70 mm về trước, cách đường tâm xe 25 mm. Tia chạm vách bên (xe giữa ô, vách cách tâm
+// 90 - 6 = 84 mm) ở 70 + (84 - 25) x tan 20 = 91.5 mm trước trục, đường tia 59 / cos 20 = 62.8 mm.
+// -> MAZE_SENSE_BEFORE_MM / CURVE_SENSE_BEFORE_MM = SIDE_EYE_LOOK_MM: lúc đọc, mắt nhìn đúng giữa vách bên của ô đó.
+// Mắt gần ngang: lệch ngang 10 mm chỉ dời điểm nhìn ~3.6 mm (mắt 45 độ: 10 mm). Đổi góc: đổi cả SIDE_EYE_TAN
+#define SIDE_EYE_FWD_MM       70.0f
+#define SIDE_EYE_LAT_MM       25.0f
+#define SIDE_EYE_ANGLE_DEG    20.0f           // Từ phương ngang, chếch về trước
+#define SIDE_EYE_TAN          0.36397f        // tan(SIDE_EYE_ANGLE_DEG)
+#define SIDE_EYE_LOOK_MM      (SIDE_EYE_FWD_MM + (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - SIDE_EYE_LAT_MM) * SIDE_EYE_TAN)
+// Số đọc khi xe ở giữa ô (mép thân cách vách 44 mm) theo bảng 01/12/2026 - CHỈ để đối chiếu print_LED, điều khiển dùng mm
+#define WALL_CENTER_L_IR      1510.0f         // IRL thô
+#define WALL_CENTER_R_IR      994.0f          // IRR (bảng mắt phải đo lại 01/12/2026 lần 2; trước 2774)
+// CÓ / KHÔNG CÓ TƯỜNG BÊN: mép thân - vách (mm, IR_L_MM / IR_R_MM) TỪ mức này trở xuống = có tường, xa hơn = không.
+// Dùng chung cho cân giữa ô, né tường, kiểm phía rẽ của cua và giải mê cung (MAZE_SIDE_WALL_MM). 01/12/2026: thay
+// WALL_SIDE_PRESENT_IR 130 (1 số chung cho IRL thô và IRR - với LED mới IRR ~ 2 x IRL nên 2 bên sẽ lệch nhau).
+// Giữa ô 44 mm, lệch 36 mm về phía bên kia vẫn còn thấy (80 mm, IRL ~747 / IRR ~650 theo bảng phải đo lại lần 2).
+// Không tường: vách ô bên cạnh ~224 mm; log 01/12 (LED phải CŨ) IRL ~138 -> ngoài bảng. Mắt phải mới: KHÔNG có tường
+// phải đọc < 650 (bảng: 360 ở 140 mm) - chưa đo, kiểm dR trong print_LED
+#define WALL_SIDE_PRESENT_MM  80.0f
+// MỐC LED GIỮA Ô (01/12/2026, người dùng: "khi xe khởi động ở mode 3, lưu giá trị LED ban đầu làm mốc trung tâm để giữ xe ở
+// giữa; lưu vào bộ nhớ để dùng lâu dài cho mode 1 và 2; chỉ thay đổi khi chọn mode 3"). Cân giữa ô so dL / dR với
+// wall_ctr_l_mm / wall_ctr_r_mm (mặc định SIDE_WALL_EDGE_MM 44, hình học) thay vì 44 cố định: mắt lệch / bảng mm sai vài mm
+// ở 1 bên thì mốc đo bù luôn. Đo: lúc bắt đầu MODE 3, xe đặt GIỮA ô xuất phát (2 bên có vách), trung bình 0.5 s lúc đo lại
+// gyro (robot_hsm.c, ST_PREP_ZERO_GYRO). Lưu cùng mọi bản ghi Flash (flash_storage.h FLASH_MAP_LEDCAL), MODE 1 / 2 nạp lại
+// (mode_manager.c MM_LedCal_*). Đo không hợp lệ (thiếu vách, xe đặt lệch quá xa, đọc nhầm) -> giữ mốc cũ
+#define LEDCAL_MIN_MM         15.0f           // Mỗi bên phải trong [MIN, MAX] (giữa ô 44; lệch tâm tới ~25 mm vẫn nhận)
+#define LEDCAL_MAX_MM         75.0f
+#define LEDCAL_SUM_TOL_MM     30.0f           // |dL + dR - 2 x SIDE_WALL_EDGE_MM| <= mức này (bề rộng lối đi 168 - thân 80 = 88)
+#define LEDCAL_MIN_SAMPLES    100U            // Ít nhất chừng này mẫu 2 ms (0.2 s) xe đứng yên
+#define WALL_CENTER_DEADBAND_MM 10.0f         // Lệch trái/phải > 10 mm so với mốc MODE 3 mới can thiệp IR (03/12/2026)
+#define WALL_CENTER_RETURN_MM   3.0f          // Đang can thiệp -> kéo về trong +-3 mm rồi trả lại MPU6500 + Encoder
 #define WALL_CENTER_KP        60.0f           // Độ lái thêm cho lệch tương đối 1.0 (lệch 5% khoảng cách -> 3 độ)
 #define WALL_CENTER_MAX_DEG   5.0f            // Góc lái thêm tối đa
 #define WALL_CENTER_TAU_S     0.02f           // Lọc thông thấp lệch ngang (s)
 #define WALL_CENTER_FULL_MMS  150.0f          // Dưới tốc độ này góc lái thêm giảm dần theo tốc độ (đứng: 0)
-#define WALL_CENTER_FRONT_IR  600.0f          // Tường trước gần hơn mức này thì thôi cân: mắt bên thấy cả tường trước
-                                              // (log 14/10: không tường bên, IRR ~40 -> ~90 khi IRFR 1000, ~140 khi 1700)
+#define WALL_CENTER_FRONT_IR  1000.0f         // Tường trước gần hơn mức này thì thôi cân: mắt bên thấy cả tường trước
+                                              // (người dùng đặt 01/12/2026, LED mới; trước: 600 - log 14/10 LED cũ:
+                                              // không tường bên, IRR ~40 -> ~90 khi IRFR 1000, ~140 khi 1700)
+// SỬA HỆ HƯỚNG THEO VÁCH BÊN (Wall_FrameUpdate, 01/12/2026; chỉ bản mê cung HSM, wall_frame_enable). Tắt căn tường
+// trước thì không còn gì giữ hệ hướng gyro đúng với lưới mê cung ngoài lùi chạm tường ở ngõ cụt. Mô phỏng 13 mê cung: hệ
+// hướng lệch >= ~1 độ (sai thang gyro 0.16 %, cú ép tường lệch ~1 độ) là chuỗi cua zíc-zắc trôi ngang tới chạm tường.
+// Khi đi thẳng dọc 1 vách liên tục (mép thân - vách <= WALL_FRAME_PRESENT_MM): so độ dời ngang xe TIN theo gyro
+// y_b = tích phân ds sin(hướng gyro - hướng đích lưới) với độ dời THẬT theo khoảng cách tới vách (mắt bên, mm). Hồi quy
+// tuyến tính (y_b +- d) theo quãng đường trên WALL_FRAME_WIN_MM: hệ số góc = sin(lệch hệ hướng) (lái cân giữa ô / né có
+// trong cả 2 vế nên tự triệt). Khớp tốt (RMS dư <= WALL_FRAME_RES_MM) -> trừ WALL_FRAME_GAIN x lệch vào yaw_angle (như
+// căn tường trước đặt lại hướng; hướng đích giữ nguyên). 2 vách: mỗi bên 1 phép hồi quy riêng
+#define WALL_FRAME_PRESENT_MM 70.0f           // Chỉ dùng vách đọc gần hơn mức này (trong bảng đo, xa nhiễu hơn)
+#define WALL_FRAME_WIN_MM     150.0f          // Cửa sổ hồi quy (mm đi được)
+#define WALL_FRAME_MIN_N      30              // Ít nhất chừng này mẫu (2 ms) trong cửa sổ
+#define WALL_FRAME_RES_MM     2.0f            // RMS dư lớn hơn (vách gồ ghề, cột, đọc nhầm) -> bỏ cửa sổ đó
+#define WALL_FRAME_MAX_DEG    4.0f            // Lệch tính ra lớn hơn -> không tin (vách không song song / đọc nhầm)
+#define WALL_FRAME_GAIN       0.5f            // Sửa 1 nửa mỗi cửa sổ (2 vách / nhiều cửa sổ hội tụ dần, ít giật lái)
+#define WALL_FRAME_MIN_MMS    100.0f          // Chậm hơn: không đo (quãng ngắn, IR lệch theo thời gian)
+// HIỆU CHỈNH VỊ TRÍ DỌC ENCODER THEO CẠNH MẤT TƯỜNG (Post-Edge Calibration, 03/12/2026):
+// Không gán đè dist_left_mm / dist_right_mm về 0; chỉ dịch gốc đoạn thẳng move_start_mm (hoặc mốc cua cv_s_*).
+// Chỉ bắt cạnh MẤT TƯỜNG (Có tường >= 40 mm -> Không tường, IR tụt qua 0.5 * IR_base):
+//   Mép cột ở k*180 + 96 mm, mắt bên chiếu trước trục 91.5 mm -> tâm tia rời cột lúc s_thật = k*180 + 4.5 - 0.364*(d_base - 44).
+//   Cửa sổ bảo vệ |corr| <= 20 mm; mỗi cột k sửa tối đa 1 lần.
+#define POST_EDGE_OFFSET_MM       4.5f        // Vị trí trục bánh sau tâm ô k lúc tia IR rời mép cột (96.0 - 91.5 = 4.5 mm)
+#define POST_EDGE_MIN_WALL_MM     40.0f       // Phải thấy vách ổn định liên tục >= 40 mm trước cột mới cho phép bắt cạnh
+#define POST_EDGE_PLATEAU_MAX_MM  58.0f       // d <= mức này coi là đang trong lòng vách (trên mức này khóa nền IR_base)
+#define POST_EDGE_DROP_RATIO      0.50f       // Ngưỡng bắt cạnh: IR trung vị 3 mẫu tụt xuống dưới 50% IR_base
+#define POST_EDGE_DROP_SPAN_MM    50.0f       // Phải tụt qua 50% trong vòng 50 mm kể từ lúc rời lòng vách, quá thì hủy
+#define POST_EDGE_MAX_CORR_MM     20.0f       // Cửa sổ bảo vệ +-20 mm (tránh nhảy nhầm ô nếu có vật lạ / nhiễu)
+#define POST_EDGE_MIN_SPEED_MMS   80.0f       // Tốc độ tối thiểu để cập nhật và hiệu chỉnh theo cạnh cột
+extern uint8_t post_edge_enable;              // 1: bật đồng bộ cạnh mất tường trên lưới ô (mặc định bật ở mê cung HSM)
+extern volatile uint16_t post_edge_fixes;     // Số lần đã hiệu chỉnh vị trí dọc theo cạnh mất tường
+extern volatile float post_edge_last_mm;      // Sai số dọc vừa bù ở lần gần nhất (mm, dương = encoder đếm dư)
 // TỰ CĂN VUÔNG GÓC (trong ngắt, chế độ đứng giữ hướng; Wall_Align chờ nó xong): 2 mắt trước đã quy đổi cùng
 // thang -> vuông góc khi FL = FR.
 //   Lệch r = (FL - FR) / (FL + FR). Độ nhạy g = r thay đổi / độ quay và CHIỀU của nó phụ thuộc cách gắn mắt
@@ -168,11 +333,13 @@
 // Độ chính xác bị giới hạn bởi bảng quy đổi FL -> FR: xe này g ~ 0.0032 / độ ở IR ~1100 (log 19:20: lệch phải ~5 độ
 // <-> r +0.016) -> 2 mắt lệch 1% ~ căn sai ~1.5 độ. Đặt xe VUÔNG GÓC THẬT (áp ê-ke) ở IR ~1100, đọc cột r của
 // print_LED rồi ghi vào WALL_R_OFFSET để bù (căn tường luôn diễn ra ở ~WALL_TARGET_IR nên chỉ cần đúng ở đó)
-#define WALL_PRESENT_IR       600.0f          // CHỈ coi là có tường trước khi CẢ 2 mắt trước >= mức này
+#define WALL_PRESENT_IR       800.0f          // CHỈ coi là có tường trước khi CẢ 2 mắt trước >= mức này
+                                              // (người dùng đặt 01/12/2026, LED mới; trước: 600)
 #define WALL_R_OFFSET         0.0f            // r lúc xe vuông góc thật (bù sai số bảng quy đổi)
-#define WALL_DIST_TOL_IR      25.0f           // Trước khi căn: mắt trước cao hơn WALL_TARGET_IR quá mức này thì lùi về đích
+#define WALL_DIST_TOL_IR      120.0f          // Trước khi căn: mắt trước cao hơn WALL_TARGET_IR quá mức này thì lùi về đích
+                                              // (ở ~3 cm IR đổi ~110 / mm -> ~1 mm; trước 25 ở 1700 LED cũ)
                                               // (quay căn đưa 1 mắt lại gần thêm ~4%, vẫn dưới WALL_STOP_IR)
-#define WALL_DIST_START_IR    60.0f           // Trước khi căn: mắt trước gần hơn thấp hơn WALL_TARGET_IR quá mức này
+#define WALL_DIST_START_IR    350.0f          // Trước khi căn: mắt trước gần hơn thấp hơn WALL_TARGET_IR quá mức này (~3 mm)
                                               // thì tiến tới đích (dừng sớm theo tốc độ tăng IR, WALL_STOP_LEAD_S)
 #define WALL_CREEP_MMS        30.0f           // Vận tốc tiến / lùi khi chỉnh khoảng cách tới tường
 #define WALL_APPROACH_MAX_MM  200.0f          // Tiến quá chừng này mà chưa tới đích (tường lùi theo?) -> thôi căn
@@ -183,7 +350,7 @@
 // xong (tiến / lùi về đích, chờ đứng yên, quay thử, quay chỉnh, đo lại gyro) -> thôi căn (WS_FAIL): giữ hướng đang giữ,
 // MPU không đổi. Đứng giữ hướng thì chỉ thử lại khi mất tường rồi có lại; Wall_Align trả về 0. Sim: căn bình thường
 // 1-1.5s, phải bò tới tường ~30mm rồi căn ~2.5-3s (2500 đã cắt mất trường hợp này)
-#define WALL_ALIGN_MAX_MS     4000
+#define WALL_ALIGN_MAX_MS     2500
 #define WALL_ALIGN_TIMEOUT_MS (WALL_ALIGN_MAX_MS + 500)   // Wall_Align chờ tối đa (dự phòng, ngắt tự thôi trước)
 #define WALL_PROBE_DEG        4.0f            // Góc quay thử để đo độ nhạy g (chỉ lần đầu, hoặc sau 1 lần căn hỏng)
 #define WALL_MIN_GAIN         0.002f          // |g| nhỏ hơn (r đổi < 0.2% / độ) -> không phải tường phẳng, không căn
@@ -199,6 +366,7 @@
 // Bộ PID (dùng cho vòng vận tốc động cơ)
 typedef struct {
     float Ks;            // Feedforward bù ma sát: PWM tối thiểu để bánh bắt đầu quay (cộng theo chiều)
+    float Ks_rev;        // Như Ks nhưng cho chiều LÙI (vận tốc đặt < 0). 0 = dùng Ks (bánh trái lùi kẹt hơn, 01/12/2026)
     float Kf;            // Feedforward: PWM ước lượng cho 1 mm/s vận tốc đặt
     float Ka;            // Feedforward gia tốc: PWM cho 1 mm/s^2 (bù quán tính, = Kf * hằng số thời gian động cơ)
     float Kp;
@@ -209,6 +377,7 @@ typedef struct {
     float prev_setpoint; // Vận tốc đặt lần trước, dùng tính gia tốc cho Ka
     float out_min;
     float out_max;
+    float ff_extra;      // Feedforward thêm do Motor_Speed_Control đặt mỗi chu kỳ (phần quay của thân xe, xem ROT_*)
 } PID_TypeDef;
 // 1 mẫu ghi đáp ứng bước (mm/s và PWM, làm tròn thành số nguyên)
 typedef struct {
@@ -234,6 +403,8 @@ void Motor_SetPWM(int32_t left, int32_t right);   // Duty trực tiếp (test ta
 
 // ===== GỌI TRONG NGẮT =====
 void Motor_Speed_Tick(void);              // Ngắt TIM9 mỗi 2ms: đọc encoder + chạy PID vận tốc
+void Motor_EncoderCounts(uint16_t *left, uint16_t *right);   // Số đếm Motor_Speed_Tick vừa đọc (thô)
+void *Spin_BorrowBuffer(uint32_t *bytes);  // Mượn bộ đệm Gyro_Spin_Calibrate (36KB) khi nó không chạy, NULL nếu đang chạy
 
 // ===== PID =====
 float PID_Compute(PID_TypeDef *pid, float setpoint, float measure, float dt);
@@ -242,11 +413,14 @@ float Ramp(float current, float target, float max_step);
 
 // ===== VÒNG NGOÀI: ĐI ĐÚNG QUÃNG ĐƯỜNG + GIỮ HƯỚNG / QUAY BẰNG GYRO =====
 // Các hàm dưới CHỜ tới khi xe tới đích và dừng hẳn (gọi ở luồng chính, không gọi trong ngắt).
-// Trả về 1: xong, 0: bị hủy (lệch hướng quá MOTION_ABORT_DEG / quá MOTION_TIMEOUT_MS / IMU, động cơ chưa sẵn sàng)
+// Trả về 1: xong, 0: bị hủy (quay / cua lệch hướng quá MOTION_ABORT_DEG / quá MOTION_TIMEOUT_MS / IMU, động cơ chưa
+// sẵn sàng / bị nhấc hoặc va chạm). Đi thẳng không hủy theo lệch hướng (25/10/2026)
 extern float dist_left_mm, dist_right_mm; // Quãng đường cộng dồn từ vận tốc encoder (mm)
 extern float odo_x_mm, odo_y_mm;          // Vị trí ước lượng (encoder + gyro), gốc = lúc gọi Motion_Begin()
-void    Motion_Begin(void);               // Lấy vị trí + hướng hiện tại làm gốc (xe đứng yên)
-// Đi thẳng dist_mm (âm = lùi) với tốc độ tối đa speed_mms (giới hạn MAX_SPEED_MMS), giữ hướng bằng gyro.
+void    Motion_Begin(void);               // Lấy vị trí + hướng hiện tại làm gốc (xe đứng yên), đo lại gyro (chặn ~0.5s)
+void    Motion_SetOrigin(void);           // Như Motion_Begin nhưng không đo lại gyro (không chặn)
+// Đi thẳng dist_mm (âm = lùi) với tốc độ tối đa speed_mms (KHÔNG giới hạn, chỉ bị chặn bởi sức động cơ, xem
+// STRAIGHT_PWM_HEADROOM), giữ hướng bằng gyro.
 // speed_mms = 0 hoặc dist_mm = 0: ĐỨNG GIỮ HƯỚNG - không đi, KHÔNG CHỜ (trả về ngay), ngắt TIM9 giữ mãi tới lệnh
 // chuyển động khác (Move_Straight đi / Turn_Angle / Motor_SetSpeed / Motor_Stop). Xoay tay lệch đi thì xe tự
 // quay về hướng cũ (theo đường ngắn nhất). Hướng giữ = hướng đích hiện tại (Motion_Begin() trước = hướng lúc đó).
@@ -262,37 +436,448 @@ uint8_t Move_Straight(float dist_mm, float speed_mms);
 // tuyệt đối được sửa theo tường, lệnh quay sau đó tính từ hướng đúng. Xong thì phanh đứng yên.
 // Trả về 1: xong, 0: không có tường / căn không được (hướng đích giữ nguyên, MPU không đổi)
 uint8_t Wall_Align(void);
-extern uint8_t wall_guard;                // 1 (mặc định): dừng trước tường + tránh tường bên + căn tường khi đứng, 0: tắt
+// Bản KHÔNG CHẶN (giải mê cung): Wall_Align_Begin() (0: không bắt đầu được) rồi gọi Wall_Align_Poll() mỗi vòng lặp
+// tới khi khác WALL_ALIGN_BUSY. Kết quả như Wall_Align (lỗi thì hướng đích giữ nguyên, MPU không đổi)
+#define WALL_ALIGN_BUSY       0U
+#define WALL_ALIGN_OK         1U
+#define WALL_ALIGN_FAILED     2U
+uint8_t Wall_Align_Begin(void);
+uint8_t Wall_Align_Poll(void);
+// ===== LÙI CHẠM TƯỜNG SAU: VUÔNG GÓC CƠ HỌC (Back_Align, 30/11/2026, người dùng) =====
+// Xe đứng ở tâm ô, tường SAU lưng (vd ngõ cụt sau khi quay đầu, ô xuất phát). Các bước:
+//   1. Lùi chậm BACK_APPROACH_MMS giữ hướng gyro, tới khi 1 bánh không có xung encoder BACK_STALL_MS (đuôi chạm tường).
+//      Lùi quá BACK_MAX_MM chưa chạm: không có tường -> chạy về chỗ cũ, báo hỏng
+//   2. Ép cả 2 bánh lùi hở vòng liên tục (30/11/2026, người dùng: ép lâu hơn), PWM tăng dần BACK_PUSH_PWM0 ->
+//      BACK_PUSH_DUTY, bánh bên CHƯA chạm thêm BACK_PUSH_EXTRA (tới BACK_PUSH_PWM_MAX): thân xoay tới khi cả 2 góc đuôi áp
+//      phẳng = VUÔNG GÓC CƠ HỌC. Ép ít nhất BACK_PUSH_MIN_MS, xong khi gyro đứng BACK_STILL_MS (tối đa BACK_PUSH_MAX_MS).
+//      Không dừng sớm vì 1 bánh khựng (bản trước dừng ngay khi bánh tự do khựng do ma sát sàn -> xe còn chéo)
+//   3. Phanh, đứng yên BACK_SETTLE_MS. Đo lại offset gyro Z (BACK_REZERO_GYRO: đang áp tường, đứng yên tuyệt đối)
+//   4. Sửa gyro: hướng gyro = hướng đích đang giữ (pháp tuyến tường) + BACK_HEADING_OFFSET_DEG. Thân xoay khi ép hoặc
+//      gyro lệch quá BACK_MAX_ROT_DEG (đuôi chạm cột / tường không phẳng) thì không đặt
+//   5. Sửa vị trí (sai số encoder dồn lại): trục xe lúc áp tường cách mặt tường đúng BACK_AXLE_TO_TAIL_MM -> chạy tới
+//      BACK_FWD_MM là về đúng tâm ô
+// Va chạm: lùi 80 mm/s thì vận tốc mất < 0.12 m/s (COLLISION_DV_THRESHOLD_MS) -> collision.c không báo; lúc ép PID tắt.
+// CẦN ĐO trên xe (Back_Align_Test in giá trị): BACK_AXLE_TO_TAIL_MM (tài liệu chỉ ghi "trục cách 1 đầu xe 30 mm",
+// không rõ đầu nào), đuôi xe phẳng + vuông góc trục (lệch thì BACK_HEADING_OFFSET_DEG), BACK_PUSH_DUTY (đủ xoay thân,
+// bánh không trượt)
+#define BACK_ALIGN_BUSY       0U
+#define BACK_ALIGN_OK         1U
+#define BACK_ALIGN_FAILED     2U
+uint8_t Back_Align_Begin(void);           // Không chặn. 0: không bắt đầu được (động cơ khóa / IMU chưa sẵn sàng / bị nhấc)
+uint8_t Back_Align_Poll(void);            // Gọi mỗi vòng lặp tới khi khác BACK_ALIGN_BUSY
+void    Back_Align_Abort(void);           // Hủy giữa chừng (Maze_Pause): phanh, thôi
+uint8_t Back_Align(void);                 // Bản chặn: 1 xong (đã sửa hướng + vị trí), 0 hỏng
+typedef struct {
+    uint8_t result;                       // BACK_ALIGN_OK / BACK_ALIGN_FAILED (0: chưa chạy)
+    uint8_t contact;                      // 1: đã chạm tường
+    uint8_t first_side;                   // Bánh mất xung trước: 1 trái, 2 phải, 3 cùng lúc
+    uint8_t snapped;                      // 1: đã đặt lại hướng gyro
+    uint8_t zero_ok;                      // 1: đo lại offset gyro được
+    float   contact_mm;                   // Quãng đã lùi tới lúc chạm (mm)
+    float   pos_err_mm;                   // contact_mm - BACK_FWD_MM: trục lệch tâm ô trước khi căn (dương = lệch về phía trước)
+    float   gyro_err_deg;                 // Hướng gyro lúc áp tường - pháp tuyến tường: sai số gyro đã sửa (độ)
+    float   push_rot_deg;                 // Thân xe xoay khi ép (độ) = xe lệch tường bao nhiêu lúc chạm
+    float   push_ms;                      // Thời gian ép
+    float   pivot_ms, pivot_enc_deg;      // Xoay quanh bánh đã chạm: thời gian, góc theo encoder (độ)
+    float   pivot_pwm;                    // PWM hở vòng bánh tự do đã lên tới lúc xoay
+    float   bias_old_dps, bias_new_dps;   // Offset gyro Z trước / sau khi đo lại (độ/s)
+    uint8_t false_contacts;               // Số lần "chạm" giả (ép mà 2 bánh vẫn lùi tiếp) trước khi chạm thật
+} BackAlignInfo;
+const BackAlignInfo *Back_Align_Info(void);   // Kết quả lần gần nhất
+// Thử trên xe: xe ở TÂM 1 ô, tường sau lưng. `runs` lần, mỗi lần che mắt IR trái để chạy (có thể xoay / dời xe bằng
+// tay trước). Lần 3k+1 cộng BACK_TEST_YAW_DEG (+/- xen kẽ) vào gyro, lần 3k+2 chạy tới BACK_TEST_POS_MM trước (sai số
+// giả, xem lần căn có sửa đúng không). In USB như Straight_Test (bài 9 của tools/motor_char_report.py)
+void Back_Align_Test(uint8_t runs);
+// ĐO SAI SỐ MPU6500 CHỈ VỚI 1 TƯỜNG (Gyro_Wall_Test, 30/11/2026, người dùng: "chỉ có 1 bức tường, dùng căn chỉnh vật lý
+// để MPU6500 lấy mẫu phân tích sai số"). Đuôi xe áp tường, 2 tiếng bíp, che mắt IR trái. Tiến 30 mm + Back_Align làm
+// mốc (hướng thật = pháp tuyến tường), đứng yên GW_STATIC_MS (offset còn dư, nhiễu, trôi), rồi `reps` lần x mỗi tốc độ
+// GW_RATES x trái / phải: tiến GW_SPIN_FWD_MM -> quay tại chỗ đúng GW_TURNS x 360 độ theo gyro (Turn_Angle) -> lùi về ->
+// Back_Align: hướng thật lúc áp lại = mốc + 360 x n -> gyro sai bao nhiêu độ. Trái / phải ngược dấu = sai độ nhạy ->
+// YAW_SCALE; cùng dấu = offset trôi. Theo tốc độ: độ nhạy có tuyến tính không. In USB (bài 10 của motor_char_report.py)
+void Gyro_Wall_Test(uint8_t reps);
+#define GW_RATES                  { 180.0f, 360.0f, 540.0f }   // Tốc độ quay tại chỗ (độ/s)
+#define GW_N_RATES                3
+#define GW_TURNS                  1       // Số vòng mỗi lần (1 vòng: gyro sai 1 % = 3.6 độ, đủ để Back_Align áp phẳng)
+#define GW_SPIN_FWD_MM            70.0f   // Từ tâm ô ra thêm chừng này mới quay (thân quét ~81 mm quanh trục)
+#define GW_STATIC_MS              10000U  // Đứng yên đo offset / nhiễu
+#define GW_DECIM                  15      // Ghi 1 mẫu / 30 ms
+extern float turn_speed_dps;              // Tốc độ quay tại chỗ tối đa của Turn_Angle (mặc định TURN_SPEED_DPS)
+#define BACK_AXLE_TO_TAIL_MM      30.0f   // Trục bánh -> mép đuôi xe (mm). CHƯA ĐO (Back_Align_Test in số đo)
+#define BACK_WALL_HALF_MM         6.0f    // Nửa bề dày tường (tường 12 mm)
+#define BACK_FWD_MM               (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - BACK_AXLE_TO_TAIL_MM)  // Áp tường -> tâm ô
+#define BACK_APPROACH_MMS         80.0f   // Lùi tới tường (mm/s)
+#define BACK_MAX_MM               (BACK_FWD_MM + 40.0f)   // Lùi quá chừng này chưa chạm: không có tường
+#define BACK_STALL_MS             40      // 1 bánh không có xung chừng này = chạm (80 mm/s: 1 xung / 16 ms)
+#define BACK_MIN_MOVE_MM          2.0f    // Chỉ xét chạm khi CẢ 2 bánh đã lùi chừng này (bánh khựng lúc khởi động != chạm)
+// Chạm GIẢ (30/11/2026, Curve_Test trên xe: 4/10 lần "chạm" khi mới lùi 10-34 mm, xe còn cách tường 20-44 mm: lúc khởi
+// động trên sàn bánh mới 33-66 mm/s = ~40 ms/xung = đúng BACK_STALL_MS; ép hở vòng không có tường -> xe lao lùi, quay
+// -165 độ/s rồi đập tường, thân vặn 5-14 độ). Nên: chỉ xét chạm khi CẢ 2 bánh đã đạt BACK_ARM_FRAC x vận tốc lùi (hoặc
+// đã lùi BACK_ARM_MS), và lúc ép nếu CẢ 2 bánh vẫn lùi thêm > BACK_FALSE_MM = không có tường -> quay lại lùi tìm tường
+#define BACK_ARM_FRAC             0.75f
+#define BACK_ARM_MS               400
+#define BACK_FALSE_MM             4.0f    // Tường thật: bánh bên chạm gần như không lăn (xe xoay quanh góc đuôi)
+#define BACK_FALSE_MAX            3       // Quá chừng này lần chạm giả: hỏng
+#define BACK_PUSH_PWM0            700     // Ép: PWM lúc đầu (> ma sát tĩnh trên sàn ~480-680)
+#define BACK_PUSH_DUTY            1400    // ... tăng tới chừng này cả 2 bánh (PWM_MAX 2168)
+#define BACK_PUSH_EXTRA           400     // ... bánh bên CHƯA chạm thêm chừng này để kéo thân xoay áp phẳng
+#define BACK_PUSH_EXTRA_MS        400     // ... chỉ trong chừng này ms đầu, sau đó 2 bánh đều (không vặn xe lệch)
+#define BACK_PUSH_PWM_MAX         1800    // ... không quá chừng này (~5 V lên động cơ đang bị chặn)
+#define BACK_PUSH_RATE            3000.0f // ... tăng PWM / s
+#define BACK_PUSH_MIN_MS          1200    // Ép ít nhất chừng này (không dừng sớm dù 1 bánh khựng)
+#define BACK_PUSH_MAX_MS          2500    // Ép nhiều nhất
+#define BACK_STILL_MS             150     // Sau BACK_PUSH_MIN_MS: gyro < BACK_SQUARE_DPS liên tục chừng này = đã áp phẳng, thôi ép
+#define BACK_SQUARE_DPS           3.0f
+#define BACK_PIVOT_MAX_DEG        25.0f   // Thân xoay quá chừng này khi ép: chạm cột / tường không phẳng -> hỏng
+#define BACK_SETTLE_MS            80      // Phanh đứng yên chừng này rồi mới đo / đặt hướng
+#define BACK_MAX_ROT_DEG          15.0f   // Xoay khi ép / lệch gyro quá mức này: không đặt lại hướng
+// MÊ CUNG (HSM, Motion_AlignBackSnap; các bài test Back_Align vẫn đặt mọi lần): chỉ đặt lại hướng khi gyro lệch hướng ép
+// >= mức này. Lệch nhỏ hơn độ chính xác của cú ép -> tin gyro (01/12/2026: tắt căn tường trước thì lùi chạm tường là mốc
+// hướng duy nhất; mô phỏng 13 mê cung: đặt mọi lần, ép để thân lệch ~1 độ -> hệ hướng lệch ~1-1.4 độ, chuỗi cua zíc-zắc
+// trôi ngang tới chạm tường ở 10/13 mê cung; không đặt: 13/13). Gyro trôi / sai thang lớn hơn thì cú ép vẫn sửa
+#ifndef BACK_SNAP_MIN_DEG
+#define BACK_SNAP_MIN_DEG         1.5f
+#endif
+#define BACK_HEADING_OFFSET_DEG   0.0f    // Hướng thân khi áp tường - pháp tuyến tường (đuôi không vuông góc trục)
+#define BACK_REZERO_GYRO          1       // 1: đo lại offset gyro Z lúc áp tường (0.5 s)
+#define BACK_FWD_MMS              200.0f  // Chạy tới tâm ô sau khi căn
+#define BACK_ALIGN_TIMEOUT_MS     8000    // Cả lần căn quá chừng này (kẹt): phanh, báo hỏng
+#define BACK_TEST_YAW_DEG         4.0f    // Back_Align_Test: sai số gyro giả
+#define BACK_TEST_POS_MM          15.0f   // Back_Align_Test: sai số vị trí giả
+extern uint8_t wall_guard;               // 1 (mặc định): dừng trước tường + tránh tường bên + căn tường khi đứng, 0: tắt
+extern uint8_t wall_avoid_enable;        // 1 (mặc định AVOID_ENABLE): bật né tường / vật tức thời (Wall_Avoid)
+extern volatile uint32_t wall_avoid_ticks;  // Số chu kỳ 2 ms đã né (từ lúc bật nguồn)
+extern volatile float wall_avoid_min_gap;   // Khe dự đoán nhỏ nhất (mm) lúc né theo mắt bên (99 = chưa né)
+extern uint8_t curve_side_check;         // 1 (mặc định): cua cong kiểm mắt phía rẽ ở CURVE_SENSE_BEFORE_MM, có tường thì hủy cua
 extern uint8_t wall_center;               // 1 (mặc định): đi thẳng tới thì cân giữa ô theo tường bên (WALL_CENTER_), 0: tắt
+extern volatile float wall_ctr_l_mm;      // Mốc giữa ô (mép thân - vách khi giữa ô) bên trái / phải (mm), xem LEDCAL_*
+extern volatile float wall_ctr_r_mm;
+// Cờ trạng thái đi giữa ô (WALL_CENTER_DEADBAND_MM = 10 mm):
+//   WALL_CENTER_STATE_IN_CENTER (1): xe đang đi giữa ô (chạy thuần MPU6500 + Encoder)
+//   WALL_CENTER_STATE_CORRECT   (0): lệch > 10 mm so với mốc trái/phải MODE 3 -> IR đang kéo về giữa ô
+#define WALL_CENTER_STATE_CORRECT   0U
+#define WALL_CENTER_STATE_IN_CENTER 1U
+extern volatile uint8_t wall_center_in_cell;
+void Wall_CenterRef_Set(float l_mm, float r_mm);   // Luồng chính, xe đứng yên (2 float ghi lúc tắt ngắt)
+void Wall_CenterRef_Default(void);                 // Về SIDE_WALL_EDGE_MM cả 2 bên
+extern uint8_t wall_frame_enable;         // 1 (bản mê cung HSM): sửa hệ hướng gyro theo vách bên khi đi thẳng (WALL_FRAME_*)
+extern volatile uint16_t wall_frame_fixes;   // Số lần đã sửa hệ hướng theo vách bên
+extern volatile float wall_frame_last_deg;   // Lần sửa gần nhất (độ, đã nhân WALL_FRAME_GAIN)
+// Gỡ lỗi MODE 1 (solving_maze.h MAZE_RECOVER_*): luồng chính, xe đứng (ST_RUN_DECIDE). Hướng lưới gần hướng đích nhất
+// (bội 90 độ từ hướng lúc đặt gốc, Motion_SetOrigin / Motion_SetOriginISR). Lệch hướng gyro < min_deg: đặt hướng đích = hướng
+// lưới, trả 0. Lớn hơn: đặt hướng đích = hướng hiện tại, trả góc cần quay (dương = trái) để gửi lệnh quay tại chỗ
+float Motion_RecoverHeading(float min_deg);
 // ĐI THẲNG KHÔNG CHỜ (giải mê cung chạy liên tục, solving_maze.c): như Move_Straight nhưng trả về ngay; đổi đích
 // khi đang chạy (kéo dài: chạy tiếp không giảm tốc, rút ngắn: hãm vừa kịp dừng ở đích mới). Không tự căn tường
 #define MOTION_STATUS_RUNNING 0U              // Đoạn đang chạy
 #define MOTION_STATUS_DONE    1U              // Tới đích, đã đứng yên
 #define MOTION_STATUS_WALL    2U              // Dừng sớm vì tường trước (IR >= WALL_TARGET_IR)
 #define MOTION_STATUS_FAIL    3U              // Hủy: lệch hướng / nhấc xe / chưa sẵn sàng / bị lệnh khác cắt
+#define MOTION_STATUS_CURVE_BLOCKED  4U       // Cua cong hủy vì phía rẽ có tường: xe đứng ở tâm ô góc, hướng cũ
 uint8_t Move_Straight_Begin(float dist_mm, float speed_mms);   // 0: không chạy được
 void    Move_Straight_SetTarget(float dist_mm);                // Quãng đường đích mới (từ lúc Begin)
 float   Move_Straight_Traveled(void);                          // Quãng đường đã đi từ lúc Begin (mm)
 uint8_t Motion_Status(void);                                   // MOTION_STATUS_*
+// ĐIỂM HÃM của đoạn đang chạy: từ quãng đường dist_mm (cùng gốc Move_Straight_Traveled) trở đi v <= v_mms, trước đó
+// hãm theo sqrt (MOVE_DECEL_MMS2) để tới đó đúng v_mms. v_mms <= 0: bỏ điểm hãm. Move_Straight_Begin xóa điểm hãm
+void    Move_Straight_SetSlowPoint(float dist_mm, float v_mms);
+// CUA CONG NỐI TIẾP, XE KHÔNG DỪNG (giải mê cung): đang đi thẳng tới (Move_Straight_Begin) thì đổi sang cua cong 90 độ
+// (dir +1 trái, -1 phải) qua tâm ô góc cách gốc đoạn corner_mm. Ra khỏi cung, ngắt tự chuyển sang ĐI THẲNG theo hướng
+// mới (như Move_Straight_Begin) và tăng Motion_CurveExits(): gốc đoạn mới = tâm ô góc (Move_Straight_Traveled tính từ
+// đó), đích exit_mm, giữ vận tốc cuối cung tới khi có điểm hãm mới. Chưa ra cung: Move_Straight_Traveled vẫn tính theo
+// đoạn cũ; phía rẽ có tường -> hủy cua, dừng ở tâm ô góc (MOTION_STATUS_CURVE_BLOCKED).
+// Trả 0 (đoạn thẳng chạy tiếp như cũ): không phải đang đi thẳng tới, đã quá gần / qua đầu cung, hoặc đang quá nhanh để
+// hãm kịp về vận tốc đầu cung -> người gọi tự xử lý (vd dừng ở tâm ô góc rồi quay tại chỗ)
+uint8_t Move_Straight_ChainTurn(int8_t dir, float corner_mm, float exit_mm);
+uint8_t Motion_CurveExits(void);          // Đếm số lần cua nối đã ra cung (quấn 255 -> 0): khác số lúc nối = đã sang đoạn mới
+float   Smooth_Turn_Speed(void);          // Tốc độ VÀO cua tự tính (đầu cung, mm/s, xem VẬN TỐC DỌC CUNG bên dưới)
 uint8_t Turn_Angle(float deg);            // Quay tại chỗ: dương = trái, âm = phải
+uint8_t Turn_Angle_Begin(float deg);      // Như trên nhưng không chờ: theo dõi bằng Motion_Status(), 0 = không quay được
 uint8_t Turn_Left(float deg);
 uint8_t Turn_Right(float deg);
 float   Robot_Heading(void);              // Hướng xe (độ), dương = trái, không quấn về +-180
+
+// ===== CUA CONG 90 ĐỘ (Smooth turn, 22/10/2026). Giải mê cung dùng bản nối tiếp Move_Straight_ChainTurn (ở trên):
+//       cùng quỹ đạo nhưng vào cua từ đoạn thẳng đang chạy và ra cua đi thẳng tiếp, không dừng. Smooth_Turn_Begin dưới
+//       đây là bản đứng riêng (bắt đầu + kết thúc đứng yên ở tâm ô) cho Smooth_Turn_Test / Turn_Left / Turn_Right =====
+// Chạy trong ngắt TIM9 (MOTION_CURVE), không chặn. Quỹ đạo tính theo QUÃNG ĐƯỜNG encoder s (không theo thời gian) ->
+// hình dạng cua không đổi khi tốc độ thật lệch tốc độ đặt. Gốc: trục bánh ở tâm 1 ô, nhìn thẳng hành lang.
+//   Pha A (tiếp cận): đi thẳng (giữ hướng gyro + cân giữa ô), hãm theo sqrt để tới ĐẦU CUNG đúng vận tốc đầu cung.
+//     Đầu cung = tâm ô góc - D, D tính từ hình học quỹ đạo (không lấy biên ô). Trục còn cách tâm ô góc
+//     CURVE_SENSE_BEFORE_MM: mắt bên phía rẽ phải thấy TRỐNG (> WALL_SIDE_PRESENT_MM), không thì hủy cua, dừng ở tâm
+//     ô góc (MOTION_CURVE_BLOCKED). Tường trước gần bất thường (>= WALL_TARGET_IR) -> dừng (MOTION_WALL).
+//   Pha B (cung): độ cong theo quãng đường k(s) = (pi/L) sin^2(pi s/L), tổng góc đúng 90 độ. Độ cong VÀ tốc độ đổi độ
+//     cong đều liên tục -> gia tốc bánh không nhảy bậc (hình thang độ cong thì có). Vận tốc tâm v theo bảng VẬN TỐC
+//     DỌC CUNG (bên dưới: chậm nhất giữa cung). Vận tốc góc mẫu w = k(s) v,
+//     bánh: v_trai = v - w b/2, v_phai = v + w b/2 (PID vận tốc + ramp MAX_ACCEL như mọi chế độ khác, không đặt PWM).
+//     Phản hồi: hướng đích = góc mẫu theta(s) (liên tục) + sửa lệch ngang; PD hướng (HEADING_KP / KD, khâu D so với
+//     vận tốc góc mẫu). Lệch ngang = vị trí odometry (s encoder x hướng gyro) so với quỹ đạo mẫu tích phân cùng s.
+//     Góc = gyro (Robot_Heading); encoder dùng cho quãng đường / vị trí và đối chiếu: chênh góc encoder - gyro trong
+//     cung báo trượt bánh / TRACK_WIDTH sai (in trong báo cáo).
+//   Pha C (ra): độ cong về 0 trơn (sin^2) nên vận tốc góc mẫu cua -> thẳng không nhảy. Giữ hướng đích = h0 +- 90
+//     (tuyệt đối, KHÔNG reset góc). Giữ vận tốc cuối cung tới khi lệch hướng < CURVE_SETTLE_DEG và lệch ngang < CURVE_SETTLE_MM
+//     mới tăng tốc lại, kèm giảm tốc / dừng trước tường như đi thẳng. Xong khi đủ quãng đường + đứng yên.
+// HÌNH HỌC (scratchpad/curve/geom.py, thân 100x80, trục cách đuôi 30, ô 180, tường 12, ô góc kín trừ lối vào/ra):
+//   L (cung)  D     R_min  v_banh_trong/v  hở nhỏ nhất (mũi ngoài)
+//   120      70.1   38.2   +0.01          19.4 mm
+//   140      81.8   44.6   +0.15          21.3 mm   <- chọn: bánh trong vẫn tiến, đầu cung trước điểm đọc mắt bên (90)
+//   160      93.5   50.9   +0.25          23.1 mm      (D > 90: cung bắt đầu trước khi kịp đọc phía rẽ)
+//   < 130: bánh trong phải quay lùi (ma sát tĩnh ~470 PWM khi đổi chiều). Quay tại chỗ quét 80.6 mm từ trục.
+// VẬN TỐC DỌC CUNG tự tính 1 lần (bảng 71 điểm, Motor_Init): tại mỗi điểm lớn nhất có thể mà vẫn giữ bánh ngoài <=
+//   CURVE_WHEEL_MAX_MMS, gia tốc ngang <= CURVE_A_LAT_MAX_MMS2 (bám đường), gia tốc từng bánh (đổi tốc + đổi độ cong)
+//   <= CURVE_A_WHEEL_MAX_MMS2 (< MAX_ACCEL_MMS2 để ramp không méo quỹ đạo), gia tốc tâm <= MOVE_DECEL_MMS2 khi hãm /
+//   CURVE_EXIT_ACCEL_MMS2 khi tăng. Độ cong lớn nhất ở giữa cung nên chỉ ở đó bị bánh ngoài chặn; đầu / cuối cung
+//   (độ cong 0) nhanh hơn: xe vào cua nhanh, tự hãm dần tới giữa cung rồi tăng lại (24/10/2026; trước đó cả cung 1 tốc
+//   độ = tốc độ giữa cung nên xe phải hãm sâu trước cua). L = 140: giữa cung ~243 mm/s (bánh ngoài 1.85 v = 450, ngang
+//   0.13g), đầu / cuối cung ~334 mm/s (bị chặn bởi gia tốc bánh do đổi độ cong ở 1/4 cung)
+#define CURVE_ARC_LEN_MM          130.0f      // Chiều dài cung cơ sở tối ưu (D = 76.0 mm, R_min = 41.4 mm, bánh trong +0.082 v,
+                                              // đoạn thẳng giữa 2 lần cua liên tiếp k=1 tăng từ 16.4 lên 28.1 mm)
+#define CURVE_CELL_MM             180.0f      // Kích thước ô (Smooth_Turn_Left_90 / Right_90: từ tâm ô tới tâm ô)
+#define CURVE_V_MAX_MMS           300.0f      // Tốc độ tối đa đoạn tiếp cận / ra mặc định
+#define CURVE_WHEEL_MAX_MMS       450.0f      // Bánh ngoài tối đa -> v giữa cung. Curve_Test 30/11/2026 trên xe ở mức này:
+                                              // vào cung 335, giữa 243 mm/s, lệch hướng max 3.7-5.5 độ (động cơ còn dư
+                                              // sức; tăng chỉ sau khi đo lại độ bám, Curve_Test phần A)
+#define CURVE_A_LAT_MAX_MMS2      3000.0f     // Gia tốc hướng tâm tối đa (~0.3g, CHƯA ĐO độ bám bánh)
+#define CURVE_A_WHEEL_MAX_MMS2    1500.0f     // Gia tốc tối đa mỗi bánh trong cung (đổi độ cong + đổi tốc) -> v đầu cung
+#define CURVE_LAT_KP_DEG_PER_MM   0.5f        // Sửa lệch ngang: độ / mm (tắt dần sau ~115mm đi)
+#define CURVE_LAT_MAX_DEG         5.0f
+#define CURVE_SENSE_BEFORE_MM     SIDE_EYE_LOOK_MM   // Đọc mắt bên phía rẽ khi trục còn cách tâm ô góc chừng này
+                                              // (91.5 mm > D 76.0 của cung: dư 15.5 mm để kịp hủy cua nếu phía rẽ bít)
+#define CURVE_SETTLE_DEG          2.0f        // Pha C: lệch hướng / lệch ngang dưới mức này mới tăng tốc lại
+#define CURVE_SETTLE_MM           3.0f
+#define CURVE_EXIT_BLEND_MM       60.0f       // Pha C: đi được chừng này sau cung thì cân giữa ô theo tường bên (nếu có)
+#define CURVE_EXIT_ACCEL_MMS2     1000.0f     // Pha C: trần tốc độ tăng dần từ v cuối cung (không nhảy lên MAX_ACCEL ngay khi ra
+                                              // cung); cũng là gia tốc tâm tối đa khi tăng tốc ở nửa sau cung
+// Sửa vị trí dọc bằng MÉP TƯỜNG BÊN phía rẽ (tường hành lang vào hết ở cột góc -> mắt bên tụt): trục cách tâm ô góc bao
+// nhiêu mm lúc mắt bên tụt (180 - 4.5 = 175.5 mm, đo thực nghiệm 3 log 03/12/2026: trung bình 175.2 mm).
+#define CURVE_EDGE_POS_MM         175.2f
+#define CURVE_EDGE_MAX_CORR_MM    20.0f       // Sửa quá +-20 mm thì bỏ (cửa sổ bảo vệ thống nhất với POST_EDGE_MAX_CORR_MM)
+#define CURVE_CHAIN_MIN_MM        (-6.0f)     // Bắt mềm đầu cung: ở 6 mm đầu cung sin^2 góc mẫu mới < 0.04 độ, lệch < 0.01 mm
+#define CURVE_CHAIN_V_TOL_MMS     20.0f       // Nối cua: được nhanh hơn đường hãm về v đầu cung chừng này (ramp hãm 2000 >
+                                              // MOVE_DECEL 1000 nên vẫn kịp)
+#define CURVE_LOG_N               600         // Ghi 1 mẫu / 4ms cho báo cáo (600 x 18 byte)
+
+// ===== HỒ SƠ TỐC ĐỘ THEO GIAI ĐOẠN MÊ CUNG (01/12/2026, người dùng: "dò map 0.8 m/s, đi đến đích 2 m/s, tính cua cong cho
+//       từng tốc độ, giữ tốc độ cao khi di chuyển trong map") =====
+// Mỗi hồ sơ có: gia tốc hãm (điểm hãm sqrt khi đi thẳng, tiếp cận / ra cua, nối cua), giới hạn ramp vận tốc đặt (phần chung
+// + phần lái, CHỈ khi đi thẳng / cua), và giới hạn cua -> bảng vận tốc dọc cung riêng (cùng quỹ đạo sin^2 L 140: khi dò
+// map phải quyết định rẽ ở điểm đọc 91.5 mm trước tâm ô góc nên D 81.8 không đổi được).
+//   BASE   = hằng số cũ (MOVE_DECEL_MMS2, MAX_ACCEL_MMS2, CURVE_*): bản test, Curve_Test, Smooth_Turn_*. Vào cua 335 / giữa 243
+//   SEARCH = dò map + quay về. 01/12/2026 (người dùng: "giảm tốc độ khi cua dò map phù hợp với tốc độ hiện tại", dò map
+//            0.4 m/s): giới hạn cua = đúng mức BASE đã chạy trên xe (Curve_Test 30/11) -> vào cua 339, giữa cung 243 mm/s,
+//            cung 505 ms, gia tốc ngang lớn nhất 1324 mm/s^2, PWM ~1080. Trước (tính cho 0.8 m/s): vào 480 / giữa 396, ở
+//            0.4 m/s bị kẹp 400 suốt cung (~3500 mm/s^2 giữa cung). Hãm / ramp đi thẳng giữ 3000 / 3750
+//   RUN    = chạy nhanh tới đích: vào cua 518, giữa cung 428 mm/s, cung 315 ms, PWM ~1820 (< PWM_MAX - STRAIGHT_PWM_HEADROOM)
+// Tính bằng bản sao Curve_Profile (scratchpad curve2/prof.py). Hãm 2000 -> 518: 533 mm (~3 ô); BASE (1000): 1940 mm.
+// Dò map: ô CÓ THỂ phải rẽ (tường trước chưa biết) tới điểm đọc ở tốc độ vào cua; dừng được từ điểm đọc (91.5 mm) tới
+// sqrt(2 x 3000 x 91.5) = 741 mm/s. Chọn: RUN / SEARCH cách PWM tối đa còn ~150 / 340; R gia tốc ngang 4500 (0.46 g) /
+// 4000 (0.41 g) và hãm 3500 (0.36 g) / 3000 (0.31 g) CHƯA ĐO độ bám trên xe (Curve_Test phần A) -> chạy thử Curve_Test
+// / Straight_Test ở các mức này trước. Trượt khi hãm / cua: giảm MP_*_DECEL / A_LAT / A_WHEEL (bảng tự tính lại).
+// Ramp = 1.25 x hãm: vận tốc đặt theo kịp đường hãm sqrt (như BASE 2000 / 1000) và >= gia tốc lệch trong cung
+#define MPROF_BASE                0U
+#define MPROF_SEARCH              1U
+#define MPROF_RUN                 2U
+#define MPROF_N                   3U
+#ifndef MP_SEARCH_DECEL_MMS2
+#define MP_SEARCH_DECEL_MMS2      3000.0f
+#endif
+#ifndef MP_SEARCH_RAMP_MMS2
+#define MP_SEARCH_RAMP_MMS2       3750.0f
+#endif
+#ifndef MP_SEARCH_WHEEL_MAX_MMS
+#define MP_SEARCH_WHEEL_MAX_MMS   450.0f      // Bánh ngoài -> giữa cung 243 (= CURVE_WHEEL_MAX_MMS; trước 1400 cho 0.8 m/s)
+#endif
+#ifndef MP_SEARCH_A_LAT_MMS2
+#define MP_SEARCH_A_LAT_MMS2      3000.0f     // (= CURVE_A_LAT_MAX_MMS2; trước 4000)
+#endif
+#ifndef MP_SEARCH_A_WHEEL_MMS2
+#define MP_SEARCH_A_WHEEL_MMS2    1500.0f     // -> vào cua 339 (= CURVE_A_WHEEL_MAX_MMS2; trước 3000)
+#endif
+#ifndef MP_SEARCH_EXIT_ACCEL_MMS2
+#define MP_SEARCH_EXIT_ACCEL_MMS2 1000.0f     // Ra cua tăng tốc lại (= CURVE_EXIT_ACCEL_MMS2; trước 3000)
+#endif
+#ifndef MP_RUN_DECEL_MMS2
+#define MP_RUN_DECEL_MMS2         3500.0f
+#endif
+#ifndef MP_RUN_RAMP_MMS2
+#define MP_RUN_RAMP_MMS2          4375.0f
+#endif
+#ifndef MP_RUN_WHEEL_MAX_MMS
+#define MP_RUN_WHEEL_MAX_MMS      1600.0f
+#endif
+#ifndef MP_RUN_A_LAT_MMS2
+#define MP_RUN_A_LAT_MMS2         4500.0f
+#endif
+#ifndef MP_RUN_A_WHEEL_MMS2
+#define MP_RUN_A_WHEEL_MMS2       3500.0f
+#endif
+// CUNG RỘNG CHỈ CHO CHẠY NHANH TỚI ĐÍCH (01/12/2026, người dùng: "tách biệt cua lúc dò map với cua lúc đi nhanh, tăng tốc độ
+// cua cho phù hợp 2 m/s"). Cùng dạng sin^2 nhưng dài CURVE_WIDE_LEN_MM: bán kính nhỏ nhất 70 mm (cung 140: 45), đầu cung
+// cách tâm ô góc D 128.6 mm (cung 140: 81.8). Giới hạn = hồ sơ RUN, riêng gia tốc bánh MP_WIDE_A_WHEEL_MMS2 để PWM không
+// cao hơn cung nhỏ: vào 710 / giữa cung 561 / ra 710 mm/s, cung 354 ms, ngang 4500 mm/s^2, PWM mô hình ~1780 (cung nhỏ
+// RUN: 518 / 428, PWM ~1820). Khe hở thân - tường / cột trong ô góc đủ tường 27.5 mm (cung nhỏ 21.3). Tính bằng
+// scratchpad curve2/wide.py + prof.py. Bộ giải chỉ dùng khi chạy nhanh, ô góc là ô thứ >= 2 của đoạn thẳng và sau góc còn
+// >= 2 ô thẳng (zíc-zắc / ô góc ngay sau cua trước: cung nhỏ); nối cua từ điểm đọc của ô TRƯỚC ô góc (271.5 mm trước tâm)
+#define CURVE_WIDE_LEN_MM         220.0f
+#ifndef MP_WIDE_A_WHEEL_MMS2
+#define MP_WIDE_A_WHEEL_MMS2      3000.0f
+#endif
+#ifndef MP_RUN_EXIT_ACCEL_MMS2
+#define MP_RUN_EXIT_ACCEL_MMS2    3500.0f
+#endif
+// HÃM 2 BẬC khi DỪNG (đích đoạn thẳng / cuối pha ra cua): hãm theo hồ sơ tới MP_STOP_TAIL_MMS, đoạn cuối hãm nhẹ
+// MOVE_DECEL_MMS2 (~MP_STOP_TAIL_MMS^2 / 2000 = 20 mm). Mô phỏng mê cung: hãm 3000 thẳng tới 0 làm xe vượt tâm ô ~9 mm
+// (vòng vận tốc trễ khi hãm gắt) -> quay đầu tại chỗ (quét 80.6 mm, vách cách 84) chạm tường. Tốn ~0.1 s mỗi lần dừng.
+// Điểm hãm về tốc độ vào cua (không dừng) vẫn hãm 1 bậc theo hồ sơ
+#ifndef MP_STOP_TAIL_MMS
+#define MP_STOP_TAIL_MMS          200.0f
+#endif
+typedef struct {
+    float decel_mms2;          // Hãm (đường sqrt)
+    float ramp_mms2;           // Ramp vận tốc đặt khi đi thẳng / cua
+    float wheel_max_mms;       // Cua: bánh ngoài tối đa
+    float a_lat_mms2;          // Cua: gia tốc ngang tối đa (cũng là trần né tường tức thời)
+    float a_wheel_mms2;        // Cua: gia tốc mỗi bánh (đổi tốc + đổi độ cong)
+    float exit_accel_mms2;     // Cua: tăng tốc nửa sau cung + pha ra
+} MotionProfile;
+void    Motion_SetProfile(uint8_t p);       // Chỉ gọi khi xe ĐỨNG YÊN (luồng chính): đổi hồ sơ cho đoạn thẳng / cua sau
+uint8_t Motion_GetProfile(void);
+const MotionProfile *Motion_ProfileOf(uint8_t p);
+float   Smooth_Turn_SpeedOf(uint8_t p);     // Tốc độ vào cua của hồ sơ p (Smooth_Turn_Speed = của hồ sơ đang chọn)
+float   Smooth_Turn_MidSpeedOf(uint8_t p);  // Tốc độ giữa cung (chậm nhất) của hồ sơ p
+float   Smooth_Turn_WideSpeed(void);        // Cung rộng (chạy nhanh): tốc độ vào cung (mm/s)
+float   Curve_WideD(void);                  // Cung rộng: đầu cung cách tâm ô góc (mm)
+// dir: +1 trái, -1 phải. approach_mm: trục -> tâm ô góc; exit_mm: tâm ô góc -> điểm dừng trên hướng mới (đều >= D).
+// v_turn_mms <= 0: tự tính. Theo dõi bằng Motion_Status(): RUNNING -> DONE / WALL / FAIL (phía rẽ có tường, lệch hướng
+// > MOTION_ABORT_DEG, bị nhấc...). 0: không bắt đầu được
+uint8_t Smooth_Turn_Begin(int8_t dir, float approach_mm, float exit_mm, float v_turn_mms, float v_max_mms);
+uint8_t Smooth_Turn_Left_90(void);        // Từ tâm ô hiện tại: tới ô kế, cua trái, dừng ở tâm ô sau cua. Không chặn
+uint8_t Smooth_Turn_Right_90(void);
+// THỬ (chặn, ngoài floodfill): xe đứng TÂM 1 Ô, nhìn thẳng hành lang, ô góc cách cells ô phía trước (1 hoặc 2; muốn
+// đo / dùng mép tường bên thì 2: mắt chéo thấy hết tường ngay ~2mm sau tâm ô trước ô góc), mở phía rẽ. Đo lại gyro,
+// cua, in báo cáo qua UART (HC-05); print_log = 1 in thêm CSV từng 4ms (s, góc mẫu / thật, lệch ngang, vận tốc bánh)
+#if APP_OLD_TESTS
+void    Smooth_Turn_Test(int8_t dir, uint8_t cells, float v_max_mms, uint8_t print_log);
+#endif
 // NHẤC / ĐẶT XE (tự động, xem mpu6500.h): nhấc lên thì mọi lệnh chạy bị hủy / từ chối (trả 0), động cơ phanh;
 // đặt xuống nằm yên ~1s thì hướng lúc đặt = góc 0, LED PB15 sáng. Lệnh chạy dở KHÔNG tự chạy tiếp.
-void    Robot_WaitPlaced(void);           // Chờ tới khi xe nằm trên sàn (đang trên sàn thì trả về ngay)
-void    Motion_OnLifted(void);            // Gọi trong ngắt IMU khi phát hiện bị nhấc (không gọi từ main)
-void    Motion_OnPlaced(void);            // Gọi trong ngắt IMU khi xe vừa đặt xuống (không gọi từ main)
+void    Motion_OnLifted(void);            // Bản test: ngắt TIM9 gọi khi robot_lifted bật (hủy chuyển động, phanh)
+void    Motion_OnPlaced(void);            // Bản test: ngắt TIM9 gọi khi robot_lifted về 0 (hướng + vị trí làm gốc)
+#if APP_MAZE
+// ===== HSM (robot_hsm.c): CHỈ gọi trong ngắt TIM9. Cơ chế chuyển động suy ra từ trạng thái xe =====
+#include "robot_hsm.h"
+extern volatile uint8_t motor_output_enable;     // 0: mọi CCR = 0 (FEAT_MOTOR_OUTPUT tắt)
+void     Motor_Sensors_Tick(void);              // Bước 1: encoder, vận tốc, quãng đường, odometry, IR_Tick
+void     Motion_PID_Step_2ms(RobotState_t st, uint8_t wall_pid);   // Bước 3: vòng ngoài + ramp + PID theo trạng thái
+void     Motion_BrakeHold(void);                // Bước 3 ở trạng thái tĩnh: phanh, xả PID
+void     Motion_SetOriginISR(void);             // Hướng + vị trí hiện tại làm gốc
+uint32_t Motion_LoadStraight(float dist_mm, float speed_mms, float slow_mm, float slow_v);   // Trả giới hạn ms
+void     Motion_UpdateStraight(float dist_mm, float slow_mm, float slow_v);
+void     Motion_LoadBrake(uint8_t now);
+void     Motion_LoadBrakeFromCurve(uint8_t now);
+uint8_t  Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm, uint8_t wide);   // dir +1 trái, -1 phải; wide: cung rộng
+uint8_t  Motion_LoadCurve(int8_t dir, float approach_mm, float exit_mm, float v_turn_mms, float v_max_mms);
+void     Motion_LoadChainExit(void);
+void     Motion_LoadPivot(float deg);           // Dương = trái
+void     Motion_LoadAlignFront(void);
+void     Motion_LoadAlignBack(void);
+void     Motion_AlignBackSnap(void);
+void     Motion_AlignBackZeroDone(uint8_t ok);
+void     Motion_LoadAlignBackFwd(float dist_mm);
+float    Motion_BackReturnDist(void);
+#endif
 extern float yaw_scale;                   // Độ nhạy gyro đang dùng (khởi đầu = YAW_SCALE, Gyro_Spin_Calibrate sửa)
 
 // ===== TEST / DEBUG (luồng chính) =====
+#if APP_OLD_TESTS                         // Bài test động cơ cũ (app_config.h)
 void PID_Test(uint8_t print_raw);
 void print_SpeedPID(void);
+#endif
 // Đi hình chữ nhật: thẳng length -> quay phải 90 -> thẳng width -> quay phải ... (4 cạnh) về chỗ cũ, rồi in báo cáo
+#if APP_OLD_TESTS
 void Rectangle_Test(float length_mm, float width_mm);
-// Đi thẳng dist_mm (âm = lùi) với tốc độ speed_mms, giữ hướng bằng gyro, rồi in báo cáo
-// (quãng đường từng bánh, lệch hướng, lệch ngang)
-void Straight_Test(float dist_mm, float speed_mms);
+#endif
+// ĐI THẲNG TỐC ĐỘ CAO (30/11/2026): chạy `runs` lần, lần k đi thẳng dist_mm với trần v_first + k x v_step (mm/s),
+// ví dụ Straight_Test(2000, 800, 400, 3) = 800 / 1200 / 1600. Mỗi lần: chờ STRAIGHT_TEST_PREP_MS (đặt xe ở vạch) ->
+// chờ hết khóa nhấc -> đặt lại gyro -> còi -> chạy, ngắt TIM9 ghi RAM (không in) -> còi -> tự lùi về vạch
+// (STRAIGHT_TEST_RETURN). Xong hết: phanh, chờ máy tính mở cổng COM USB, in CSV + tóm tắt (tools/motor_char_report.py).
+// Đo: tốc độ thật đạt được, thời gian tăng tốc, quãng hãm so với dự tính, trượt bánh (encoder so với gia tốc kế),
+// PWM chạm trần, lệch hướng / lệch ngang. Cần sàn trống dài dist_mm + ~0.5 m: ở tốc độ cao mắt IR trước KHÔNG
+// dừng kịp trước tường. Một lần chạy: Straight_Test(500, 250, 0, 1)
+void Straight_Test(float dist_mm, float v_first_mms, float v_step_mms, uint8_t runs);
+void Straight_Test_Poll(void);            // Gọi trong while(1): máy tính gửi ký tự bất kỳ -> in lại
+
+// BÀI TEST QUÉT TƯỜNG 4 Ô TỪ VỊ TRÍ ĐUÔI ÁP SÁT TƯỜNG SAU (03/12/2026):
+// Đặt đuôi xe áp sát vào tường sau, gọi Wall_Scan_4Cells_Test(speed_mms) (truyền <= 0 dùng mặc định 400 mm/s).
+// Chờ nhận 1 ký tự qua USART (hoặc che mắt IR trái rồi bỏ tay) -> đứng yên 0.8 s -> zero gyro 0.5 s -> còi 1 tiếng ->
+// đi thẳng đúng 4 ô (720.0 mm), ghi RAM mỗi 2 ms (t_ms, s_mm, v_mms, yaw, cờ giữa ô, 4 giá trị LED gốc) -> dừng hẳn ->
+// còi 2 tiếng -> gửi toàn bộ bảng số liệu CSV qua USART (UART_Print). Chạy được ở cả APP_MAZE = 1 và APP_MAZE = 0.
+#define WALL_SCAN_TEST_CELLS       4U
+#define WALL_SCAN_TEST_DIST_MM     ((float)WALL_SCAN_TEST_CELLS * CURVE_CELL_MM)   // 720.0 mm
+#define WALL_SCAN_DEFAULT_MMS      400.0f
+extern volatile uint8_t test_override_isr;
+void Wall_Scan_4Cells_Test(float speed_mms);
+
+// BÀI TEST DÒ TOÀN BỘ TẤT CẢ CÁC Ô TRONG MAP LẶP LIÊN TỤC (03/12/2026):
+// Đặt xe ở tâm ô bất kỳ trong map, gọi Maze_FullExplore_Loop_Test(speed_mms) (<= 0 dùng mặc định 400 mm/s).
+// Xe chờ 1 ký tự USART hoặc che mắt IR trái -> zero gyro, đặt vị trí hiện tại làm gốc -> dùng Flood-Fill quét sạch 100%
+// các ô có thể đi tới trong map (gộp ô thẳng + nối cua cong Curve90 + hiệu chỉnh Encoder theo cạnh mất tường Post-Edge).
+// Khi đã đi hết tất cả các ô trong map: xe dừng ở tâm ô cuối, kêu 2 tiếng bíp, quay đầu 180 độ (căn tường nếu có),
+// đặt lại vị trí + hướng hiện tại làm gốc mới và coi như bắt đầu lại chương trình tiếp tục dò vòng mới liên tục.
+// Gửi ký tự 'q' qua USART bất cứ lúc nào để dừng bài test an toàn. Chạy được ở cả APP_MAZE = 0 và APP_MAZE = 1.
+#define MAZE_EXPLORE_DEFAULT_MMS   400.0f
+void Maze_FullExplore_Loop_Test(float speed_mms);
+#define STRAIGHT_TEST_PREP_MS      5000   // Chuẩn bị trước mỗi lần chạy (ms)
+#define STRAIGHT_TEST_READY_MAX_MS 20000  // Chờ hết khóa nhấc tối đa (ms), quá thì bỏ lần đó (3 tiếng bíp ngắn)
+#define STRAIGHT_TEST_BEEP_MS      300    // Còi lúc bắt đầu / hết mỗi lần chạy
+#define ST_DONE_BEEP_MS            1500   // Xong CẢ bài (mọi bài test ghi RAM): 1 tiếng dài, rồi chờ USB
+#define ST_BAD_ROT_DEG             2.5f   // Bảng Curve_Test / Gyro_Wall_Test: thân xoay quá chừng này khi ép = căn nghi lỗi, loại
+#define STRAIGHT_TEST_RETURN       1      // 1: chạy xong tự lùi về vạch xuất phát, 0: người đặt lại
+#define STRAIGHT_TEST_RETURN_MMS   400.0f // Tốc độ lùi về
+#define STRAIGHT_TEST_WALL_CENTER  0      // 0: tắt cân giữa ô theo IR bên trong lúc test (sàn trống), 1: giữ như mê cung
+#define STRAIGHT_TEST_MAX_RUNS     8
+#define STRAIGHT_LOG_DECIM         3      // Ghi 1 mẫu / 3 chu kỳ 2 ms = 6 ms; 18 byte/mẫu trong bộ đệm 36KB (2000 mẫu)
+#define STRAIGHT_IMU_DIV           32     // Gia tốc kế ghi (thô - mốc) / 32 = 7.8 mg (+-8g: 4096 LSB/g), kẹp +-1 g
+#define STRAIGHT_PRE_MS            100    // Ghi đứng yên trước khi chạy (mốc gia tốc kế cho script)
+#define STRAIGHT_POST_MS           300    // Ghi tiếp sau khi dừng
+#define STRAIGHT_SPEED_WIN         5      // Vận tốc trong tóm tắt: hiệu quãng đường +-5 mẫu (60 ms)
+#define ST_MAX_RUNS                24     // Số lần chạy tối đa của 1 lần test (Straight_Test + Curve_Test dùng chung)
+// ĐO ĐỘ BÁM + ĐỘ CHÍNH XÁC CUA CONG (Curve_Test, 30/11/2026). Ghi RAM, in USB như Straight_Test (bài 7, 8 của
+// tools/motor_char_report.py). Trên SÀN TRỐNG (~1 x 1 m với cells = 2).
+//   Phần A, độ bám (grip_runs mức): quay tại chỗ trái + phải CURVE_TEST_SPIN_DPS (đo vị trí gia tốc kế so với tâm trục),
+//   rồi vòng tròn đều bán kính CURVE_TEST_GRIP_R_MM, gia tốc ngang CURVE_TEST_GRIP_A0 + k x CURVE_TEST_GRIP_DA: so gia tốc
+//   kế (đã trừ phần do vị trí chip) với v x gyro. Tụt dưới 0.85 = trượt ngang -> giới hạn bám, gợi ý CURVE_A_LAT_MAX_MMS2.
+//   Phần B, cua cong - độ chính xác (30/11/2026, người dùng): ĐUÔI XE ÁP TƯỜNG làm mốc. 2 tiếng bíp, che mắt IR trái.
+//   Mỗi chiều (dir 0: trái rồi phải, 1: chỉ trái, -1: chỉ phải): tiến CURVE_TEST_SQ_PRE_MM rồi lùi chạm tường
+//   (Back_Align: vuông góc, gyro chuẩn, đúng tâm ô A), rồi curve_runs LẦN, mỗi lần: chạy liên tục CURVE_TEST_SQ_LAPS vòng
+//   hình vuông cạnh cells x 180 mm (góc ở tâm ô, A là 1 góc, tường sau = tường ngoài của ô góc A như trong mê cung) bằng
+//   cua nối Move_Straight_ChainTurn (4 cua / vòng, không dừng) -> dừng ở P trên cạnh đầu, lùi về A -> đọc "xe tưởng"
+//   (odometry, gyro, IR) -> lùi chạm tường đo sai số THẬT (gyro sai bao nhiêu độ, vị trí dọc sai bao nhiêu mm) rồi sửa
+//   = mốc của lần sau -> đọc lại. Một lần hỏng (xe không còn ở tường): 3 tiếng bíp, thôi chiều đó. Trái và phải lệch gyro
+//   ngược dấu nếu sai do độ nhạy -> bảng gợi ý YAW_SCALE. Cần ~3 x 3 ô trống (cells = 2) mỗi bên trước một tường phẳng.
+//   Ví dụ: Curve_Test(0, 2, 0, 5) = chỉ phần cua, mỗi chiều 5 lần x 1 vòng
+void Curve_Test(int8_t dir, uint8_t cells, uint8_t grip_runs, uint8_t curve_runs);
+void Curve_Test_Poll(void);               // = Straight_Test_Poll
+// Hệ số tốc độ cua: bánh ngoài x k, mọi giới hạn gia tốc của bảng vận tốc cua x k^2 -> cùng đường đi, nhanh gấp k.
+// 1 = theo CURVE_*. Chỉ gọi lúc không cua (luồng chính). Ảnh hưởng cả cua nối của mê cung tới khi đặt lại 1
+void Curve_SetSpeedScale(float k);
+#define CURVE_TEST_GRIP_R_MM       90.0f    // Bán kính vòng tròn (tâm xe, mm): bánh trong 0.58 v, ngoài 1.42 v
+#define CURVE_TEST_GRIP_A0_MMS2    1500.0f  // Gia tốc ngang mức đầu (mm/s^2): v = sqrt(a R)
+#define CURVE_TEST_GRIP_DA_MMS2    1000.0f  // Tăng mỗi mức (6 mức: 1500 .. 6500 = 0.15 .. 0.66 g, v 367 .. 765 mm/s)
+#define CURVE_TEST_GRIP_MAX_MS     3000     // Phần đều tối đa (ms): dừng khi gyro quay đủ 360 độ
+#define CURVE_TEST_RAMP_MMS2       1000.0f  // Tăng / giảm tốc dọc vòng tròn (luồng chính, giữ đúng bán kính)
+#define CURVE_TEST_SPIN_DPS        400.0f   // Quay tại chỗ hiệu chỉnh vị trí gia tốc kế (độ/s)
+#define CURVE_TEST_SQ_K            1.0f     // Hệ số tốc độ cua của phần B (Curve_SetSpeedScale)
+#define CURVE_TEST_SQ_PRE_MM       30.0f    // Phần B: đuôi áp tường -> tiến chừng này rồi lùi chạm tường làm mốc
+#define CURVE_TEST_SQ_DECIM        20       // Phần B ghi thưa (40 ms)
+#define CURVE_TEST_SQ_LAPS         1        // Phần B: số vòng mỗi lần (rồi về A, lùi chạm tường đo + căn lại). Sai số dồn
+                                            // nhiều vòng (YAW_SCALE chưa hiệu chỉnh: 1% = 18 độ sau 20 cua) làm xe không
+                                            // về được trước tường. Hiệu chỉnh YAW_SCALE xong mới tăng
+#define CURVE_TEST_SIDE_CHECK      0        // Phần B: 0 = không kiểm tường phía rẽ (sàn trống, mắt bên đọc vật xa / phản xạ
+                                            // gần hơn WALL_SIDE_PRESENT_MM là hủy cua, xe chỉ chạy 1 cạnh rồi dừng)
+#define CURVE_TEST_VMAX_PER_K      400.0f   // Trần tiếp cận / ra = hệ số x số này (mm/s)
+#define CURVE_TEST_WAIT_MS         60000    // Chờ che mắt IR trái trước mỗi chiều tối đa (ms), hết thì tự chạy
+#define CURVE_TEST_MAX_LEVELS      6
+#define CURVE_TEST_GRIP_DECIM      6        // Quay tròn ghi thưa hơn (12 ms): cả bài vừa 4650 mẫu (2 bộ đệm)
 // TỰ HIỆU CHỈNH ĐỘ NHẠY GYRO: đặt xe cách tường 3-10cm, mũi hướng vào tường (hoặc trong 1 ô mê cung).
 // Gửi 1 ký tự qua UART -> xe quay trái `turns` vòng (2..10), tìm đỉnh IR mỗi vòng, tính YAW_SCALE + TRACK_WIDTH
 // hiệu dụng, ÁP DỤNG NGAY rồi tự quay về hướng ban đầu. In báo cáo qua UART (HC-05)

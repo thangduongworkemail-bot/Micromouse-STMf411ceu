@@ -67,4 +67,6 @@ Simulator/mazefiles/
 # File do maze_viewer.py tao ra khi chay (log ban do, hinh .ps) - khong phai ma nguon
 maze/logs/
 maze/*.ps
+# Log + bao cao HTML do tools/motor_char_report.py tao ra khi do dong co
+tools/logs/
 __pycache__/

@@ -11,6 +11,7 @@
   */
 #include "mpu6500.h"
 #include "pid.h"            // điều khiển động cơ trong MPU6500_Test
+#include "collision.h"      // phát hiện va chạm: Collision_Update mỗi mẫu IMU (Lift_Update)
 #include <math.h>           // atan2f, sqrtf, fabsf
 #include <stdio.h>          // snprintf
 
@@ -18,16 +19,12 @@ extern I2C_HandleTypeDef hi2c1;           // main.c (CubeMX)
 
 // gyro và gia tốc accel
 static uint8_t imu_rx_buffer[14];         // DMA ghi vào đây, phải là biến toàn cục/static
-int16_t Accel_X_RAW = 0, Accel_Y_RAW = 0, Accel_Z_RAW = 0;
-  int16_t Gyro_X_RAW = 0,  Gyro_Y_RAW = 0,  Gyro_Z_RAW = 0;
-  float Ax, Ay, Az;
-    float Gx, Gy, Gz;
-    float gyro_x_offset = 0.0f;
-    float gyro_y_offset = 0.0f;
-    float gyro_z_offset = 0.0f;
-    float pitch_angle = 0.0f; // Góc ngóc đầu/chúi mũi
-    float roll_angle = 0.0f;  // Góc lật nghiêng xe
-    float yaw_angle = 0.0f;
+float gyro_x_offset = 0.0f;
+float gyro_y_offset = 0.0f;
+float gyro_z_offset = 0.0f;
+float pitch_angle = 0.0f;                 // Góc ngóc đầu/chúi mũi
+float roll_angle = 0.0f;                  // Góc lật nghiêng xe
+float yaw_angle = 0.0f;
 volatile float yaw_rate_dps = 0.0f;       // Tốc độ quay Z mới nhất (độ/s), dương = quay trái
 volatile int16_t imu_raw[7];              // Mẫu thô mới nhất (thứ tự như 14 byte từ 0x3B)
 volatile uint32_t imu_sample_count = 0;
@@ -41,29 +38,42 @@ volatile uint8_t imu_still = 0;           // 1: xe đứng yên -> giữ yaw, of
 static float still_time = 0.0f;           // Thời gian (s) điều kiện đứng yên đã thỏa liên tục
 static float gz_avg = 0.0f, gz_dev = 0.0f;  // Trung bình trượt Gz và độ dao động của Gz (độ/s), xem Process_Data
 static float gyro_z_cal = 0.0f;           // Offset Gz lúc hiệu chỉnh khởi động (gyro_z_offset thì tự chỉnh dần)
+// 1: offset gyro 3 trục đo lúc xe nằm yên thật (hiệu chỉnh khởi động OK, hoặc vừa đặt xuống). 0: hiệu chỉnh khởi động
+// hỏng (xe bị xê dịch) -> offset là trung bình lúc đang động, có thể lệch vài độ/s (xem Lift_Update bước 2)
+static uint8_t gyro_offsets_ok = 0;
 uint8_t mpu_whoami = 0;                   // Thanh ghi WHO_AM_I: 0x70 MPU6500, 0x71 lõi MPU9250
 static volatile uint32_t imu_i2c_errors = 0;   // Lỗi bus I2C khi đọc DMA (HAL_I2C_ErrorCallback)
 static volatile uint32_t imu_read_fail  = 0;   // Lệnh đọc DMA bị HAL từ chối (bus đang bận/kẹt)
 
 // ===== NHẤC XE / ĐẶT XE (xem mpu6500.h) =====
 volatile uint8_t robot_lifted = 0;
+volatile uint8_t lift_detect_enable = 1;        // HSM (FEAT_LIFT_DETECT): 0 = không khóa khi bị nhấc
+volatile uint8_t collision_detect_enable = 1;   // HSM (FEAT_COLLISION_DETECT): 0 = va chạm không khóa
+volatile uint8_t imu_state = IMU_STATE_NORMAL;
 float lift_tilt_deg = 0.0f;
 float lift_vz_ms    = 0.0f;
 float lift_acc_dev  = 0.01f;
+float lift_tilt_rate_dps = 0.0f;
 static float   lift_acc_avg = 1.0f;      // |a| trung bình trượt ~0.1s (g), cho độ rung lift_acc_dev
 static float   lift_ref[3] = { 0.0f, 0.0f, 1.0f };  // Hướng "lên" (vector đơn vị, hệ trục chip) lúc nằm trên sàn
+static float   lift_e1[3] = { 1.0f, 0.0f, 0.0f };   // 2 trục nằm ngang vuông góc với lift_ref (Lift_SetBasis)
+static float   lift_e2[3] = { 0.0f, 1.0f, 0.0f };
 static float   lift_ref_g  = 1.0f;       // |gia tốc| lúc nằm yên (g; chip này đọc ~1.19 vì offset accel)
 static uint8_t lift_ref_ok = 0;          // 0: chưa có hướng gốc (lấy ở mẫu đầu tiên sau MPU6500_Setup)
 static float   lift_af[3];               // Gia tốc lọc thông thấp (g) để tính nghiêng
 static float   lift_cond_t = 0.0f;       // Thời gian điều kiện "bị nhấc" đã đúng liên tục (s)
+static float   lift_shock_t = 0.0f;      // Còn bao lâu bỏ vận tốc đứng sau cú xóc (s)
+static float   lift_gate_t = 0.0f;       // Còn bao lâu bỏ nghiêng + vz vì xe tự tăng / hãm / cua mạnh (s, LIFT_GATE_*)
+static float   lift_vref_prev = 0.0f;    // Vận tốc đặt tâm xe mẫu trước (mm/s)
 // Cửa sổ nằm yên lúc chờ đặt xuống: cộng dồn gyro thô (offset mới) + gia tốc (hướng gốc mới)
 static float    place_t, place_g[3], place_gz2, place_gz_half, place_a[3];
+static float    place_gxy2[2];           // Tổng bình phương gyro thô X, Y (offset cũ không tin được: kiểm nhiễu 2 trục này)
 static uint32_t place_n, place_n_half;
 static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_gy, float rate_gz, float dt);
 
 // ===== THỐNG KÊ CHO MPU6500_Test =====
 // Callback I2C cộng dồn từng mẫu (trong ngắt), luồng chính tính trung bình / độ nhiễu khi đo xong.
-// Dùng số nguyên 64 bit: cộng bình phương az (~16384^2) x 1000 mẫu vẫn chính xác tuyệt đối.
+// Dùng số nguyên 64 bit: cộng bình phương az (~32767^2) x 1000 mẫu vẫn chính xác tuyệt đối.
 typedef struct {
     int64_t sum;
     int64_t sumsq;
@@ -79,54 +89,13 @@ static volatile uint8_t    imu_stat_active = 0;
 static char msg[256];                     // Bộ đệm in USB của module này
 
 // ===== KHỞI ĐỘNG =====
-// Tìm Địa Chỉ
-void I2C_ScanAndPrint_CDC(void) {
-    HAL_StatusTypeDef result;
-    uint8_t count = 0;
-
-    CDC_Print("\r\n===============================\r\n");
-    CDC_Print("   Bat dau quet bus I2C...\r\n");
-    CDC_Print("===============================\r\n");
-
-    // Dải địa chỉ I2C 7-bit tiêu chuẩn từ 0x01 đến 0x77 (1 đến 119)
-    for (uint8_t addr_7bit = 1; addr_7bit < 128; addr_7bit++) {
-        // Địa chỉ đưa vào HAL cần dịch trái 1 bit (addr_7bit << 1)
-        result = HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(addr_7bit << 1), 2, 5);
-
-        if (result == HAL_OK) {
-            // Định dạng chuỗi in ra địa chỉ Hex
-            snprintf(msg, sizeof(msg),
-                     "[+] Tim thay thiet bi tai dia chi: 0x%02X\r\n", addr_7bit);
-            CDC_Print(msg);
-
-            // Kiểm tra xem có đúng là MPU-6500 hay không
-            if (addr_7bit == 0x68 || addr_7bit == 0x69) {
-                snprintf(msg, sizeof(msg),
-                         "    -> Co the la MPU6500 (AD0=%s)\r\n",
-                         (addr_7bit == 0x68) ? "GND" : "VCC");
-                CDC_Print(msg);
-            }
-
-            count++;
-        }
-    }
-
-    if (count == 0) {
-        CDC_Print("[-] Khong tim thay thiet bi nao tren bus I2C!\r\n");
-    } else {
-        snprintf(msg, sizeof(msg),
-                 "[*] Hoan thanh! Tong so thiet bi tim thay: %d\r\n", count);
-        CDC_Print(msg);
-    }
-    CDC_Print("===============================\r\n\r\n");
-}
 // khởi tạo MPU6500
 HAL_StatusTypeDef MPU6500_Init(void) {
     uint8_t data[2];
     HAL_StatusTypeDef status;
 
     // 1. Thoát Sleep Mode, dùng PLL trục Gyro X làm clock reference
-    data[0] = 0x6B; // REG_PWR_MGMT_1
+    data[0] = REG_PWR_MGMT_1;
     data[1] = 0x01;
     status = HAL_I2C_Master_Transmit(&hi2c1, MPU6500_ADDR, data, 2, 100);
     if (status != HAL_OK) return status;
@@ -138,21 +107,21 @@ HAL_StatusTypeDef MPU6500_Init(void) {
 
     // 2. DLPF GYRO = GYRO_DLPF_CFG (3: băng thông 41Hz, trễ ~5.9ms) - lý do chọn xem mpu6500.h
     // MPU6500: thanh ghi này CHỈ lọc gyro (khác MPU6050 lọc cả accel) -> accel lọc riêng ở bước 4b
-    data[0] = 0x1A; // REG_CONFIG
+    data[0] = REG_CONFIG;
     data[1] = GYRO_DLPF_CFG;
     status = HAL_I2C_Master_Transmit(&hi2c1, MPU6500_ADDR, data, 2, 100);
     if (status != HAL_OK) return status;
 
     // 3. Tốc độ lấy mẫu (Sample Rate) = 1kHz / (1 + 1) = 500 Hz
     // Khớp với ngắt TIM9 đọc IMU mỗi 2ms -> mỗi lần đọc là 1 mẫu mới, không đọc lặp mẫu cũ
-    data[0] = 0x19; // REG_SMPLRT_DIV
+    data[0] = REG_SMPLRT_DIV;
     data[1] = 0x01;
     status = HAL_I2C_Master_Transmit(&hi2c1, MPU6500_ADDR, data, 2, 100);
     if (status != HAL_OK) return status;
 
-    // 4. Accel Full Scale: ±2g -> Độ nhạy 16384 LSB/g (Xe chạy mặt phẳng không cần lớn)
-    data[0] = 0x1C; // REG_ACCEL_CONFIG
-    data[1] = 0x00;
+    // 4. Accel Full Scale: ACCEL_FS_CFG (±8g, ACCEL_LSB_PER_G = 4096 LSB/g) - lý do xem mpu6500.h
+    data[0] = REG_ACCEL_CONFIG;
+    data[1] = ACCEL_FS_CFG;
     status = HAL_I2C_Master_Transmit(&hi2c1, MPU6500_ADDR, data, 2, 100);
     if (status != HAL_OK) return status;
 
@@ -165,7 +134,7 @@ HAL_StatusTypeDef MPU6500_Init(void) {
 
     // 5. Gyro Full Scale: ±2000 deg/s -> Độ nhạy 16.4 LSB/(deg/s)
     // BẮT BUỘC dùng thang đo lớn nhất vì Micromouse xoay rất gắt
-    data[0] = 0x1B; // REG_GYRO_CONFIG
+    data[0] = REG_GYRO_CONFIG;
     data[1] = 0x18;
     status = HAL_I2C_Master_Transmit(&hi2c1, MPU6500_ADDR, data, 2, 100);
     if (status != HAL_OK) return status;
@@ -236,6 +205,7 @@ HAL_StatusTypeDef MPU6500_Setup(void)
     if (status != HAL_OK) return status;
 
     status = MPU6500_Calibrate();
+    gyro_offsets_ok = (status == HAL_OK);
     yaw_angle  = 0.0f;
     still_time = 0.0f;
     gz_avg     = 0.0f;
@@ -249,29 +219,12 @@ HAL_StatusTypeDef MPU6500_Setup(void)
     lift_vz_ms   = 0.0f;
     place_t      = 0.0f;
     place_n      = 0;
+    Collision_Init();
     robot_lifted = (status != HAL_OK);
+    imu_state    = robot_lifted ? IMU_STATE_PICKED_UP : IMU_STATE_NORMAL;
     HAL_GPIO_WritePin(LED_RUN_PORT, LED_RUN_PIN, robot_lifted ? LED_RUN_OFF : LED_RUN_ON);
     imu_ready  = 1;
     return status;
-}
-void MPU6500_Read_All(void) {
-    uint8_t buffer[14];
-    HAL_StatusTypeDef status;
-
-    // Đọc liên tiếp 14 byte từ địa chỉ 0x3B (ACCEL_XOUT_H)
-    status = HAL_I2C_Mem_Read(&hi2c1, MPU6500_ADDR, 0x3B, I2C_MEMADD_SIZE_8BIT, buffer, 14, 100);
-
-    if (status == HAL_OK) {
-        Accel_X_RAW = (int16_t)((buffer[0] << 8) | buffer[1]);
-        Accel_Y_RAW = (int16_t)((buffer[2] << 8) | buffer[3]);
-        Accel_Z_RAW = (int16_t)((buffer[4] << 8) | buffer[5]);
-        // buffer[6] và buffer[7] là nhiệt độ (TEMP_OUT)
-        Gyro_X_RAW  = (int16_t)((buffer[8]  << 8) | buffer[9]);
-        Gyro_Y_RAW  = (int16_t)((buffer[10] << 8) | buffer[11]);
-        Gyro_Z_RAW  = (int16_t)((buffer[12] << 8) | buffer[13]);
-    } else {
-        CDC_Print("Loi doc I2C tu MPU6500!\r\n");
-    }
 }
 
 // ===== GỌI TRONG NGẮT =====
@@ -373,10 +326,41 @@ static void Lift_ResetWindow(void)
     place_g[0] = place_g[1] = place_g[2] = 0.0f;
     place_a[0] = place_a[1] = place_a[2] = 0.0f;
     place_gz2 = place_gz_half = 0.0f;
+    place_gxy2[0] = place_gxy2[1] = 0.0f;
+}
+// Hướng "lên" lift_ref vừa đổi: dựng 2 trục nằm ngang e1 (trục x chip chiếu xuống mặt phẳng ngang), e2 = lên x e1
+static void Lift_SetBasis(void)
+{
+    const float *u = lift_ref;
+    float e[3] = { 1.0f, 0.0f, 0.0f };
+    float d = u[0];
+    float n;
+    if (fabsf(d) > 0.9f) {                // Trục x chip gần thẳng đứng: dùng trục y
+        e[0] = 0.0f;
+        e[1] = 1.0f;
+        d = u[1];
+    }
+    for (int i = 0; i < 3; i++) e[i] -= d * u[i];
+    n = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+    for (int i = 0; i < 3; i++) lift_e1[i] = e[i] / n;
+    lift_e2[0] = u[1] * lift_e1[2] - u[2] * lift_e1[1];
+    lift_e2[1] = u[2] * lift_e1[0] - u[0] * lift_e1[2];
+    lift_e2[2] = u[0] * lift_e1[1] - u[1] * lift_e1[0];
+}
+// KHÓA AN TOÀN (bị nhấc / va chạm): CHỈ bật cờ thô robot_lifted + imu_state, tắt LED PB15, chờ nằm yên (Lift_Update
+// bước 2). Không gọi sang pid.c: HSM đọc cờ ở bước 1 ngắt TIM9 (FAULT_LIFTED / FAULT_CRASHED -> PAUSED trong 2 ms),
+// bản test có lưới an toàn ở Motor_Speed_Control (pid.c) cũng trong ngắt TIM9
+static void Lift_Lock(uint8_t state)
+{
+    robot_lifted = 1;
+    imu_state    = state;
+    lift_cond_t  = 0.0f;
+    Lift_ResetWindow();
+    HAL_GPIO_WritePin(LED_RUN_PORT, LED_RUN_PIN, LED_RUN_OFF);
 }
 static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_gy, float rate_gz, float dt)
 {
-    float a[3] = { raw[0] / 16384.0f, raw[1] / 16384.0f, raw[2] / 16384.0f };   // g
+    float a[3] = { raw[0] / ACCEL_LSB_PER_G, raw[1] / ACCEL_LSB_PER_G, raw[2] / ACCEL_LSB_PER_G };   // g
     float an = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
     if (an < 0.2f) return;                // Rơi tự do / đọc lỗi: không có hướng trọng lực để so
 
@@ -387,8 +371,14 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
             for (int i = 0; i < 3; i++) lift_ref[i] = a[i] / an;
             lift_ref_g  = an;
             lift_ref_ok = 1;
+            Lift_SetBasis();
         }
     }
+    // Va chạm (collision.c): cùng mẫu IMU này, chỉ xét khi xe trên sàn + PID đang chạy. Xác nhận -> khóa an toàn có sẵn
+    // (hủy chuyển động, phanh, Mode Manager tạm dừng "VA CHAM")
+    if (Collision_Update(a, lift_e1, lift_e2, dt,
+                         (uint8_t)(collision_detect_enable && !robot_lifted && lift_ref_ok && motor_pid_enable)))
+        Lift_Lock(IMU_STATE_CRASHED);
 
     // Nghiêng: góc giữa gia tốc đã lọc và hướng "lên" lúc nằm trên sàn
     float k = dt / (LIFT_TILT_TAU_S + dt);
@@ -405,25 +395,51 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
     lift_acc_dev += ka * (fabsf(an - lift_acc_avg) - lift_acc_dev);
     // Vận tốc đứng: gia tốc theo hướng "lên" trừ trọng lực lúc nằm yên, tích phân có rò
     float a_up = a[0] * lift_ref[0] + a[1] * lift_ref[1] + a[2] * lift_ref[2] - lift_ref_g;
-    lift_vz_ms += a_up * 9.81f * dt - lift_vz_ms * dt / LIFT_VZ_TAU_S;
+    if (fabsf(a_up) > LIFT_VZ_SHOCK_G) lift_shock_t = LIFT_VZ_SHOCK_S;   // Xóc (gờ sàn / va): không phải tay nhấc
+    if (lift_shock_t > 0.0f) {
+        lift_shock_t -= dt;
+        lift_vz_ms = 0.0f;
+    } else {
+        lift_vz_ms += a_up * 9.81f * dt - lift_vz_ms * dt / LIFT_VZ_TAU_S;
+    }
+    // Tốc độ lật: gyro quanh 2 trục nằm ngang (roll + pitch theo trọng lực) + tốc độ quay quanh trục đứng
+    float w_up = rate_gx * lift_ref[0] + rate_gy * lift_ref[1] + rate_gz * lift_ref[2];
+    lift_tilt_rate_dps = fabsf(rate_gx * lift_e1[0] + rate_gy * lift_e1[1] + rate_gz * lift_e1[2])
+                       + fabsf(rate_gx * lift_e2[0] + rate_gy * lift_e2[1] + rate_gz * lift_e2[2]);
+
+    // Gia tốc do chính xe đặt (LIFT_GATE_*): dọc = đạo hàm vận tốc đặt tâm xe (ramp, đúng từng bước), ngang = v w
+    {
+        const float vref  = 0.5f * (ref_speed_left + ref_speed_right);
+        const float a_lng = (dt > 0.0f) ? (vref - lift_vref_prev) / dt : 0.0f;
+        const float a_lat = vref * (ref_speed_right - ref_speed_left) / TRACK_WIDTH_MM;
+        lift_vref_prev = vref;
+        if (motor_pid_enable && (fabsf(a_lng) > LIFT_GATE_ACCEL_MMS2 || fabsf(a_lat) > LIFT_GATE_ACCEL_MMS2)) {
+            lift_gate_t = LIFT_GATE_HOLD_S;
+        } else if (lift_gate_t > 0.0f) {
+            lift_gate_t -= dt;
+        }
+    }
 
     if (!robot_lifted) {
-        // 1. Đang trên sàn: nghiêng nhiều hoặc bị nâng lên liên tục LIFT_CONFIRM_S -> bị nhấc
-        if (lift_ref_ok && (lift_tilt_deg > LIFT_TILT_DEG || fabsf(lift_vz_ms) > LIFT_VZ_MS)) lift_cond_t += dt;
+        // 1. Đang trên sàn: nghiêng nhiều / bị nâng lên / tay lật xe (lúc xe không tự quay nhanh), LIÊN TỤC
+        //    LIFT_CONFIRM_S -> bị nhấc. Vấp gờ sàn chỉ làm các dấu hiệu này nháy vài chục ms -> đếm lại từ 0.
+        //    Xe đang tự tăng / hãm / cua mạnh (lift_gate_t > 0): bỏ nghiêng + vz, chỉ xét tốc độ lật
+        uint8_t tilting = (lift_tilt_rate_dps > LIFT_TILT_RATE_DPS) && (fabsf(w_up) < LIFT_TILT_RATE_YAW_DPS);
+        uint8_t tilt_vz = (lift_gate_t <= 0.0f) && (lift_tilt_deg > LIFT_TILT_DEG || fabsf(lift_vz_ms) > LIFT_VZ_MS);
+        if (lift_ref_ok && (tilt_vz || tilting)) lift_cond_t += dt;
         else lift_cond_t = 0.0f;
-        if (lift_cond_t >= LIFT_CONFIRM_S) {
-            robot_lifted = 1;
-            lift_cond_t  = 0.0f;
-            Lift_ResetWindow();
-            HAL_GPIO_WritePin(LED_RUN_PORT, LED_RUN_PIN, LED_RUN_OFF);
-            Motion_OnLifted();            // pid.c: hủy chuyển động, tắt PID, phanh 2 bánh
-        }
+        if (lift_cond_t >= LIFT_CONFIRM_S && lift_detect_enable) Lift_Lock(IMU_STATE_PICKED_UP);
         return;
     }
 
-    // 2. Đang bị nhấc: chờ đặt xuống. Mẫu nào không yên (còn tay cầm, đang hạ xuống...) thì đếm lại từ đầu
-    uint8_t calm = fabsf(rate_gx) < LIFT_PLACE_GYRO_DPS && fabsf(rate_gy) < LIFT_PLACE_GYRO_DPS
-                && fabsf(rate_gz) < LIFT_PLACE_GYRO_DPS && gz_dev < STILL_DEV_DPS
+    // 2. Đang bị nhấc: chờ đặt xuống. Mẫu nào không yên (còn tay cầm, đang hạ xuống...) thì đếm lại từ đầu.
+    //    |gyro| đã trừ offset chỉ có nghĩa khi offset đúng. Hiệu chỉnh lúc bật nguồn hỏng (xe bị xê dịch) thì offset có
+    //    thể lệch > LIFT_PLACE_GYRO_DPS: xe nằm yên mãi cũng không qua -> động cơ khóa vĩnh viễn. Khi đó bỏ điều kiện
+    //    này, dựa vào độ êm (gz_dev, rung gia tốc, bánh) và kiểm nhiễu cả 3 trục trên cửa sổ ở bước 3
+    uint8_t rates_ok = !gyro_offsets_ok
+                    || (fabsf(rate_gx) < LIFT_PLACE_GYRO_DPS && fabsf(rate_gy) < LIFT_PLACE_GYRO_DPS
+                        && fabsf(rate_gz) < LIFT_PLACE_GYRO_DPS);
+    uint8_t calm = rates_ok && gz_dev < STILL_DEV_DPS
                 && lift_acc_dev < LIFT_PLACE_ACC_DEV_G
                 && fabsf(speed_left_mms) < STILL_SPEED_MMS && fabsf(speed_right_mms) < STILL_SPEED_MMS
                 && (!lift_ref_ok || lift_tilt_deg < LIFT_PLACE_TILT_DEG);
@@ -436,6 +452,8 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
         place_a[i] += a[i];
     }
     place_gz2 += (float)raw[6] * raw[6];
+    place_gxy2[0] += (float)raw[4] * raw[4];
+    place_gxy2[1] += (float)raw[5] * raw[5];
     place_n++;
     place_t += dt;
     if (place_n_half == 0 && place_t >= 0.5f * LIFT_PLACE_S) {
@@ -454,11 +472,21 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
         Lift_ResetWindow();
         return;
     }
+    if (!gyro_offsets_ok) {               // Offset cũ không tin được (bước 2): X, Y cũng phải êm như lúc hiệu chỉnh
+        for (int i = 0; i < 2; i++) {
+            float mean = place_g[i] / n, var = place_gxy2[i] / n - mean * mean;
+            if (var > 0.0f && sqrtf(var) / 16.4f > GYRO_CAL_MAX_STD_DPS) {
+                Lift_ResetWindow();
+                return;
+            }
+        }
+    }
 
     // 4. ĐÃ ĐẶT XUỐNG: offset gyro mới, hướng "lên" mới, yaw = 0 -> góc ban đầu = góc lúc đặt xuống
     gyro_x_offset = place_g[0] / n;
     gyro_y_offset = place_g[1] / n;
     gyro_z_offset = gz_mean;
+    gyro_offsets_ok = 1;
     float m[3] = { place_a[0] / n, place_a[1] / n, place_a[2] / n };
     float mn = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     for (int i = 0; i < 3; i++) {
@@ -467,12 +495,14 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
     }
     lift_ref_g  = mn;
     lift_ref_ok = 1;
+    Lift_SetBasis();
     lift_vz_ms  = 0.0f;
     yaw_angle   = 0.0f;
     robot_lifted = 0;
+    imu_state    = IMU_STATE_NORMAL;
     Lift_ResetWindow();
     HAL_GPIO_WritePin(LED_RUN_PORT, LED_RUN_PIN, LED_RUN_ON);
-    Motion_OnPlaced();                    // pid.c: hướng đích + gốc vị trí = chỗ đặt
+    // Hướng đích + gốc vị trí = chỗ đặt: HSM làm khi chạy tiếp (ST_PAUSE_RESUMING), bản test ở ngắt TIM9 (pid.c)
 }
 // DMA I2C1 đọc xong 14 byte (gọi từ ngắt DMA1_Stream0 / I2C1_EV qua HAL)
 void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
@@ -493,29 +523,111 @@ void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
 }
 // Lỗi bus I2C (NACK, nhiễu làm hỏng xung SCL/SDA...): HAL đã hủy lần đọc DMA và trả I2C về READY,
 // chu kỳ TIM9 sau đọc lại. Chỉ đếm để MPU6500_Test báo cáo.
-HAL_StatusTypeDef MPU6500_ZeroGyroZ(void)
+// Bản KHÔNG CHẶN (luồng chính gọi Poll mỗi vòng lặp; mỗi lần Poll xử lý mẫu DMA mới nhất nếu có)
+static struct {
+    float    sum, sumsq, sum_half;
+    uint32_t n, last, t0;
+    uint8_t  active;
+} gz0;
+void MPU6500_ZeroGyroZ_Start(void)
 {
-    float sum = 0.0f, sumsq = 0.0f, sum_half = 0.0f;
-    uint32_t n = 0, last = imu_sample_count, t0 = HAL_GetTick();
-    if (!imu_ready) return HAL_ERROR;
-    while (n < GYRO_REZERO_SAMPLES && HAL_GetTick() - t0 < GYRO_REZERO_SAMPLES * 2U + 500U) {
-        if (imu_sample_count == last) continue;           // Chờ mẫu DMA mới (2ms/mẫu)
-        last = imu_sample_count;
-        if (fabsf(speed_left_mms) >= STILL_SPEED_MMS || fabsf(speed_right_mms) >= STILL_SPEED_MMS) return HAL_BUSY;
-        float v = imu_raw[6];
-        sum   += v;
-        sumsq += v * v;
-        n++;
-        if (n == GYRO_REZERO_SAMPLES / 2) sum_half = sum;
+    gz0.sum = gz0.sumsq = gz0.sum_half = 0.0f;
+    gz0.n      = 0;
+    gz0.last   = imu_sample_count;
+    gz0.t0     = HAL_GetTick();
+    gz0.active = 1;
+}
+uint8_t MPU6500_ZeroGyroZ_Poll(void)
+{
+    if (!gz0.active || !imu_ready) {
+        gz0.active = 0;
+        return HAL_ERROR;
     }
-    if (n < GYRO_REZERO_SAMPLES) return HAL_TIMEOUT;
-    float mean = sum / n, var = sumsq / n - mean * mean;
+    if (gz0.n < GYRO_REZERO_SAMPLES) {
+        if (HAL_GetTick() - gz0.t0 >= GYRO_REZERO_SAMPLES * 2U + 500U) {   // Mất mẫu IMU quá nhiều
+            gz0.active = 0;
+            return HAL_TIMEOUT;
+        }
+        if (imu_sample_count == gz0.last) return GYRO_ZERO_RUNNING;       // Chưa có mẫu DMA mới (2ms/mẫu)
+        gz0.last = imu_sample_count;
+        if (fabsf(speed_left_mms) >= STILL_SPEED_MMS || fabsf(speed_right_mms) >= STILL_SPEED_MMS) {
+            gz0.active = 0;
+            return HAL_BUSY;
+        }
+        float v = imu_raw[6];
+        gz0.sum   += v;
+        gz0.sumsq += v * v;
+        gz0.n++;
+        if (gz0.n == GYRO_REZERO_SAMPLES / 2) gz0.sum_half = gz0.sum;
+        if (gz0.n < GYRO_REZERO_SAMPLES) return GYRO_ZERO_RUNNING;
+    }
+    gz0.active = 0;
+    float mean = gz0.sum / gz0.n, var = gz0.sumsq / gz0.n - mean * mean;
     if (var > 0.0f && sqrtf(var) / 16.4f > GYRO_CAL_MAX_STD_DPS) return HAL_BUSY;   // Bị chạm / rung
     // Nửa đầu khác nửa sau = đang bị xoay chậm (tay chỉnh xe) -> không đổi offset
-    float drift = (sum_half - (sum - sum_half)) / (GYRO_REZERO_SAMPLES / 2) / 16.4f;
+    float drift = (gz0.sum_half - (gz0.sum - gz0.sum_half)) / (GYRO_REZERO_SAMPLES / 2) / 16.4f;
     if (fabsf(drift) > GYRO_CAL_MAX_DRIFT_DPS) return HAL_BUSY;
     gyro_z_offset = mean;
     return HAL_OK;
+}
+// ===== ZERO GYRO Z KHÔNG CHẶN TRONG NGẮT (HSM: ST_PREP_ZERO_GYRO, ST_ALIGN_BACK_ZERO) =====
+// Tích lũy mẫu thô Gz mỗi khi có mẫu IMU mới (imu_sample_count đổi), như MPU6500_ZeroGyroZ_Poll nhưng đo thời gian bằng
+// tick 2 ms của bộ phân xử (không HAL_GetTick). Bánh lăn -> HAL_BUSY (giữ offset cũ), hết giờ -> HAL_TIMEOUT
+static struct {
+    float    sum, sumsq, sum_half;
+    uint32_t n, last, t0;
+} gzi;
+void Gyro_Zero_ISR_Begin(uint32_t tick)
+{
+    gzi.sum = gzi.sumsq = gzi.sum_half = 0.0f;
+    gzi.n    = 0;
+    gzi.last = imu_sample_count;
+    gzi.t0   = tick;
+}
+uint8_t Gyro_Zero_ISR_Step(uint32_t tick)
+{
+    if (!imu_ready) return HAL_ERROR;
+    if (tick - gzi.t0 >= (GYRO_REZERO_SAMPLES * 2U + 500U) / 2U) return HAL_TIMEOUT;   // Mất mẫu IMU quá nhiều
+    if (imu_sample_count == gzi.last) return GYRO_ZERO_RUNNING;
+    gzi.last = imu_sample_count;
+    if (fabsf(speed_left_mms) >= STILL_SPEED_MMS || fabsf(speed_right_mms) >= STILL_SPEED_MMS) return HAL_BUSY;
+    {
+        const float v = imu_raw[6];
+        gzi.sum   += v;
+        gzi.sumsq += v * v;
+    }
+    gzi.n++;
+    if (gzi.n == GYRO_REZERO_SAMPLES / 2) gzi.sum_half = gzi.sum;
+    if (gzi.n < GYRO_REZERO_SAMPLES) return GYRO_ZERO_RUNNING;
+    {
+        const float mean = gzi.sum / gzi.n, var = gzi.sumsq / gzi.n - mean * mean;
+        const float drift = (gzi.sum_half - (gzi.sum - gzi.sum_half)) / (GYRO_REZERO_SAMPLES / 2) / 16.4f;
+        if (var > 0.0f && sqrtf(var) / 16.4f > GYRO_CAL_MAX_STD_DPS) return HAL_BUSY;
+        if (fabsf(drift) > GYRO_CAL_MAX_DRIFT_DPS) return HAL_BUSY;
+        gyro_z_offset = mean;
+    }
+    return HAL_OK;
+}
+uint8_t MPU6500_OffsetsTrusted(void)
+{
+    return gyro_offsets_ok;
+}
+HAL_StatusTypeDef MPU6500_ZeroGyroZ(void)
+{
+    uint8_t r;
+    if (!imu_ready) return HAL_ERROR;
+    MPU6500_ZeroGyroZ_Start();
+    while ((r = MPU6500_ZeroGyroZ_Poll()) == GYRO_ZERO_RUNNING) {
+    }
+    return (HAL_StatusTypeDef)r;
+}
+// Bộ phát hiện khác (Check_Robot_Picked_Up: encoder / IR, mode_manager.c) báo bị nhấc: vào đúng trạng thái "bị nhấc"
+// như gia tốc kế (khóa động cơ, hủy chuyển động, tắt LED PB15). Đặt xuống vẫn do Lift_Update xác nhận (nằm yên ~1s).
+// Gọi trong ngắt TIM9: cùng mức ưu tiên với ngắt I2C (Lift_Update) nên 2 bên không chen ngang nhau
+void MPU6500_ForceLifted(void)
+{
+    if (robot_lifted) return;
+    Lift_Lock(IMU_STATE_PICKED_UP);
 }
 void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
 {
@@ -533,10 +645,6 @@ float MPU6500_Wrap360(float deg)
     if (w >= 360.0f) w = 0.0f;            // -0.00001 + 360 làm tròn float ra đúng 360
     return w;
 }
-float MPU6500_YawWrapped(void)
-{
-    return MPU6500_Wrap360(yaw_angle);
-}
 
 // ===== DEBUG =====
 // IN GIÁ TRỊ MPU SAU BỘ LỌC qua USART1 (HC-05): mỗi lần gọi 1 dòng CSV (gọi lặp trong while(1), giãn nhịp
@@ -550,14 +658,16 @@ float MPU6500_YawWrapped(void)
 //   nhiet       : nhiệt độ chip (°C) | dy: 1 = đang nhận là đứng yên (yaw giữ, offset Z tự chỉnh)
 //   nghieng, vz : độ nghiêng so với lúc nằm trên sàn (độ) và vận tốc thẳng đứng (m/s) - so với ngưỡng
 //                 LIFT_TILT_DEG / LIFT_VZ_MS | rung: độ rung gia tốc (mg), so với LIFT_PLACE_ACC_DEV_G
-//   nhac        : 1 = đang bị nhấc (động cơ khóa)
-// 9600 baud: 1 dòng ~110 ký tự mất ~115ms -> tối đa ~8 dòng/s
+//   nhac        : 1 = động cơ đang bị khóa an toàn (bị nhấc hoặc va chạm)
+//   lat         : tốc độ lật roll + pitch (độ/s), so với LIFT_TILT_RATE_DPS
+//   tt          : trạng thái IMU (0 bình thường, 1 bị nhấc, 2 va chạm). Số liệu va chạm: print_collision() (collision.h)
+// 9600 baud: 1 dòng ~130 ký tự mất ~135ms -> tối đa ~7 dòng/s
 void print_mpu6500(void)
 {
     static uint16_t lines = 0;
     int16_t raw[7];
-    float pitch, roll, yaw, gz, offx, offy, tilt, vz, dev;
-    uint8_t still, lifted;
+    float pitch, roll, yaw, gz, offx, offy, tilt, vz, dev, trate;
+    uint8_t still, lifted, state;
 
     if (!imu_ready) {
         UART_Print("MPU chua san sang (MPU6500_Setup loi hoac chua goi)\r\n");
@@ -577,14 +687,16 @@ void print_mpu6500(void)
     vz    = lift_vz_ms;
     dev   = lift_acc_dev;
     lifted = robot_lifted;
+    trate  = lift_tilt_rate_dps;
+    state  = imu_state;
     __enable_irq();
 
-    if (lines++ % 50 == 0) UART_Print("MPU,t_ms,pitch,roll,yaw,gx,gy,gz,ax,ay,az,nhiet,dy,nghieng,vz,rung,nhac\r\n");
-    snprintf(msg, sizeof(msg), "MPU,%lu,%+.2f,%+.2f,%.2f,%+.2f,%+.2f,%+.2f,%+.3f,%+.3f,%+.3f,%.1f,%u,%.1f,%+.3f,%.1f,%u\r\n",
+    if (lines++ % 50 == 0) UART_Print("MPU,t_ms,pitch,roll,yaw,gx,gy,gz,ax,ay,az,nhiet,dy,nghieng,vz,rung,nhac,lat,tt\r\n");
+    snprintf(msg, sizeof(msg), "MPU,%lu,%+.2f,%+.2f,%.2f,%+.2f,%+.2f,%+.2f,%+.3f,%+.3f,%+.3f,%.1f,%u,%.1f,%+.3f,%.1f,%u,%.1f,%u\r\n",
              (unsigned long)HAL_GetTick(), pitch, roll, MPU6500_Wrap360(yaw),   // yaw in ra: 0..360
              (raw[4] - offx) / 16.4f, (raw[5] - offy) / 16.4f, gz,
-             raw[0] / 16384.0f, raw[1] / 16384.0f, raw[2] / 16384.0f,
-             raw[3] / 333.87f + 21.0f, still, tilt, vz, dev * 1000.0f, lifted);
+             raw[0] / ACCEL_LSB_PER_G, raw[1] / ACCEL_LSB_PER_G, raw[2] / ACCEL_LSB_PER_G,
+             raw[3] / 333.87f + 21.0f, still, tilt, vz, dev * 1000.0f, lifted, trate, state);
     UART_Print(msg);
 }
 
@@ -668,7 +780,7 @@ static float IMU_GzResidual(const IMU_Result *r)
 {
     return (r->mean[CH_GZ] - r->gz_off) / 16.4f;
 }
-// 1 dòng bảng kết quả. Gyro: độ/s (chia 16.4), accel: mg (chia 16384 x 1000)
+// 1 dòng bảng kết quả. Gyro: độ/s (chia 16.4), accel: mg (chia ACCEL_LSB_PER_G x 1000)
 static void IMU_PrintRow(const char *name, const IMU_Result *r)
 {
     snprintf(msg, sizeof(msg),
@@ -676,7 +788,7 @@ static void IMU_PrintRow(const char *name, const IMU_Result *r)
              name, IMU_TempC(r->mean[CH_TEMP]),
              IMU_GzResidual(r), r->std[CH_GZ] / 16.4f, r->p2p[CH_GZ] / 16.4f,
              r->std[CH_GX] / 16.4f, r->std[CH_GY] / 16.4f,
-             r->std[CH_AX] * 1000.0f / 16384.0f, r->std[CH_AY] * 1000.0f / 16384.0f, r->std[CH_AZ] * 1000.0f / 16384.0f,
+             r->std[CH_AX] * 1000.0f / ACCEL_LSB_PER_G, r->std[CH_AY] * 1000.0f / ACCEL_LSB_PER_G, r->std[CH_AZ] * 1000.0f / ACCEL_LSB_PER_G,
              (r->seconds > 0.0f) ? r->yaw_drift * 60.0f / r->seconds : 0.0f, r->still_pct,
              (unsigned long)r->n, (unsigned long)r->expected, (unsigned long)r->errors, r->speed_l, r->speed_r);
     CDC_Print(msg);
