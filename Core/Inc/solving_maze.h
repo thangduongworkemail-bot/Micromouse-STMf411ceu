@@ -90,16 +90,12 @@
 #endif
 
 /* ===== ĐỌC TƯỜNG BẰNG IR (giá trị IR_*_Filt, thang đã quy đổi; IR lớn = gần tường) =====
- * Đọc tường của ô k khi TRỤC BÁNH còn cách tâm ô k đúng MAZE_SENSE_BEFORE_MM (90 = đúng biên giữa 2 ô):
- *   - 2 mắt bên (chếch 20 độ về trước so với phương ngang, đặt 70 mm trước trục: nhìn trước trục 91.5mm, xem
- *     SIDE_EYE_* ở pid.h) thấy giữa vách bên của ô k
- *   - 2 mắt trước cách mặt tường trước của ô k ~114mm
- * Biết ô k phải rẽ thì còn MAZE_SENSE_BEFORE_MM để hãm: cần v^2 / (2 * MOVE_DECEL_MMS2) < MAZE_SENSE_BEFORE_MM
- * (MOVE_DECEL 1000: 90mm cho phép tới ~420 mm/s).
- * HIỆU CHỈNH (print_LED): đặt trục bánh đúng trên biên ô, có / không có vách bên và tường trước của ô kế tiếp, ghi
- * giá trị rồi đặt ngưỡng ở giữa. Mắt bên nhìn ngang (không xiên) thì giảm MAZE_SENSE_BEFORE_MM (~40). */
+ * Đọc tường của ô k khi TRỤC BÁNH còn cách tâm ô k đúng MAZE_SENSE_BEFORE_MM (105 mm, đo thực nghiệm từ 3 log 400/800/2000 mm/s:
+ * vùng phẳng vách bên nằm ở 149..29 mm trước tâm ô, mắt trước đạt ~550-650 > 400 khi có tường trước):
+ *   - Với cung tối ưu L = 130 mm (D = 76.0 mm) và bắt mềm -6 mm, cửa sổ nối cua rộng 105 - 76 + 6 = 35.0 mm (thay vì 7.7 mm cũ)
+ *   - Biết ô k phải dừng (ngõ cụt / đích) thì còn 105 mm để hãm (dư chỗ tới ~790 mm/s với MP_SEARCH_DECEL 3000) */
 #ifndef MAZE_SENSE_BEFORE_MM
-#define MAZE_SENSE_BEFORE_MM      SIDE_EYE_LOOK_MM   /* 91.5 mm (pid.h) */
+#define MAZE_SENSE_BEFORE_MM      105.0f     /* 105.0 mm trước tâm ô (mở rộng cửa sổ nối cua từ 7.7 mm lên 35.0 mm) */
 #endif
 #ifndef MAZE_SIDE_WALL_MM
 #define MAZE_SIDE_WALL_MM         WALL_SIDE_PRESENT_MM   /* Mép thân - vách bên (mm, IR_L_MM / IR_R_MM) <= mức này = có

@@ -173,6 +173,11 @@ static void WallScan_Log_ISR(void);
 uint8_t wall_frame_enable = MOTION_HSM;          // Sửa hệ hướng theo vách bên (pid.h WALL_FRAME_*): chỉ bản mê cung
 volatile uint16_t wall_frame_fixes = 0U;
 volatile float wall_frame_last_deg = 0.0f;
+uint8_t post_edge_enable = MOTION_HSM;           // Hiệu chỉnh vị trí dọc theo cạnh mất tường (pid.h POST_EDGE_*)
+volatile uint16_t post_edge_fixes = 0U;
+volatile float post_edge_last_mm = 0.0f;
+static void  PostEdge_Reset(void);
+static float PostEdge_Update(float s, float v_mms, uint8_t shift_s_origin);
 static float heading_grid_ref = 0.0f;     // Hướng lúc đặt gốc: các hướng lưới mê cung = heading_grid_ref + k x 90
 static float wall_gain = 0.0f;                  // Độ nhạy căn tường g (r / độ) đã đo, 0 = chưa đo (xem pid.h)
 static float wall_gain_ir = 0.0f;                // TB 2 mắt trước lúc đo g (g đổi theo khoảng cách)
@@ -843,6 +848,154 @@ static void Wall_FrameUpdate(float v, float front)
         }
     }
 }
+// ----- HIỆU CHỈNH VỊ TRÍ DỌC ENCODER THEO CẠNH MẤT TƯỜNG (pid.h POST_EDGE_*) -----
+// Không gán đè dist_left_mm / dist_right_mm; chỉ dịch gốc đoạn thẳng move_start_mm (hoặc mốc cua cv_s_*).
+// Chỉ bắt cạnh MẤT TƯỜNG (Có tường >= 40 mm -> Không tường, IR trung vị 3 mẫu tụt qua 0.5 * IR_base):
+//   s_thật = k*180 + 4.5 - 0.364 * (d_base - mốc_giữa_ô); cửa sổ bảo vệ |corr| <= 20 mm, tối đa 1 lần / cột k.
+typedef struct {
+    uint16_t hist[3];
+    uint8_t  hi;
+    uint8_t  ri;
+    uint8_t  armed;
+    float    ring_ir[8];
+    float    ring_d[8];
+    float    med_prev;
+    float    wall_mm;
+    float    ir_base;
+    float    d_base;
+    float    drop_mm;
+} PostEdgeSide;
+static PostEdgeSide pe_side[2];
+static float   pe_s_prev    = 0.0f;
+static int16_t pe_done_cell = -1;
+static uint8_t pe_init      = 0U;
+
+static void PostEdge_Reset(void)
+{
+    pe_init      = 0U;
+    pe_done_cell = -1;
+    pe_side[0].armed = pe_side[1].armed = 0U;
+    pe_side[0].wall_mm = pe_side[1].wall_mm = 0.0f;
+}
+
+static float PostEdge_Update(float s, float v_mms, uint8_t shift_s_origin)
+{
+    float corr_sum = 0.0f;
+    uint8_t corr_n = 0U;
+    int16_t trig_cell = -1;
+    float ds;
+    uint8_t side;
+
+    if ((post_edge_enable == 0U) || (v_mms < POST_EDGE_MIN_SPEED_MMS)) {
+        pe_init = 0U;
+        return 0.0f;
+    }
+    if (pe_init == 0U) {
+        for (side = 0U; side < 2U; side++) {
+            PostEdgeSide *p = &pe_side[side];
+            const uint16_t raw = (side == 0U) ? adc_value[1] : adc_value[2];
+            const float d = (side == 0U) ? IR_L_RawToMM(raw) : IR_R_RawToMM(raw);
+            uint8_t j;
+            p->hist[0] = p->hist[1] = p->hist[2] = raw;
+            p->hi = 0U;
+            p->ri = 0U;
+            p->armed = 0U;
+            for (j = 0U; j < 8U; j++) {
+                p->ring_ir[j] = (float)raw;
+                p->ring_d[j]  = d;
+            }
+            p->med_prev = (float)raw;
+            p->ir_base  = (float)raw;
+            p->d_base   = d;
+            p->wall_mm  = 0.0f;
+            p->drop_mm  = 0.0f;
+        }
+        pe_s_prev = s;
+        pe_init   = 1U;
+        return 0.0f;
+    }
+    ds = s - pe_s_prev;
+    if ((ds < 0.0f) || (ds > 20.0f)) {
+        pe_s_prev = s;
+        return 0.0f;
+    }
+
+    for (side = 0U; side < 2U; side++) {
+        PostEdgeSide *p = &pe_side[side];
+        const uint16_t raw = (side == 0U) ? adc_value[1] : adc_value[2];
+        const float d = (side == 0U) ? IR_L_RawToMM(raw) : IR_R_RawToMM(raw);
+        uint16_t a, b, c;
+        float med, old_ir, old_d;
+
+        p->hist[p->hi] = raw;
+        p->hi = (uint8_t)((p->hi + 1U) % 3U);
+        a = p->hist[0]; b = p->hist[1]; c = p->hist[2];
+        if (a > b) { uint16_t t = a; a = b; b = t; }
+        if (b > c) { b = c; }
+        med = (float)((a > b) ? a : b);
+
+        old_ir = p->ring_ir[p->ri];
+        old_d  = p->ring_d[p->ri];
+        p->ring_ir[p->ri] = med;
+        p->ring_d[p->ri]  = d;
+        p->ri = (uint8_t)((p->ri + 1U) % 8U);
+
+        if (d <= POST_EDGE_PLATEAU_MAX_MM) {
+            if (p->wall_mm == 0.0f) {
+                p->ir_base = med;
+                p->d_base  = d;
+            } else if (old_d <= (POST_EDGE_PLATEAU_MAX_MM - 4.0f)) {
+                p->ir_base += 0.08f * (old_ir - p->ir_base);
+                p->d_base  += 0.08f * (old_d  - p->d_base);
+            }
+            p->wall_mm += ds;
+            p->drop_mm  = 0.0f;
+            if (p->wall_mm >= POST_EDGE_MIN_WALL_MM) {
+                p->armed = 1U;
+            }
+        } else if (p->armed != 0U) {
+            const float thr = POST_EDGE_DROP_RATIO * p->ir_base;
+            p->drop_mm += ds;
+            if ((p->med_prev >= thr) && (med < thr) && (p->drop_mm <= POST_EDGE_DROP_SPAN_MM)) {
+                const float frac = (p->med_prev > med) ? ((thr - p->med_prev) / (med - p->med_prev)) : 0.0f;
+                const float s_cross = (pe_s_prev + frac * ds) - ds;   // Bù trễ 1 chu kỳ của trung vị 3 mẫu
+                const int16_t k = (int16_t)floorf((s_cross + 0.5f * CURVE_CELL_MM) / CURVE_CELL_MM);
+                if ((k >= 0) && (k != pe_done_cell)) {
+                    const float d_ref = (side == 0U) ? wall_ctr_l_mm : wall_ctr_r_mm;
+                    const float s_true = (float)k * CURVE_CELL_MM + POST_EDGE_OFFSET_MM
+                                       - SIDE_EYE_TAN * (p->d_base - d_ref);
+                    const float err = s_cross - s_true;
+                    if (fabsf(err) <= POST_EDGE_MAX_CORR_MM) {
+                        corr_sum += err;
+                        corr_n++;
+                        trig_cell = k;
+                    }
+                }
+                p->armed   = 0U;
+                p->wall_mm = 0.0f;
+            } else if (p->drop_mm > POST_EDGE_DROP_SPAN_MM) {
+                p->armed   = 0U;
+                p->wall_mm = 0.0f;
+            }
+        } else {
+            p->wall_mm = 0.0f;
+        }
+        p->med_prev = med;
+    }
+    pe_s_prev = s;
+    if (corr_n > 0U) {
+        const float corr = corr_sum / (float)corr_n;
+        if (shift_s_origin != 0U) {
+            pe_s_prev -= corr;
+        }
+        pe_done_cell = trig_cell;
+        post_edge_fixes++;
+        post_edge_last_mm = corr;
+        return corr;
+    }
+    return 0.0f;
+}
+
 void Wall_CenterRef_Set(float l_mm, float r_mm)
 {
     __disable_irq();
@@ -864,15 +1017,16 @@ static float Wall_CenterOffset(float v, float front)
         wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
         return 0.0f;
     }
-    // Độ lệch ngang so với mốc MODE 3 (mm, dương = lệch TRÁI, âm = lệch PHẢI)
-    const float err_l_mm = has_l ? (wall_ctr_l_mm - dl) : 0.0f;
-    const float err_r_mm = has_r ? (dr - wall_ctr_r_mm) : 0.0f;
-    const float err_mm   = (has_l && has_r) ? (0.5f * (err_l_mm + err_r_mm)) : (err_l_mm + err_r_mm);
+    // Chế độ chỉ đẩy ra khi QUÁ GẦN tường (dl < mốc_trái - 10 hoặc dr < mốc_phải - 10):
+    //   - Không bao giờ kéo xe lao về phía khoảng hở cột khi d đang tăng ở mép tường (44 -> 79 mm).
+    //   - Khi cả 2 bên đều có vách ổn định (<= 68 mm), sai số tính trung bình 2 vách; khi chỉ 1 vách, chỉ tính phần quá gần.
+    const float push_l_mm = has_l ? fmaxf(wall_ctr_l_mm - dl, 0.0f) : 0.0f;   // Dương = quá gần trái -> lái sang phải
+    const float push_r_mm = has_r ? fminf(dr - wall_ctr_r_mm, 0.0f) : 0.0f;   // Âm    = quá gần phải -> lái sang trái
+    const uint8_t both_solid = (uint8_t)(dl <= 68.0f && dr <= 68.0f);
+    const float err_mm = both_solid ? (0.5f * ((wall_ctr_l_mm - dl) + (dr - wall_ctr_r_mm))) : (push_l_mm + push_r_mm);
 
-    // Chạy chính bằng MPU6500 + Encoder; chỉ can thiệp IR khi lệch trái hoặc phải > 10 mm so với mốc MODE 3,
-    // kéo mượt về trong +-WALL_CENTER_RETURN_MM (3 mm) rồi trả cờ WALL_CENTER_STATE_IN_CENTER = 1
-    const uint8_t trig_l = has_l && (fabsf(err_l_mm) > WALL_CENTER_DEADBAND_MM);
-    const uint8_t trig_r = has_r && (fabsf(err_r_mm) > WALL_CENTER_DEADBAND_MM);
+    const uint8_t trig_l = has_l && ((wall_ctr_l_mm - dl) > WALL_CENTER_DEADBAND_MM);
+    const uint8_t trig_r = has_r && ((wall_ctr_r_mm - dr) > WALL_CENTER_DEADBAND_MM);
     if (wall_center_in_cell == WALL_CENTER_STATE_IN_CENTER) {
         if (trig_l || trig_r) {
             wall_center_in_cell = WALL_CENTER_STATE_CORRECT;
@@ -881,7 +1035,7 @@ static float Wall_CenterOffset(float v, float front)
             return 0.0f;
         }
     } else {
-        if (fabsf(err_mm) <= WALL_CENTER_RETURN_MM) {
+        if ((!trig_l && !trig_r) && (fabsf(err_mm) <= WALL_CENTER_RETURN_MM)) {
             wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
             wall_center_e = 0.0f;
             return 0.0f;
@@ -1411,11 +1565,13 @@ static void Curve_Setup(int8_t dir, float start, float corner_mm, float exit_mm,
     cv_chain    = 0;
 }
 // Cua nối (cv_chain), vừa ra khỏi cung (trong ngắt): chuyển sang ĐI THẲNG theo hướng mới, không dừng, không đổi vận tốc.
-// Gốc đoạn mới = tâm ô góc: cuối cung cách tâm ô góc đúng D dọc hành lang ra -> Move_Straight_Traveled = D lúc này
+// Gốc đoạn mới = tâm ô góc: chiếu thêm lượng lệch dọc thực tế ds_exit = cv_dir * (cv_y - cv_yr) để lượt cua liên tiếp
+// ngay ở ô kế bên (zíc-zắc / chữ U) giữ chuẩn tâm ô mà không bị tích lũy sai số ngang -> dọc.
 static void Curve_ChainExitParams(void)
 {
+    const float ds_exit = Clamp(cv_dir * (cv_y - cv_yr), 15.0f);
     heading_target = cv_h0 + cv_dir * 90.0f;     // = hướng mẫu cuối cung (liên tục)
-    move_start_mm  = cv_start + cv_s_arc1 - cv_D;
+    move_start_mm  = cv_start + cv_s_arc1 - (cv_D + ds_exit);
     move_target_mm = cv_exit_mm;
     move_speed_mms = cv_v_max;
     straight_vlim  = cv_v_max;
@@ -1425,6 +1581,7 @@ static void Curve_ChainExitParams(void)
     move_slow_v    = cv_v_exit;
     cv_chain       = 0;
     cv_exits++;
+    PostEdge_Reset();                             // Sang hành lang mới: khởi tạo lại bộ bắt cạnh cột
 }
 #if !MOTION_HSM
 static void Curve_ChainExit(void)
@@ -1443,10 +1600,19 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
     uint8_t arrived = 0;
     cv_s_prev = s;
 
-    // 1. PHA A: mép tường bên phía rẽ (hiệu chỉnh vị trí dọc nếu đã đo CURVE_EDGE_POS_MM), kiểm tra phía rẽ trống
+    // 1. PHA A: hiệu chỉnh vị trí dọc bằng cạnh mất tường (PostEdge_Update cho cua nối / cung rộng, hoặc CURVE_EDGE_POS_MM
+    //    cho bài cua đơn 1 ô), kiểm tra phía rẽ trống
     if (cv_phase == CV_APPROACH) {
         uint8_t wall = Curve_TurnSideWall();
-        if (!cv_edge_seen && cv_side_prev && !wall && s > cv_s_arc0 - 2.0f * CURVE_CELL_MM) {
+        if ((post_edge_enable != 0U) && !cv_edge_seen && (s < cv_s_arc0 - 8.0f)) {
+            const float pe_corr = PostEdge_Update(s, 0.5f * (speed_left_mms + speed_right_mms), 0U);
+            if ((pe_corr != 0.0f) && (s < cv_s_arc0 + pe_corr)) {
+                cv_edge_seen = 1;
+                cv_s_edge    = s;
+                cv_edge_corr = pe_corr;
+                cv_s_corner += pe_corr; cv_s_sense += pe_corr; cv_s_arc0 += pe_corr; cv_s_arc1 += pe_corr; cv_s_end += pe_corr;
+            }
+        } else if (!cv_edge_seen && cv_side_prev && !wall && s > cv_s_arc0 - 2.0f * CURVE_CELL_MM) {
             cv_edge_seen = 1;
             cv_s_edge = s;
             if (CURVE_EDGE_POS_MM > 0.0f) {
@@ -1470,12 +1636,21 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
             }
         }
         if (cv_phase == CV_APPROACH && s >= cv_s_arc0) {
+            float y0 = 0.0f;
+            const float d_out = (cv_dir > 0.0f) ? IR_R_MM() : IR_L_MM();
             cv_phase  = CV_ARC;
             MEVT(EVT_PHASE_DONE);                                      // HSM: ST_CURVE_ENTRY -> ST_CURVE_ARC
             cv_enc0   = (dist_right_mm - dist_left_mm) / TRACK_WIDTH_MM * RAD2DEG;
             cv_gyro0  = Robot_Heading();
-            // Lệch ngang tính từ ĐẦU CUNG: lệch trước đó do cân giữa ô theo tường bên sửa (có chủ ý), cung không kéo ngược lại
-            cv_x = cv_y = cv_xr = cv_yr = cv_elat = 0.0f;
+            // Khởi tạo lệch ngang đầu cung y0 từ vách lưng ô góc (nếu có vách <= 60 mm, kẹp +-12 mm) để khâu bám ngang
+            // trong cung đưa xe hội tụ về đúng tâm hành lang ra, đồng thời chiếu chính xác sang quãng đường dọc khi ra cung
+            if (d_out <= 60.0f) {
+                const float d_ref = (cv_dir > 0.0f) ? wall_ctr_r_mm : wall_ctr_l_mm;
+                y0 = (cv_dir > 0.0f) ? (d_out - d_ref) : (d_ref - d_out);
+                y0 = Clamp(y0, 12.0f);
+            }
+            cv_x = cv_xr = cv_yr = 0.0f;
+            cv_y = cv_elat = y0;
         }
     }
     if (cv_phase == CV_ARC && s >= cv_s_arc1) {
@@ -1484,7 +1659,13 @@ static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *
         cv_slip  = ((dist_right_mm - dist_left_mm) / TRACK_WIDTH_MM * RAD2DEG - cv_enc0) - (Robot_Heading() - cv_gyro0);
         MEVT(EVT_PHASE_DONE);                      // HSM: ARC -> EXIT, cua nối -> bộ phân xử nạp đoạn thẳng sau cua (2 ms sau;
                                                    // chu kỳ này pha ra vẫn chạy đúng v cuối cung, hướng h0 +- 90)
-#if !MOTION_HSM
+#if MOTION_HSM
+        if ((test_override_isr != 0U) && cv_chain) {
+            Curve_ChainExitParams();
+            motion_mode = MOTION_STRAIGHT;
+            return 3;
+        }
+#else
         if (cv_chain) {                            // Cua nối: đi thẳng tiếp ngay (Motion_Update tính tiếp chu kỳ này)
             Curve_ChainExit();
             return 3;
@@ -1815,6 +1996,14 @@ static void Motion_Update(void)
     st_wall_deg = 0.0f;
     if (motion_mode == MOTION_STRAIGHT) {
         float traveled  = Robot_Distance() - move_start_mm;
+        // Hiệu chỉnh vị trí dọc theo cạnh mất tường trên lưới ô (không gán đè dist_left_mm / dist_right_mm, chỉ dịch move_start_mm)
+        if ((post_edge_enable != 0U) && (move_target_mm >= 0.5f * CURVE_CELL_MM)) {
+            const float pe_corr = PostEdge_Update(traveled, 0.5f * (speed_left_mms + speed_right_mms), 1U);
+            if (pe_corr != 0.0f) {
+                move_start_mm += pe_corr;
+                traveled      -= pe_corr;
+            }
+        }
         float remaining = move_target_mm - traveled;
         arrived = fabsf(remaining) < MOVE_TOL_MM;
 #if MOTION_HSM
@@ -1992,6 +2181,7 @@ static uint32_t Straight_Prepare(float dist_mm, float speed_mms)
     move_slow_v      = 0.0f;                           // Không có điểm hãm (Move_Straight_SetSlowPoint đặt)
     move_wall        = wall_guard && dist_mm > 0.0f;   // Chỉ có mắt trước: lùi thì không xét tường
     motion_abort_deg = MOTION_ABORT_DEG;
+    PostEdge_Reset();
     // Thời gian tính theo tốc độ <= STRAIGHT_VLIM_MIN_MMS: đặt quá sức động cơ thì xe chạy chậm hơn số đặt, không bị
     // cắt ngang
     return MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * fabsf(dist_mm) / fminf(speed_mms, STRAIGHT_VLIM_MIN_MMS));
@@ -2073,6 +2263,7 @@ uint8_t Smooth_Turn_Begin(int8_t dir, float approach_mm, float exit_mm, float v_
     move_start_mm    = cv_start;                  // Move_Straight_Traveled tính từ lúc bắt đầu cua
     move_speed_mms   = cv_v_max;                  // Wall_SpeedLimit ở pha ra
     motion_abort_deg = MOTION_ABORT_DEG;
+    PostEdge_Reset();
     return Motion_Start(MOTION_CURVE);
 }
 uint8_t Smooth_Turn_Left_90(void)
@@ -2084,7 +2275,8 @@ uint8_t Smooth_Turn_Right_90(void)
     return Smooth_Turn_Begin(-1, CURVE_CELL_MM, CURVE_CELL_MM, 0.0f, CURVE_V_MAX_MMS);
 }
 // ===== CUA CONG NỐI TIẾP TỪ ĐOẠN THẲNG ĐANG CHẠY (không dừng, xem pid.h) =====
-// Đổi chế độ ngay trong lúc ngắt bị tắt: cùng gốc quãng đường, PID / ramp chạy tiếp -> vận tốc không bị cắt
+// Đổi chế độ ngay trong lúc ngắt bị tắt: cùng gốc quãng đường (giữ nguyên lịch sử PostEdge từ đoạn thẳng!),
+// bắt mềm tới CURVE_CHAIN_MIN_MM (-6 mm) để không bị từ chối khi lỡ trôi nhẹ qua đầu cung
 uint8_t Move_Straight_ChainTurn(int8_t dir, float corner_mm, float exit_mm)
 {
     uint8_t ok = 0;
@@ -2092,13 +2284,14 @@ uint8_t Move_Straight_ChainTurn(int8_t dir, float corner_mm, float exit_mm)
     if (dir == 0 || exit_mm < cv_D_auto) return 0;
     __disable_irq();
     if (motion_mode == MOTION_STRAIGHT && move_target_mm > 0.0f) {
-        const float s    = Robot_Distance() - move_start_mm;
-        const float v    = 0.5f * (ref_speed_left + ref_speed_right);
-        const float vt   = fminf(cv_vt_auto, move_speed_mms);        // Giữa cung
-        const float ve   = Curve_EntrySpeed(vt, move_speed_mms, 0U); // Đầu cung
-        const float room = corner_mm - cv_D_auto - s;               // Còn bao nhiêu mm tới đầu cung
+        const float s          = Robot_Distance() - move_start_mm;
+        const float v          = 0.5f * (ref_speed_left + ref_speed_right);
+        const float vt         = fminf(cv_vt_auto, move_speed_mms);        // Giữa cung
+        const float ve         = Curve_EntrySpeed(vt, move_speed_mms, 0U); // Đầu cung
+        const float room       = corner_mm - cv_D_auto - s;               // Còn bao nhiêu mm tới đầu cung (âm nhẹ = bắt mềm)
+        const float brake_room = fmaxf(room, 0.0f);
         if (room >= CURVE_CHAIN_MIN_MM &&
-            v <= sqrtf(ve * ve + 2.0f * MP->decel_mms2 * room) + CURVE_CHAIN_V_TOL_MMS) {
+            v <= sqrtf(ve * ve + 2.0f * MP->decel_mms2 * brake_room) + CURVE_CHAIN_V_TOL_MMS) {
             Curve_Setup(dir, move_start_mm, corner_mm, exit_mm, vt, move_speed_mms, 0U);
             cv_s_prev  = s;
             cv_v_app   = fminf(fmaxf(v, ve), cv_v_max);              // Không tăng tốc rồi hãm lại trước cung
@@ -2387,6 +2580,22 @@ uint8_t Wall_Align_Poll(void)
     return WALL_ALIGN_OK;
 }
 
+float Motion_RecoverHeading(float min_deg)
+{
+    float d = 0.0f;
+    __disable_irq();
+    const float g = heading_grid_ref + 90.0f * roundf((heading_target - heading_grid_ref) / 90.0f);
+    const float h = Robot_Heading();
+    if (fabsf(g - h) < min_deg) {
+        heading_target = g;
+    } else {
+        heading_target = h;                       // Lệnh quay tại chỗ cộng d vào: quay xong hướng đích = g
+        d = g - h;
+    }
+    __enable_irq();
+    return d;
+}
+
 #if MOTION_HSM
 // ===== HSM: CƠ CHẾ CHUYỂN ĐỘNG THEO TRẠNG THÁI XE (robot_hsm.c). Mọi hàm dưới đây CHỈ gọi trong ngắt TIM9 =====
 // Robot_DecideNextState chốt chuyển trạng thái -> gọi Motion_Load* nạp tham số; mỗi chu kỳ Motion_PID_Step_2ms(state)
@@ -2468,21 +2677,6 @@ void Motion_SetOriginISR(void)
     odo_y_mm = 0.0f;
     heading_set = 1;
 }
-float Motion_RecoverHeading(float min_deg)
-{
-    float d = 0.0f;
-    __disable_irq();
-    const float g = heading_grid_ref + 90.0f * roundf((heading_target - heading_grid_ref) / 90.0f);
-    const float h = Robot_Heading();
-    if (fabsf(g - h) < min_deg) {
-        heading_target = g;
-    } else {
-        heading_target = h;                       // Lệnh quay tại chỗ cộng d vào: quay xong hướng đích = g
-        d = g - h;
-    }
-    __enable_irq();
-    return d;
-}
 // ST_STRAIGHT_CRUISE từ ST_RUN_DECIDE. Trả giới hạn thời gian (ms) như Straight_Prepare
 uint32_t Motion_LoadStraight(float dist_mm, float speed_mms, float slow_mm, float slow_v)
 {
@@ -2497,6 +2691,7 @@ uint32_t Motion_LoadStraight(float dist_mm, float speed_mms, float slow_mm, floa
     move_slow_v      = (slow_v > 0.0f) ? slow_v : 0.0f;
     move_wall        = wall_guard && dist_mm > 0.0f;
     motion_abort_deg = MOTION_ABORT_DEG;
+    PostEdge_Reset();
     Motion_ResetMech();
     return MOTION_TIMEOUT_MS + (uint32_t)(2000.0f * fabsf(dist_mm) / fminf(speed_mms, STRAIGHT_VLIM_MIN_MMS));
 }
@@ -2540,12 +2735,13 @@ uint8_t Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm, uint8_t wi
         if (dir == 0 || exit_mm < D || move_target_mm <= 0.0f) return 0;
     }
     {
-        const float s    = Robot_Distance() - move_start_mm;
-        const float v    = 0.5f * (ref_speed_left + ref_speed_right);
-        const float vt   = fminf(wide ? cv_vt_wide : cv_vt_auto, move_speed_mms);
-        const float ve   = Curve_EntrySpeed(vt, move_speed_mms, wide);
-        const float room = corner_mm - (wide ? cv_D_wide : cv_D_auto) - s;
-        if (room < CURVE_CHAIN_MIN_MM || v > sqrtf(ve * ve + 2.0f * MP->decel_mms2 * room) + CURVE_CHAIN_V_TOL_MMS) return 0;
+        const float s          = Robot_Distance() - move_start_mm;
+        const float v          = 0.5f * (ref_speed_left + ref_speed_right);
+        const float vt         = fminf(wide ? cv_vt_wide : cv_vt_auto, move_speed_mms);
+        const float ve         = Curve_EntrySpeed(vt, move_speed_mms, wide);
+        const float room       = corner_mm - (wide ? cv_D_wide : cv_D_auto) - s;
+        const float brake_room = fmaxf(room, 0.0f);
+        if (room < CURVE_CHAIN_MIN_MM || v > sqrtf(ve * ve + 2.0f * MP->decel_mms2 * brake_room) + CURVE_CHAIN_V_TOL_MMS) return 0;
         Curve_Setup(dir, move_start_mm, corner_mm, exit_mm, vt, move_speed_mms, wide);
         cv_s_prev  = s;
         cv_v_app   = fminf(fmaxf(v, ve), cv_v_max);
@@ -2570,6 +2766,7 @@ uint8_t Motion_LoadCurve(int8_t dir, float approach_mm, float exit_mm, float v_t
     move_start_mm    = cv_start;
     move_speed_mms   = cv_v_max;
     motion_abort_deg = MOTION_ABORT_DEG;
+    PostEdge_Reset();
     Motion_ResetMech();
     return 1;
 }
@@ -3951,8 +4148,10 @@ void Wall_Scan_4Cells_Test(float speed_mms)
 
     const uint8_t wc_saved = wall_center;
     const uint8_t wg_saved = wall_guard;
-    wall_center = 1U;
-    wall_guard  = 1U;
+    const uint8_t pe_saved = post_edge_enable;
+    wall_center      = 1U;
+    wall_guard       = 1U;
+    post_edge_enable = 0U;                                // Bài đo thô từ tường sau (x0=36mm): giữ nguyên quãng encoder gốc
 
     ws_decim   = (v_cmd < 200.0f) ? 2U : 1U;              // >= 200 mm/s: ghi mọi chu kỳ 2 ms (500 Hz)
     ws_div     = (uint8_t)(ws_decim - 1U);                // Ghi ngay mẫu đầu ở t = 0 ms
@@ -3976,6 +4175,7 @@ void Wall_Scan_4Cells_Test(float speed_mms)
     const uint8_t res   = (uint8_t)motion_result;
     wall_center       = wc_saved;
     wall_guard        = wg_saved;
+    post_edge_enable  = pe_saved;
     test_override_isr = 0U;
 
     St_Beep(200U);
@@ -4009,6 +4209,671 @@ void Wall_Scan_4Cells_Test(float speed_mms)
         UART_Print(line);
     }
     UART_Print("#WALL_SCAN_END\r\n");
+}
+
+// ===== BÀI TEST DÒ TOÀN BỘ TẤT CẢ CÁC Ô TRONG MAP LẶP LIÊN TỤC (03/12/2026) =====
+#define FE_GRID             33U       // Lưới tương đối 33x33 tâm (16,16): đổi gốc ở bất kỳ ô nào trong map 16x16 vẫn dư +-16 ô 4 phía
+#define FE_ORIGIN           16U
+#define FE_CELLS            (FE_GRID * FE_GRID)
+#define FE_DIST_INF         0xFFFFU
+#define FE_SENSE_BEFORE_MM  105.0f    // Đọc tường sớm 105 mm trước tâm ô (đồng bộ với MAZE_SENSE_BEFORE_MM & cung L=130)
+#define FE_FRONT_FAR_IR     400.0f    // TB 2 mắt trước ở điểm đọc 105 mm: > 400 = có tường trước
+#define FE_FRONT_NEAR_IR    700.0f    // TB 2 mắt trước khi đứng ở tâm ô: > 700 = có tường trước
+#define FE_STOP_SHORT_MM    10.0f     // Dừng sớm 10 mm trước tâm ô có tường trước để quay tại chỗ không quệt mũi
+
+typedef struct {
+    uint8_t  walls[FE_GRID][FE_GRID];     // Bit 0..3: tường N,E,S,W; Bit 4..7: đã biết N,E,S,W
+    uint8_t  visited[FE_GRID][FE_GRID];   // 1: đã đi tới ô này (hoặc ngoài biên bảo vệ)
+    uint16_t dist[FE_GRID][FE_GRID];      // Khoảng cách BFS tới ô chưa thăm gần nhất
+    uint16_t queue[FE_CELLS];
+} FullExploreCtx;
+
+static const int8_t fe_dx[4] = { 0, 1, 0, -1 };
+static const int8_t fe_dy[4] = { 1, 0, -1, 0 };
+static uint8_t fe_left(uint8_t h)     { return (uint8_t)((h + 3U) & 3U); }
+static uint8_t fe_right(uint8_t h)    { return (uint8_t)((h + 1U) & 3U); }
+static uint8_t fe_back(uint8_t h)     { return (uint8_t)((h + 2U) & 3U); }
+static uint8_t fe_wbit(uint8_t d)     { return (uint8_t)(1U << d); }
+static uint8_t fe_kbit(uint8_t d)     { return (uint8_t)(0x10U << d); }
+static uint8_t fe_step_x(uint8_t x, uint8_t h, uint8_t k) { return (uint8_t)((int16_t)x + (int16_t)fe_dx[h] * (int16_t)k); }
+static uint8_t fe_step_y(uint8_t y, uint8_t h, uint8_t k) { return (uint8_t)((int16_t)y + (int16_t)fe_dy[h] * (int16_t)k); }
+
+static void FE_SetEdge(FullExploreCtx *ctx, uint8_t x, uint8_t y, uint8_t d, uint8_t has_wall)
+{
+    int16_t nx, ny;
+    if ((x >= FE_GRID) || (y >= FE_GRID)) return;
+    ctx->walls[x][y] |= fe_kbit(d);
+    if (has_wall != 0U) ctx->walls[x][y] |= fe_wbit(d);
+    else                ctx->walls[x][y] &= (uint8_t)(~fe_wbit(d));
+
+    nx = (int16_t)x + (int16_t)fe_dx[d];
+    ny = (int16_t)y + (int16_t)fe_dy[d];
+    if ((nx >= 0) && (ny >= 0) && (nx < (int16_t)FE_GRID) && (ny < (int16_t)FE_GRID)) {
+        const uint8_t od = fe_back(d);
+        ctx->walls[nx][ny] |= fe_kbit(od);
+        if (has_wall != 0U) ctx->walls[nx][ny] |= fe_wbit(od);
+        else                ctx->walls[nx][ny] &= (uint8_t)(~fe_wbit(od));
+    }
+}
+
+static void FE_ResetMap(FullExploreCtx *ctx)
+{
+    uint8_t x, y;
+    memset(ctx, 0, sizeof(FullExploreCtx));
+    // Biên bảo vệ ngoài cùng của lưới 33x33: đánh dấu đã thăm + đóng tường biên để BFS không tràn mảng
+    for (x = 0U; x < FE_GRID; x++) {
+        for (y = 0U; y < FE_GRID; y++) {
+            if ((x == 0U) || (x == (FE_GRID - 1U)) || (y == 0U) || (y == (FE_GRID - 1U))) {
+                ctx->visited[x][y] = 1U;
+                if (y == (FE_GRID - 1U)) FE_SetEdge(ctx, x, y, 0U, 1U);
+                if (x == (FE_GRID - 1U)) FE_SetEdge(ctx, x, y, 1U, 1U);
+                if (y == 0U)             FE_SetEdge(ctx, x, y, 2U, 1U);
+                if (x == 0U)             FE_SetEdge(ctx, x, y, 3U, 1U);
+            }
+        }
+    }
+}
+
+// Flood-Fill tới TẤT CẢ các ô chưa thăm (visited == 0). Khi mọi ô liên thông trong map đã đi hết -> dist[rx][ry] == FE_DIST_INF
+static void FE_FloodFill(FullExploreCtx *ctx)
+{
+    uint16_t head = 0U, tail = 0U;
+    uint8_t x, y;
+    for (x = 0U; x < FE_GRID; x++) {
+        for (y = 0U; y < FE_GRID; y++) {
+            if (ctx->visited[x][y] == 0U) {
+                ctx->dist[x][y] = 0U;
+                ctx->queue[tail++] = (uint16_t)(((uint16_t)x << 8U) | (uint16_t)y);
+            } else {
+                ctx->dist[x][y] = FE_DIST_INF;
+            }
+        }
+    }
+    while (head < tail) {
+        const uint16_t cur = ctx->queue[head++];
+        const uint8_t  cx  = (uint8_t)(cur >> 8U);
+        const uint8_t  cy  = (uint8_t)(cur & 0xFFU);
+        const uint16_t nd  = (uint16_t)(ctx->dist[cx][cy] + 1U);
+        uint8_t d;
+        for (d = 0U; d < 4U; d++) {
+            if ((ctx->walls[cx][cy] & fe_wbit(d)) == 0U) {
+                const int16_t nx = (int16_t)cx + (int16_t)fe_dx[d];
+                const int16_t ny = (int16_t)cy + (int16_t)fe_dy[d];
+                if ((nx >= 0) && (ny >= 0) && (nx < (int16_t)FE_GRID) && (ny < (int16_t)FE_GRID)) {
+                    if (ctx->dist[nx][ny] > nd) {
+                        ctx->dist[nx][ny] = nd;
+                        ctx->queue[tail++] = (uint16_t)(((uint16_t)nx << 8U) | (uint16_t)ny);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Chọn hướng giảm khoảng cách nhanh nhất tới ô chưa thăm gần nhất (ưu tiên đi thẳng h -> trái -> phải -> lùi)
+static uint8_t FE_BestDir(const FullExploreCtx *ctx, uint8_t x, uint8_t y, uint8_t h)
+{
+    const uint8_t order[4] = { h, fe_left(h), fe_right(h), fe_back(h) };
+    uint16_t best_d = FE_DIST_INF;
+    uint8_t  best_h = 0xFFU;
+    uint8_t  i;
+    for (i = 0U; i < 4U; i++) {
+        const uint8_t d = order[i];
+        if ((ctx->walls[x][y] & fe_wbit(d)) == 0U) {
+            const int16_t nx = (int16_t)x + (int16_t)fe_dx[d];
+            const int16_t ny = (int16_t)y + (int16_t)fe_dy[d];
+            if ((nx >= 0) && (ny >= 0) && (nx < (int16_t)FE_GRID) && (ny < (int16_t)FE_GRID)) {
+                if (ctx->dist[nx][ny] < best_d) {
+                    best_d = ctx->dist[nx][ny];
+                    best_h = d;
+                }
+            }
+        }
+    }
+    return best_h;
+}
+
+// Đếm số ô đi thẳng liên tiếp theo hướng h từ (x, y)
+static uint8_t FE_PlanStraightCells(const FullExploreCtx *ctx, uint8_t x, uint8_t y, uint8_t h)
+{
+    uint8_t n = 0U;
+    uint8_t cx = x, cy = y;
+    if ((ctx->walls[cx][cy] & fe_wbit(h)) != 0U) return 0U;
+    while (n < 15U) {
+        const int16_t nx = (int16_t)cx + (int16_t)fe_dx[h];
+        const int16_t ny = (int16_t)cy + (int16_t)fe_dy[h];
+        if ((nx <= 0) || (ny <= 0) || (nx >= (int16_t)(FE_GRID - 1U)) || (ny >= (int16_t)(FE_GRID - 1U))) break;
+        cx = (uint8_t)nx;
+        cy = (uint8_t)ny;
+        n++;
+        // Nếu ô vừa tới chưa thăm (dist == 0): dừng gộp tại ô này, tới điểm đọc 105 mm của nó sẽ tự gộp nối tiếp
+        if (ctx->visited[cx][cy] == 0U) break;
+        if ((ctx->walls[cx][cy] & fe_wbit(h)) != 0U) break;
+        if (FE_BestDir(ctx, cx, cy, h) != h) break;
+    }
+    return n;
+}
+
+// Điểm hãm về tốc độ vào cua trước ô đầu tiên chưa biết tường trước hoặc ô cuối cần rẽ 90 độ
+static void FE_CalcSlowPoint(const FullExploreCtx *ctx, uint8_t x0, uint8_t y0, uint8_t h,
+                             uint8_t k, uint8_t want, float v_cmd, float *slow_mm, float *slow_v)
+{
+    const float vt = fminf(Smooth_Turn_Speed(), v_cmd);
+    uint8_t j = (uint8_t)(k + 1U);
+    uint8_t found = 0U;
+    while ((found == 0U) && (j <= want)) {
+        const uint8_t x = fe_step_x(x0, h, j);
+        const uint8_t y = fe_step_y(y0, h, j);
+        if (j == want) {
+            if (ctx->visited[x][y] == 0U) {
+                found = 1U;                         // Ô biên chưa thăm: giữ tốc độ vào cua ở điểm đọc để sẵn sàng rẽ / dừng
+            } else {
+                const uint8_t td = FE_BestDir(ctx, x, y, h);
+                if ((td == fe_left(h)) || (td == fe_right(h))) found = 1U;
+            }
+        } else if ((ctx->walls[x][y] & fe_kbit(h)) == 0U) {
+            found = 1U;                             // Chưa biết tường trước của ô j
+        }
+        if (found == 0U) j++;
+    }
+    if (((uint8_t)((found != 0U ? j : want) - k) < 2U) &&
+        (0.5f * (ref_speed_left + ref_speed_right) <= (vt + 5.0f))) {
+        *slow_mm = 0.0f;
+        *slow_v  = vt;
+    } else if (found != 0U) {
+        *slow_mm = (float)j * CURVE_CELL_MM - FE_SENSE_BEFORE_MM;
+        *slow_v  = vt;
+    } else {
+        *slow_mm = 0.0f;
+        *slow_v  = 0.0f;
+    }
+}
+
+// ===== HỖ TRỢ DÒ MAP ĐỒNG NHẤT 100% VỚI MODE 3 & MODE 1 (solving_maze.h + mode_manager.c) =====
+#define FE_ALIGN_EVERY_TURNS      3U        // = MAZE_ALIGN_EVERY_TURNS: cứ 3 lần rẽ 90 độ, gặp tường trước thì lùi ép tường căn lại
+#define FE_RECOVER_CELLS          5U        // = MAZE_RECOVER_CELLS: lỗi chuyển động -> quên 5 ô gần nhất + sửa hướng lưới, dò tiếp
+#define FE_RECOVER_TURN_MIN_DEG   5.0f      // = MAZE_RECOVER_TURN_MIN_DEG
+
+// Đo mốc trung tâm 2 mắt bên trung bình 200 mẫu x 2 ms (0.4 s) lúc xe đứng yên (giống hệt MM_LedCal_FromStart của MODE 3).
+// Nếu không đủ 2 vách hợp lệ: lần đầu (reset_default != 0) về SIDE_WALL_EDGE_MM (44 mm), các vòng sau giữ nguyên mốc cũ như MODE 1.
+static void FE_CalibrateCenterRef_Mode3(uint8_t reset_default)
+{
+    float sum_l = 0.0f, sum_r = 0.0f;
+    uint16_t i;
+    const uint16_t samples = 200U;
+    if (reset_default != 0U) {
+        Wall_CenterRef_Default();
+    }
+    for (i = 0U; i < samples; i++) {
+        sum_l += IR_L_MM();
+        sum_r += IR_R_MM();
+        HAL_Delay(2U);
+    }
+    {
+        const float avg_l = sum_l / (float)samples;
+        const float avg_r = sum_r / (float)samples;
+        if ((avg_l >= LEDCAL_MIN_MM) && (avg_l <= LEDCAL_MAX_MM) &&
+            (avg_r >= LEDCAL_MIN_MM) && (avg_r <= LEDCAL_MAX_MM) &&
+            (fabsf((avg_l + avg_r) - 2.0f * SIDE_WALL_EDGE_MM) <= LEDCAL_SUM_TOL_MM)) {
+            Wall_CenterRef_Set(avg_l, avg_r);
+        }
+    }
+}
+
+// Ghi nhận 5 ô đọc gần nhất để gỡ lỗi kiểu MODE 1 (quên tường + đánh dấu chưa thăm lại 5 ô đó)
+static void FE_RecCell(uint16_t rec[FE_RECOVER_CELLS], uint8_t *rec_n, uint8_t x, uint8_t y)
+{
+    const uint16_t id = (uint16_t)(((uint16_t)x << 8U) | (uint16_t)y);
+    uint8_t pos = *rec_n, i;
+    for (i = 0U; i < *rec_n; i++) {
+        if (rec[i] == id) { pos = i; break; }
+    }
+    if (pos == *rec_n) {
+        if (*rec_n < FE_RECOVER_CELLS) (*rec_n)++;
+        else pos = (uint8_t)(FE_RECOVER_CELLS - 1U);
+    }
+    while (pos > 0U) {
+        rec[pos] = rec[pos - 1U];
+        pos--;
+    }
+    rec[0] = id;
+}
+
+static void FE_ForgetRecent(FullExploreCtx *ctx, uint16_t rec[FE_RECOVER_CELLS], uint8_t *rec_n, uint16_t *unique_cells)
+{
+    uint8_t i, d;
+    for (i = 0U; i < *rec_n; i++) {
+        const uint8_t cx = (uint8_t)(rec[i] >> 8U);
+        const uint8_t cy = (uint8_t)(rec[i] & 0xFFU);
+        if ((cx > 0U) && (cx < (FE_GRID - 1U)) && (cy > 0U) && (cy < (FE_GRID - 1U))) {
+            if (ctx->visited[cx][cy] != 0U) {
+                ctx->visited[cx][cy] = 0U;
+                if (*unique_cells > 0U) (*unique_cells)--;
+            }
+            for (d = 0U; d < 4U; d++) {
+                const int16_t nx = (int16_t)cx + (int16_t)fe_dx[d];
+                const int16_t ny = (int16_t)cy + (int16_t)fe_dy[d];
+                if ((nx > 0) && (nx < (int16_t)(FE_GRID - 1U)) && (ny > 0) && (ny < (int16_t)(FE_GRID - 1U))) {
+                    ctx->walls[cx][cy] &= (uint8_t)(~(fe_kbit(d) | fe_wbit(d)));
+                    ctx->walls[nx][ny] &= (uint8_t)(~(fe_kbit(fe_back(d)) | fe_wbit(fe_back(d))));
+                }
+            }
+        }
+    }
+    *rec_n = 0U;
+}
+
+void Maze_FullExplore_Loop_Test(float speed_mms)
+{
+    char line[256];
+    uint32_t buf_bytes = 0U;
+    FullExploreCtx *ctx;
+    const float v_cmd = (speed_mms > 1.0f) ? speed_mms : MAZE_EXPLORE_DEFAULT_MMS;   // Mặc định 400 mm/s = MAZE_SEARCH_SPEED_MMS
+
+    if (!imu_ready) {
+        (void)MPU6500_Setup();
+    }
+    if (!motor_hw_ok || !imu_ready) {
+        UART_Print("\r\n#FULL_EXPLORE_ERROR: dong co bi khoa hoac IMU chua san sang!\r\n");
+        HAL_Delay(1000U);
+        return;
+    }
+    ctx = (FullExploreCtx *)Spin_BorrowBuffer(&buf_bytes);
+    if ((ctx == NULL) || (buf_bytes < (uint32_t)sizeof(FullExploreCtx))) {
+        UART_Print("\r\n#FULL_EXPLORE_ERROR: khong du bo dem RAM!\r\n");
+        HAL_Delay(1000U);
+        return;
+    }
+
+    while (UART_TryRead() >= 0) {}
+    snprintf(line, sizeof(line), "\r\n=== MAZE FULL EXPLORE LOOP TEST (MODE 3/1 params, v=%d mm/s, L_cua=%d mm) ===\r\n",
+             (int)rintf(v_cmd), (int)rintf(CURVE_ARC_LEN_MM));
+    UART_Print(line);
+    UART_Print("Dat xe o TAM o bat ky -> gui 1 ky tu USART (hoac che mat IR trai) de chay (gui 'q' de dung)...\r\n");
+
+    // Chờ kích hoạt bằng USART hoặc che mắt IR trái
+    {
+        uint8_t hand_seen = 0U;
+        uint32_t hand_t0 = 0U;
+        while (1) {
+            const int ch = UART_TryRead();
+            if (ch == 'q' || ch == 'Q') return;
+            if (ch >= 0) break;
+            if (adc_value[1] > UI_IR_PRESS_RAW) {
+                if (hand_seen == 0U) {
+                    hand_seen = 1U;
+                    hand_t0 = HAL_GetTick();
+                } else if ((HAL_GetTick() - hand_t0) >= UI_DEBOUNCE_MS) {
+                    St_Beep(150U);
+                    while (adc_value[1] >= UI_IR_RELEASE_RAW) { HAL_Delay(10U); }
+                    break;
+                }
+            } else {
+                hand_seen = 0U;
+            }
+            HAL_Delay(10U);
+        }
+    }
+
+    test_override_isr = 1U;
+    if (!St_WaitPlaced(800U)) {
+        test_override_isr = 0U;
+        UART_Print("#FULL_EXPLORE_ABORT: xe chua nam yen tren san!\r\n");
+        return;
+    }
+
+    // Lưu trạng thái cũ và áp dụng ĐÚNG 100% toàn bộ thông số dò map của MODE 3 / MODE 1 (kể cả khi APP_MAZE = 0)
+    const uint8_t prof_saved = Motion_GetProfile();
+    const uint8_t wc_saved   = wall_center;
+    const uint8_t wg_saved   = wall_guard;
+    const uint8_t wa_saved   = wall_avoid_enable;
+    const uint8_t wf_saved   = wall_frame_enable;
+    const uint8_t pe_saved   = post_edge_enable;
+
+    Motion_SetProfile(MPROF_SEARCH);                      // Hồ sơ dò map MODE 3 / MODE 1 (decel=3000, ramp=3750, cua 339/243)
+    wall_center       = 1U;                               // FEAT_WALL_PID = 1
+    wall_guard        = 1U;                               // Bảo vệ tường trước + tránh sát vách
+    wall_avoid_enable = 1U;                               // FEAT_WALL_AVOID = 1
+    wall_frame_enable = 1U;                               // Sửa hệ hướng gyro dọc vách bên như bản HSM
+    post_edge_enable  = 1U;                               // Hiệu chỉnh dọc Encoder theo cạnh mất tường
+
+    Motion_Begin();                                       // Zero gyro Z (0.5 s) + đặt gốc ban đầu
+    FE_CalibrateCenterRef_Mode3(1U);                      // Đo mốc LED giữa ô trung bình 200 mẫu như MODE 3
+    St_Beep(250U);
+
+    // Vòng lặp vô tận các lượt quét toàn bộ map (mỗi lần quét hết 100% ô -> quay đầu 180 -> đặt gốc mới -> quét lại)
+    for (uint32_t round = 1U; ; round++) {
+        uint8_t  rx = FE_ORIGIN, ry = FE_ORIGIN, rh = 0U; // Gốc mới (0,0) tương ứng (FE_ORIGIN, FE_ORIGIN) hướng Bắc
+        uint8_t  turns_since_align = 0U;                  // Đếm số lần rẽ 90 độ để lùi ép tường định kỳ mỗi 3 lần rẽ
+        uint16_t rec_cells[FE_RECOVER_CELLS];
+        uint8_t  rec_n = 0U;
+        uint16_t unique_cells = 0U;
+        uint8_t  stop_all = 0U;
+
+        FE_ResetMap(ctx);
+        post_edge_fixes = 0U;
+
+        while (stop_all == 0U) {
+            int ch = UART_TryRead();
+            if ((ch == 'q') || (ch == 'Q')) {
+                stop_all = 1U;
+                break;
+            }
+            if (robot_lifted != 0U) {
+                Motor_Stop();
+                UART_Print("#FULL_EXPLORE_PAUSED: xe bi nhac, dat lai dung o va huong de tiep tuc...\r\n");
+                while (robot_lifted != 0U) {
+                    ch = UART_TryRead();
+                    if ((ch == 'q') || (ch == 'Q')) { stop_all = 1U; break; }
+                    HAL_Delay(20U);
+                }
+                if (stop_all != 0U) break;
+                (void)St_WaitPlaced(1200U);
+                Motion_Begin();
+            }
+
+            // 1. Đứng tại tâm ô (rx, ry): đọc tường 3 phía & đánh dấu đã thăm (giống Decide của solving_maze.c)
+            {
+                const float front_ir = 0.5f * (IR_FL_Filt() + IR_FR_Filt());
+                FE_SetEdge(ctx, rx, ry, fe_left(rh),  (uint8_t)(IR_L_MM() <= WALL_SIDE_PRESENT_MM));
+                FE_SetEdge(ctx, rx, ry, fe_right(rh), (uint8_t)(IR_R_MM() <= WALL_SIDE_PRESENT_MM));
+                FE_SetEdge(ctx, rx, ry, rh,           (uint8_t)(front_ir > FE_FRONT_NEAR_IR));
+                FE_RecCell(rec_cells, &rec_n, rx, ry);
+                if (ctx->visited[rx][ry] == 0U) {
+                    ctx->visited[rx][ry] = 1U;
+                    unique_cells++;
+                }
+            }
+
+            // 2. Tính Flood-Fill tới mọi ô chưa thăm
+            FE_FloodFill(ctx);
+
+            // 3. Nếu không còn đường tới bất kỳ ô chưa thăm nào -> ĐÃ ĐI HẾT TẤT CẢ CÁC Ô TRONG MAP!
+            if (ctx->dist[rx][ry] == FE_DIST_INF) {
+                const uint8_t has_front = (uint8_t)((ctx->walls[rx][ry] & fe_wbit(rh)) != 0U);
+                const float u_deg = (IR_L_MM() >= IR_R_MM()) ? 180.0f : -180.0f;   // MAZE_UTURN_PICK_SIDE = 1
+
+                St_Beep(200U);
+                HAL_Delay(120U);
+                St_Beep(200U);
+                snprintf(line, sizeof(line),
+                         "#ROUND_%lu_DONE: da di het %u o trong map (PostEdge=%u, WallFrame=%u) -> Quay dau & dat goc moi!\r\n",
+                         (unsigned long)round, (unsigned)unique_cells, (unsigned)post_edge_fixes, (unsigned)wall_frame_fixes);
+                UART_Print(line);
+
+                // Đúng cơ chế MODE 3/1: tắt Wall_Align trước; quay đầu 180 độ -> nếu có tường sau lưng thì Back_Align chuẩn tâm ô
+                (void)Turn_Angle(u_deg);
+                if (has_front != 0U) {
+                    post_edge_enable = 0U;
+                    (void)Back_Align();
+                    post_edge_enable = 1U;
+                }
+                HAL_Delay(150U);
+
+                // Đặt vị trí & hướng hiện tại làm gốc mới, coi như bắt đầu lại chương trình từ đầu!
+                Motion_Begin();
+                FE_CalibrateCenterRef_Mode3(0U);          // Có đủ 2 vách thì cập nhật mốc giữa ô, không thì giữ mốc cũ như MODE 1
+                St_Beep(300U);
+                break;                                    // Sang round + 1 với bản đồ trắng tại gốc mới
+            }
+
+            // 3b. Lùi ép tường sau định kỳ sau mỗi 3 lần rẽ 90 độ nếu trước mặt có tường (giống MAZE_ALIGN_EVERY_TURNS = 3)
+            if ((turns_since_align >= FE_ALIGN_EVERY_TURNS) && ((ctx->walls[rx][ry] & fe_wbit(rh)) != 0U)) {
+                const float u_deg = (IR_L_MM() >= IR_R_MM()) ? 180.0f : -180.0f;
+                if (Turn_Angle(u_deg) != 0U) {
+                    rh = fe_back(rh);
+                    post_edge_enable = 0U;
+                    (void)Back_Align();
+                    post_edge_enable = 1U;
+                    turns_since_align = 0U;
+                } else if (robot_lifted == 0U) {
+                    const float fix = Motion_RecoverHeading(FE_RECOVER_TURN_MIN_DEG);
+                    if (fix != 0.0f) (void)Turn_Angle(fix);
+                }
+                continue;
+            }
+
+            // 4. Chọn hướng đi tiếp theo
+            {
+                const uint8_t d = FE_BestDir(ctx, rx, ry, rh);
+                if (d == 0xFFU) {
+                    ctx->dist[rx][ry] = FE_DIST_INF;
+                    continue;
+                }
+                if (d != rh) {
+                    const uint8_t rel = (uint8_t)((d + 4U - rh) & 3U);
+                    uint8_t turn_ok;
+                    if (rel == 2U) {                      // Ngõ cụt: quay đầu 180 độ + Back_Align (MAZE_BACK_ALIGN_ON_UTURN = 1)
+                        const uint8_t has_fw = (uint8_t)((ctx->walls[rx][ry] & fe_wbit(rh)) != 0U);
+                        const float u_deg = (IR_L_MM() >= IR_R_MM()) ? 180.0f : -180.0f;
+                        turn_ok = Turn_Angle(u_deg);
+                        rh = fe_back(rh);
+                        if ((turn_ok != 0U) && (has_fw != 0U)) {
+                            post_edge_enable = 0U;
+                            (void)Back_Align();
+                            post_edge_enable = 1U;
+                            turns_since_align = 0U;
+                        }
+                    } else {                              // Rẽ tại chỗ 90 độ
+                        turn_ok = Turn_Angle((rel == 3U) ? 90.0f : -90.0f);
+                        rh = d;
+                        turns_since_align++;
+                    }
+                    if ((turn_ok == 0U) && (robot_lifted == 0U)) {   // Gỡ lỗi như MODE 1
+                        HAL_Delay(300U);
+                        FE_ForgetRecent(ctx, rec_cells, &rec_n, &unique_cells);
+                        {
+                            const float fix = Motion_RecoverHeading(FE_RECOVER_TURN_MIN_DEG);
+                            if (fix != 0.0f) (void)Turn_Angle(fix);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 5. Đi thẳng liên tục nhiều ô + đọc tường động + nối cua cong Curve90
+            {
+                uint8_t  st_x0 = rx, st_y0 = ry, st_h = rh;
+                uint8_t  st_cells = FE_PlanStraightCells(ctx, st_x0, st_y0, st_h);
+                uint8_t  st_sensed = 0U, st_curving = 0U;
+                uint8_t  ch_k = 0U, ch_h = 0U, ch_cells = 0U, ch_exits = 0U;
+                float    slow_mm = 0.0f, slow_v = 0.0f, dist_cmd;
+                uint32_t seg_t0 = HAL_GetTick();
+
+                if (st_cells == 0U) st_cells = 1U;
+                FE_CalcSlowPoint(ctx, st_x0, st_y0, st_h, 0U, st_cells, v_cmd, &slow_mm, &slow_v);
+                dist_cmd = (float)st_cells * CURVE_CELL_MM;
+                if ((ctx->walls[fe_step_x(st_x0, st_h, st_cells)][fe_step_y(st_y0, st_h, st_cells)] & fe_wbit(st_h)) != 0U) {
+                    dist_cmd -= FE_STOP_SHORT_MM;
+                }
+                if (!Move_Straight_Begin(dist_cmd, v_cmd)) {
+                    HAL_Delay(20U);
+                    continue;
+                }
+                Move_Straight_SetSlowPoint(slow_mm, slow_v);
+
+                while (Motion_Status() == MOTION_STATUS_RUNNING) {
+                    ch = UART_TryRead();
+                    if ((ch == 'q') || (ch == 'Q')) {
+                        Motor_Stop();
+                        stop_all = 1U;
+                        break;
+                    }
+                    if (robot_lifted != 0U) {
+                        Motor_Stop();
+                        break;
+                    }
+                    if ((HAL_GetTick() - seg_t0) > 15000U) {
+                        Motor_SetSpeed(0.0f, 0.0f);
+                        motion_result = MOTION_TIMEOUT;
+                        break;
+                    }
+
+                    // 5a. Vừa thoát cung cua nối -> sang đoạn thẳng mới từ ô góc mà không dừng
+                    if ((st_curving != 0U) && (Motion_CurveExits() != ch_exits)) {
+                        const uint8_t cx = fe_step_x(st_x0, st_h, ch_k);
+                        const uint8_t cy = fe_step_y(st_y0, st_h, ch_k);
+                        FE_SetEdge(ctx, cx, cy, ch_h, 0U);
+                        st_x0      = cx;
+                        st_y0      = cy;
+                        st_h       = ch_h;
+                        st_cells   = ch_cells;
+                        st_sensed  = 0U;
+                        st_curving = 0U;
+                        seg_t0     = HAL_GetTick();
+                        FE_FloodFill(ctx);
+                        FE_CalcSlowPoint(ctx, st_x0, st_y0, st_h, 0U, st_cells, v_cmd, &slow_mm, &slow_v);
+                        dist_cmd = (float)st_cells * CURVE_CELL_MM;
+                        if ((ctx->walls[fe_step_x(st_x0, st_h, st_cells)][fe_step_y(st_y0, st_h, st_cells)] & fe_wbit(st_h)) != 0U) {
+                            dist_cmd -= FE_STOP_SHORT_MM;
+                        }
+                        Move_Straight_SetTarget(dist_cmd);
+                        Move_Straight_SetSlowPoint(slow_mm, slow_v);
+                    }
+                    if (st_curving != 0U) {
+                        continue;
+                    }
+
+                    // 5b. Đọc tường từng ô ở 105 mm trước tâm ô k -> gộp thẳng hoặc nối cua cong Curve90
+                    while ((st_curving == 0U) && (st_sensed < st_cells) &&
+                           (Move_Straight_Traveled() >= (((float)st_sensed + 1.0f) * CURVE_CELL_MM - FE_SENSE_BEFORE_MM))) {
+                        const uint8_t k  = (uint8_t)(st_sensed + 1U);
+                        const uint8_t cx = fe_step_x(st_x0, st_h, k);
+                        const uint8_t cy = fe_step_y(st_y0, st_h, k);
+                        uint8_t want = k;
+                        st_sensed = k;
+
+                        FE_SetEdge(ctx, cx, cy, fe_left(st_h),  (uint8_t)(IR_L_MM() <= WALL_SIDE_PRESENT_MM));
+                        FE_SetEdge(ctx, cx, cy, fe_right(st_h), (uint8_t)(IR_R_MM() <= WALL_SIDE_PRESENT_MM));
+                        FE_SetEdge(ctx, cx, cy, st_h,           (uint8_t)(0.5f * (IR_FL_Filt() + IR_FR_Filt()) > FE_FRONT_FAR_IR));
+                        FE_RecCell(rec_cells, &rec_n, cx, cy);
+                        if (ctx->visited[cx][cy] == 0U) {
+                            ctx->visited[cx][cy] = 1U;
+                            unique_cells++;
+                        }
+
+                        FE_FloodFill(ctx);
+                        if ((turns_since_align >= FE_ALIGN_EVERY_TURNS) && ((ctx->walls[cx][cy] & fe_wbit(st_h)) != 0U)) {
+                            // Đủ 3 lần rẽ và ô k có tường trước: dừng ở tâm ô k (không nối cua) để lùi ép tường căn lại như MODE 3/1
+                            want = k;
+                        } else if (ctx->dist[cx][cy] != FE_DIST_INF) {
+                            const uint8_t nd = FE_BestDir(ctx, cx, cy, st_h);
+                            if (nd == st_h) {
+                                want = (uint8_t)(k + FE_PlanStraightCells(ctx, cx, cy, st_h));
+                            } else if ((nd == fe_left(st_h)) || (nd == fe_right(st_h))) {
+                                const uint8_t m = FE_PlanStraightCells(ctx, cx, cy, nd);
+                                if (m >= 1U) {
+                                    const int8_t tdir = (nd == fe_left(st_h)) ? 1 : -1;
+                                    const uint8_t ex0 = Motion_CurveExits();
+                                    if (Move_Straight_ChainTurn(tdir, (float)k * CURVE_CELL_MM, (float)m * CURVE_CELL_MM) != 0U) {
+                                        ch_exits   = ex0;
+                                        ch_k       = k;
+                                        ch_h       = nd;
+                                        ch_cells   = m;
+                                        st_curving = 1U;
+                                        turns_since_align++;
+                                        seg_t0     = HAL_GetTick();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        st_cells = want;
+                        FE_CalcSlowPoint(ctx, st_x0, st_y0, st_h, k, st_cells, v_cmd, &slow_mm, &slow_v);
+                        dist_cmd = (float)st_cells * CURVE_CELL_MM;
+                        if ((ctx->walls[fe_step_x(st_x0, st_h, st_cells)][fe_step_y(st_y0, st_h, st_cells)] & fe_wbit(st_h)) != 0U) {
+                            dist_cmd -= FE_STOP_SHORT_MM;
+                        }
+                        Move_Straight_SetTarget(dist_cmd);
+                        Move_Straight_SetSlowPoint(slow_mm, slow_v);
+                    }
+                }
+
+                if (stop_all != 0U) break;
+
+                // 5c. Đoạn chạy đã dừng hẳn: chốt tọa độ ô thực tế theo quãng đã đi + xử lý gỡ lỗi MODE 1 nếu có
+                {
+                    const uint8_t mstat = Motion_Status();
+                    if ((st_curving != 0U) && (Motion_CurveExits() == ch_exits)) {
+                        if (mstat == MOTION_STATUS_CURVE_BLOCKED) {
+                            rx = fe_step_x(st_x0, st_h, ch_k);
+                            ry = fe_step_y(st_y0, st_h, ch_k);
+                            rh = st_h;
+                            if (turns_since_align > 0U) turns_since_align--;
+                            FE_SetEdge(ctx, rx, ry, ch_h, 1U);
+                        } else {
+                            const float tr = Move_Straight_Traveled();
+                            if (tr < (float)ch_k * CURVE_CELL_MM) {
+                                int16_t ak = (int16_t)floorf(tr / CURVE_CELL_MM + 0.5f);
+                                if (ak < 0) ak = 0;
+                                if (ak > (int16_t)ch_k) ak = (int16_t)ch_k;
+                                rx = fe_step_x(st_x0, st_h, (uint8_t)ak);
+                                ry = fe_step_y(st_y0, st_h, (uint8_t)ak);
+                                rh = st_h;
+                            } else {
+                                rx = fe_step_x(st_x0, st_h, ch_k);
+                                ry = fe_step_y(st_y0, st_h, ch_k);
+                                rh = ch_h;
+                            }
+                        }
+                    } else {
+                        if (st_curving != 0U) {
+                            const uint8_t cx = fe_step_x(st_x0, st_h, ch_k);
+                            const uint8_t cy = fe_step_y(st_y0, st_h, ch_k);
+                            FE_SetEdge(ctx, cx, cy, ch_h, 0U);
+                            st_x0     = cx;
+                            st_y0     = cy;
+                            st_h      = ch_h;
+                            st_cells  = ch_cells;
+                            st_sensed = 0U;
+                        }
+                        {
+                            int16_t ak = (int16_t)floorf(Move_Straight_Traveled() / CURVE_CELL_MM + 0.5f);
+                            if (ak < 0) ak = 0;
+                            if (ak > (int16_t)st_cells) ak = (int16_t)st_cells;
+                            while (st_sensed > (uint8_t)ak) {
+                                const uint8_t ux = fe_step_x(st_x0, st_h, st_sensed);
+                                const uint8_t uy = fe_step_y(st_y0, st_h, st_sensed);
+                                if (ctx->visited[ux][uy] != 0U) {
+                                    ctx->visited[ux][uy] = 0U;
+                                    if (unique_cells > 0U) unique_cells--;
+                                }
+                                st_sensed--;
+                            }
+                            rx = fe_step_x(st_x0, st_h, (uint8_t)ak);
+                            ry = fe_step_y(st_y0, st_h, (uint8_t)ak);
+                            rh = st_h;
+                        }
+                    }
+                    if (mstat == MOTION_STATUS_WALL) {
+                        FE_SetEdge(ctx, rx, ry, rh, 1U);
+                    } else if ((mstat == MOTION_STATUS_FAIL) && (robot_lifted == 0U)) {
+                        // Gỡ lỗi chuyển động giống hệt MODE 1: chờ xe đứng yên, quên 5 ô gần nhất, căn lại hướng lưới bội 90 độ
+                        HAL_Delay(300U);
+                        FE_ForgetRecent(ctx, rec_cells, &rec_n, &unique_cells);
+                        {
+                            const float fix = Motion_RecoverHeading(FE_RECOVER_TURN_MIN_DEG);
+                            if (fix != 0.0f) (void)Turn_Angle(fix);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (stop_all != 0U) {
+            break;
+        }
+    }
+
+    Motor_Stop();
+    Motion_SetProfile(prof_saved);
+    wall_center       = wc_saved;
+    wall_guard        = wg_saved;
+    wall_avoid_enable = wa_saved;
+    wall_frame_enable = wf_saved;
+    post_edge_enable  = pe_saved;
+    test_override_isr = 0U;
+    UART_Print("#FULL_EXPLORE_STOPPED\r\n");
 }
 
 void Back_Align_Test(uint8_t runs)

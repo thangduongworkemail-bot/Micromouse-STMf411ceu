@@ -310,6 +310,21 @@
 #define WALL_FRAME_MAX_DEG    4.0f            // Lệch tính ra lớn hơn -> không tin (vách không song song / đọc nhầm)
 #define WALL_FRAME_GAIN       0.5f            // Sửa 1 nửa mỗi cửa sổ (2 vách / nhiều cửa sổ hội tụ dần, ít giật lái)
 #define WALL_FRAME_MIN_MMS    100.0f          // Chậm hơn: không đo (quãng ngắn, IR lệch theo thời gian)
+// HIỆU CHỈNH VỊ TRÍ DỌC ENCODER THEO CẠNH MẤT TƯỜNG (Post-Edge Calibration, 03/12/2026):
+// Không gán đè dist_left_mm / dist_right_mm về 0; chỉ dịch gốc đoạn thẳng move_start_mm (hoặc mốc cua cv_s_*).
+// Chỉ bắt cạnh MẤT TƯỜNG (Có tường >= 40 mm -> Không tường, IR tụt qua 0.5 * IR_base):
+//   Mép cột ở k*180 + 96 mm, mắt bên chiếu trước trục 91.5 mm -> tâm tia rời cột lúc s_thật = k*180 + 4.5 - 0.364*(d_base - 44).
+//   Cửa sổ bảo vệ |corr| <= 20 mm; mỗi cột k sửa tối đa 1 lần.
+#define POST_EDGE_OFFSET_MM       4.5f        // Vị trí trục bánh sau tâm ô k lúc tia IR rời mép cột (96.0 - 91.5 = 4.5 mm)
+#define POST_EDGE_MIN_WALL_MM     40.0f       // Phải thấy vách ổn định liên tục >= 40 mm trước cột mới cho phép bắt cạnh
+#define POST_EDGE_PLATEAU_MAX_MM  58.0f       // d <= mức này coi là đang trong lòng vách (trên mức này khóa nền IR_base)
+#define POST_EDGE_DROP_RATIO      0.50f       // Ngưỡng bắt cạnh: IR trung vị 3 mẫu tụt xuống dưới 50% IR_base
+#define POST_EDGE_DROP_SPAN_MM    50.0f       // Phải tụt qua 50% trong vòng 50 mm kể từ lúc rời lòng vách, quá thì hủy
+#define POST_EDGE_MAX_CORR_MM     20.0f       // Cửa sổ bảo vệ +-20 mm (tránh nhảy nhầm ô nếu có vật lạ / nhiễu)
+#define POST_EDGE_MIN_SPEED_MMS   80.0f       // Tốc độ tối thiểu để cập nhật và hiệu chỉnh theo cạnh cột
+extern uint8_t post_edge_enable;              // 1: bật đồng bộ cạnh mất tường trên lưới ô (mặc định bật ở mê cung HSM)
+extern volatile uint16_t post_edge_fixes;     // Số lần đã hiệu chỉnh vị trí dọc theo cạnh mất tường
+extern volatile float post_edge_last_mm;      // Sai số dọc vừa bù ở lần gần nhất (mm, dương = encoder đếm dư)
 // TỰ CĂN VUÔNG GÓC (trong ngắt, chế độ đứng giữ hướng; Wall_Align chờ nó xong): 2 mắt trước đã quy đổi cùng
 // thang -> vuông góc khi FL = FR.
 //   Lệch r = (FL - FR) / (FL + FR). Độ nhạy g = r thay đổi / độ quay và CHIỀU của nó phụ thuộc cách gắn mắt
@@ -614,7 +629,8 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 //   (độ cong 0) nhanh hơn: xe vào cua nhanh, tự hãm dần tới giữa cung rồi tăng lại (24/10/2026; trước đó cả cung 1 tốc
 //   độ = tốc độ giữa cung nên xe phải hãm sâu trước cua). L = 140: giữa cung ~243 mm/s (bánh ngoài 1.85 v = 450, ngang
 //   0.13g), đầu / cuối cung ~334 mm/s (bị chặn bởi gia tốc bánh do đổi độ cong ở 1/4 cung)
-#define CURVE_ARC_LEN_MM          140.0f      // Chiều dài cung (mm), xem bảng trên
+#define CURVE_ARC_LEN_MM          130.0f      // Chiều dài cung cơ sở tối ưu (D = 76.0 mm, R_min = 41.4 mm, bánh trong +0.082 v,
+                                              // đoạn thẳng giữa 2 lần cua liên tiếp k=1 tăng từ 16.4 lên 28.1 mm)
 #define CURVE_CELL_MM             180.0f      // Kích thước ô (Smooth_Turn_Left_90 / Right_90: từ tâm ô tới tâm ô)
 #define CURVE_V_MAX_MMS           300.0f      // Tốc độ tối đa đoạn tiếp cận / ra mặc định
 #define CURVE_WHEEL_MAX_MMS       450.0f      // Bánh ngoài tối đa -> v giữa cung. Curve_Test 30/11/2026 trên xe ở mức này:
@@ -625,18 +641,17 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #define CURVE_LAT_KP_DEG_PER_MM   0.5f        // Sửa lệch ngang: độ / mm (tắt dần sau ~115mm đi)
 #define CURVE_LAT_MAX_DEG         5.0f
 #define CURVE_SENSE_BEFORE_MM     SIDE_EYE_LOOK_MM   // Đọc mắt bên phía rẽ khi trục còn cách tâm ô góc chừng này
-                                              // (91.5 mm, mắt chéo 20 độ, xem SIDE_EYE_*; > D 81.8 của cung: kịp hủy cua)
+                                              // (91.5 mm > D 76.0 của cung: dư 15.5 mm để kịp hủy cua nếu phía rẽ bít)
 #define CURVE_SETTLE_DEG          2.0f        // Pha C: lệch hướng / lệch ngang dưới mức này mới tăng tốc lại
 #define CURVE_SETTLE_MM           3.0f
 #define CURVE_EXIT_BLEND_MM       60.0f       // Pha C: đi được chừng này sau cung thì cân giữa ô theo tường bên (nếu có)
 #define CURVE_EXIT_ACCEL_MMS2     1000.0f     // Pha C: trần tốc độ tăng dần từ v cuối cung (không nhảy lên MAX_ACCEL ngay khi ra
                                               // cung); cũng là gia tốc tâm tối đa khi tăng tốc ở nửa sau cung
 // Sửa vị trí dọc bằng MÉP TƯỜNG BÊN phía rẽ (tường hành lang vào hết ở cột góc -> mắt bên tụt): trục cách tâm ô góc bao
-// nhiêu mm lúc mắt bên tụt. 0 = TẮT (chưa hiệu chỉnh). Hiệu chỉnh: đặt xe đúng tâm ô, chạy Smooth_Turn_Test vài lần, lấy
-// trung bình số "mep tuong ben: truc cach tam o goc ... mm" trong báo cáo
-#define CURVE_EDGE_POS_MM         0.0f
-#define CURVE_EDGE_MAX_CORR_MM    30.0f       // Sửa quá chừng này thì bỏ (đọc nhầm)
-#define CURVE_CHAIN_MIN_MM        2.0f        // Nối cua (Move_Straight_ChainTurn): còn ít nhất chừng này mm tới đầu cung
+// nhiêu mm lúc mắt bên tụt (180 - 4.5 = 175.5 mm, đo thực nghiệm 3 log 03/12/2026: trung bình 175.2 mm).
+#define CURVE_EDGE_POS_MM         175.2f
+#define CURVE_EDGE_MAX_CORR_MM    20.0f       // Sửa quá +-20 mm thì bỏ (cửa sổ bảo vệ thống nhất với POST_EDGE_MAX_CORR_MM)
+#define CURVE_CHAIN_MIN_MM        (-6.0f)     // Bắt mềm đầu cung: ở 6 mm đầu cung sin^2 góc mẫu mới < 0.04 độ, lệch < 0.01 mm
 #define CURVE_CHAIN_V_TOL_MMS     20.0f       // Nối cua: được nhanh hơn đường hãm về v đầu cung chừng này (ramp hãm 2000 >
                                               // MOVE_DECEL 1000 nên vẫn kịp)
 #define CURVE_LOG_N               600         // Ghi 1 mẫu / 4ms cho báo cáo (600 x 18 byte)
@@ -801,6 +816,16 @@ void Straight_Test_Poll(void);            // Gọi trong while(1): máy tính g�
 #define WALL_SCAN_DEFAULT_MMS      400.0f
 extern volatile uint8_t test_override_isr;
 void Wall_Scan_4Cells_Test(float speed_mms);
+
+// BÀI TEST DÒ TOÀN BỘ TẤT CẢ CÁC Ô TRONG MAP LẶP LIÊN TỤC (03/12/2026):
+// Đặt xe ở tâm ô bất kỳ trong map, gọi Maze_FullExplore_Loop_Test(speed_mms) (<= 0 dùng mặc định 400 mm/s).
+// Xe chờ 1 ký tự USART hoặc che mắt IR trái -> zero gyro, đặt vị trí hiện tại làm gốc -> dùng Flood-Fill quét sạch 100%
+// các ô có thể đi tới trong map (gộp ô thẳng + nối cua cong Curve90 + hiệu chỉnh Encoder theo cạnh mất tường Post-Edge).
+// Khi đã đi hết tất cả các ô trong map: xe dừng ở tâm ô cuối, kêu 2 tiếng bíp, quay đầu 180 độ (căn tường nếu có),
+// đặt lại vị trí + hướng hiện tại làm gốc mới và coi như bắt đầu lại chương trình tiếp tục dò vòng mới liên tục.
+// Gửi ký tự 'q' qua USART bất cứ lúc nào để dừng bài test an toàn. Chạy được ở cả APP_MAZE = 0 và APP_MAZE = 1.
+#define MAZE_EXPLORE_DEFAULT_MMS   400.0f
+void Maze_FullExplore_Loop_Test(float speed_mms);
 #define STRAIGHT_TEST_PREP_MS      5000   // Chuẩn bị trước mỗi lần chạy (ms)
 #define STRAIGHT_TEST_READY_MAX_MS 20000  // Chờ hết khóa nhấc tối đa (ms), quá thì bỏ lần đó (3 tiếng bíp ngắn)
 #define STRAIGHT_TEST_BEEP_MS      300    // Còi lúc bắt đầu / hết mỗi lần chạy

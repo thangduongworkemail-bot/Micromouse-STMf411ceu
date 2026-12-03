@@ -288,7 +288,8 @@ int main(void)
  // Back_Align_Test(6);
   while (1)
   {
-	  Wall_Scan_4Cells_Test(800.0f);   // Đi 4 ô (720 mm) ở 400 mm/s (đổi số tốc độ tùy ý)
+	  Maze_FullExplore_Loop_Test(400.0f);
+	//  Wall_Scan_4Cells_Test(800.0f);   // Đi 4 ô (720 mm) ở 400 mm/s (đổi số tốc độ tùy ý)
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
 	//  print_LED();
 //	   PID_Test(1);
