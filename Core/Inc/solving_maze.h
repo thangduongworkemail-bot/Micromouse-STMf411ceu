@@ -122,6 +122,18 @@
 #ifndef MAZE_WIDE_TURN
 #define MAZE_WIDE_TURN            1
 #endif
+#ifndef MAZE_WEIGHTED_PATH
+#define MAZE_WEIGHTED_PATH        1
+#endif
+#ifndef MAZE_W_TURN_NORM
+#define MAZE_W_TURN_NORM          26U
+#endif
+#ifndef MAZE_W_TURN_WIDE
+#define MAZE_W_TURN_WIDE          16U
+#endif
+#ifndef MAZE_W_UTURN
+#define MAZE_W_UTURN              80U
+#endif
 #ifndef MAZE_RECOVER_MAX
 #define MAZE_RECOVER_MAX          3U
 #endif

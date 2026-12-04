@@ -1048,7 +1048,9 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                 }
                 Collision_Clear();
             }
-            MM_Save_Map(FLASH_SAVE_LIFTED);        /* Tắt nguồn lúc đang bị nhấc: lần sau MODE 1 dò tiếp được */
+            if (g_robot.run_mode != (uint8_t)MODE_2) {
+                MM_Save_Map(FLASH_SAVE_LIFTED);    /* Tắt nguồn lúc đang bị nhấc: MODE 1 / 3 lưu tiếp; MODE 2 không sửa Flash */
+            }
             Main_StepDone();
         }
         break;
@@ -1070,7 +1072,9 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                 Trace_Dump();                      /* Các cờ / trạng thái gần nhất trước lỗi (robot_hsm.h HSM_TRACE_*) */
             }
             if (run_active) {
-                MM_Save_Map(FLASH_SAVE_ERROR);
+                if (g_robot.run_mode != (uint8_t)MODE_2) {
+                    MM_Save_Map(FLASH_SAVE_ERROR); /* MODE 2 bản đồ cố định: không ghi đè Flash khi lỗi */
+                }
                 if (FEAT_IS_ON(FEAT_UART_TELEMETRY)) {
                     Maze_SendMap();                /* Xe đứng yên: gửi bản đồ để xem chỗ hỏng */
                 }
