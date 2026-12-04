@@ -288,7 +288,7 @@ int main(void)
  // Back_Align_Test(6);
   while (1)
   {
-	  //Maze_FullExplore_Loop_Test(400.0f);
+	  Maze_FullExplore_Loop_Test(400.0f);
 	//  Wall_Scan_4Cells_Test(800.0f);   // Đi 4 ô (720 mm) ở 400 mm/s (đổi số tốc độ tùy ý)
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
 	//  print_LED();
@@ -296,9 +296,9 @@ int main(void)
 	  // Motor_Char_Poll();               // Máy tính gửi 1 ký tự qua USB -> in lại CSV (motor_char)
 	  // Curve_Test_Poll();               // (khi chạy bài test) máy tính gửi 1 ký tự qua USB -> in lại CSV
 	 // print_SpeedPID();
-#if APP_MAZE
-	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
-#endif
+//#if APP_MAZE
+//	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
+//#endif
 
 		  // ===== THU CUA CONG: 1 vong hinh vuong moi lan nhan phim (HC-05) =====
 //		  UART_WaitStart("Dat xe o tam o giua canh, nhan phim de chay vong vuong\r\n");

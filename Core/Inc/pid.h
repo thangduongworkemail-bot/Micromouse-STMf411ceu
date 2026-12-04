@@ -310,6 +310,7 @@
 #define WALL_FRAME_MAX_DEG    4.0f            // Lệch tính ra lớn hơn -> không tin (vách không song song / đọc nhầm)
 #define WALL_FRAME_GAIN       0.5f            // Sửa 1 nửa mỗi cửa sổ (2 vách / nhiều cửa sổ hội tụ dần, ít giật lái)
 #define WALL_FRAME_MIN_MMS    100.0f          // Chậm hơn: không đo (quãng ngắn, IR lệch theo thời gian)
+#define WALL_FRAME_SLEW_DEG   0.12f           // Xả từ từ góc sửa vào yaw_angle (độ / chu kỳ 2 ms -> tránh nhảy bậc 40 dps)
 // HIỆU CHỈNH VỊ TRÍ DỌC ENCODER THEO CẠNH MẤT TƯỜNG (Post-Edge Calibration, 03/12/2026):
 // Không gán đè dist_left_mm / dist_right_mm về 0; chỉ dịch gốc đoạn thẳng move_start_mm (hoặc mốc cua cv_s_*).
 // Chỉ bắt cạnh MẤT TƯỜNG (Có tường >= 40 mm -> Không tường, IR tụt qua 0.5 * IR_base):
@@ -407,6 +408,7 @@ void Motor_EncoderCounts(uint16_t *left, uint16_t *right);   // Số đếm Moto
 void *Spin_BorrowBuffer(uint32_t *bytes);  // Mượn bộ đệm Gyro_Spin_Calibrate (36KB) khi nó không chạy, NULL nếu đang chạy
 
 // ===== PID =====
+#define PID_KS_BLEND_MMS      20.0f           // Vùng dốc tuyến tính làm mượt bước nhảy Ks / Ks_rev quanh setpoint = 0 (mm/s)
 float PID_Compute(PID_TypeDef *pid, float setpoint, float measure, float dt);
 void PID_Reset(PID_TypeDef *pid, float measure);
 float Ramp(float current, float target, float max_step);

@@ -330,8 +330,14 @@ float PID_Compute(PID_TypeDef *pid, float setpoint, float measure, float dt)
     float accel = (setpoint - pid->prev_setpoint) / dt;
     pid->prev_setpoint = setpoint;
     float feedforward = pid->Kf * setpoint + pid->Ka * accel + pid->ff_extra;
-    if (setpoint > 0.0f) feedforward += pid->Ks;
-    if (setpoint < 0.0f) feedforward -= (pid->Ks_rev > 0.0f) ? pid->Ks_rev : pid->Ks;
+    if (setpoint > 0.0f) {
+        const float k = (setpoint < PID_KS_BLEND_MMS) ? (setpoint / PID_KS_BLEND_MMS) : 1.0f;
+        feedforward += pid->Ks * k;
+    } else if (setpoint < 0.0f) {
+        const float ks_r = (pid->Ks_rev > 0.0f) ? pid->Ks_rev : pid->Ks;
+        const float k = (-setpoint < PID_KS_BLEND_MMS) ? (-setpoint / PID_KS_BLEND_MMS) : 1.0f;
+        feedforward -= ks_r * k;
+    }
     float integral_new = pid->integral + pid->Ki * error * dt;
     float out = feedforward + pid->Kp * error + integral_new + pid->Kd * derivative;
 
@@ -433,6 +439,7 @@ static int32_t  st_c0l = 0, st_c0r = 0;                // enc_pos lúc bắt đ�
 static int16_t  st_ax0 = 0, st_ay0 = 0;                // Mốc gia tốc kế (thô) lúc đứng yên
 static float    st_wall_deg = 0.0f;                    // Góc lái thêm theo IR tường bên chu kỳ này (Motion_Update)
 static float    rot_d_prev = 0.0f;                     // Phần lái (phải - trái) / 2 của vận tốc đặt chu kỳ trước (ROT_*)
+static float    a_prev_l = 0.0f, a_prev_r = 0.0f;      // Gia tốc ramp của chu kỳ trước (mm/s^2), reset khi tắt PID / phanh
 static uint8_t  avoid_active = 0U;                     // Đang né tường / vật (Wall_Avoid): phần lái đổi nhanh hơn
 
 static int8_t St_Sat8(float x)
@@ -555,6 +562,8 @@ static void Motor_Control_Step(void)
         ref_speed_left  = 0.0f;
         ref_speed_right = 0.0f;
         rot_d_prev      = 0.0f;
+        a_prev_l        = 0.0f;
+        a_prev_r        = 0.0f;
         PID_Reset(&pid_speed_left,  speed_left_mms);
         PID_Reset(&pid_speed_right, speed_right_mms);
         st_ramp = st_dclip = 0U;
@@ -575,7 +584,6 @@ static void Motor_Control_Step(void)
         const float d_ref = 0.5f * (ref_speed_right - ref_speed_left);
         const float c_tgt = 0.5f * (target_speed_left + target_speed_right);
         const float d_tgt = 0.5f * (target_speed_right - target_speed_left);
-        static float a_prev_l = 0.0f, a_prev_r = 0.0f;     // Gia tốc ramp của chu kỳ trước (mm/s^2), từng bánh
         const float rl0 = ref_speed_left, rr0 = ref_speed_right;
         const float a_lim = Ramp_Limit();
         const float a_up  = fminf(Ramp_AccelLimit(&pid_speed_left,  ref_speed_left,  pwm_left,  a_prev_l, a_lim),
@@ -786,7 +794,17 @@ static float Straight_SpeedCeiling(void)
 typedef struct { float s0, n, sx, sz, sxx, sxz, szz; } WallFrameFit;   // Hồi quy z theo x = s - s0
 static WallFrameFit wf_fit[2];                   // 0 vách trái, 1 vách phải
 static float wf_yb = 0.0f, wf_s_prev = 0.0f, wf_h = 0.0f;   // Dời ngang tin theo gyro, quãng / hướng đích chu kỳ trước
+static float wf_pending_deg = 0.0f;                         // Góc sửa hệ hướng đang chờ xả từ từ (WALL_FRAME_SLEW_DEG / 2 ms)
 static uint8_t wf_on = 0U;
+static void Wall_FrameSlew(void)
+{
+    if (wf_pending_deg != 0.0f) {
+        const float step = Clamp(wf_pending_deg, WALL_FRAME_SLEW_DEG);
+        yaw_angle      -= step / yaw_scale;
+        wf_pending_deg -= step;
+        if (fabsf(wf_pending_deg) < 1e-4f) wf_pending_deg = 0.0f;
+    }
+}
 static void Wall_FrameFitReset(WallFrameFit *f)
 {
     f->n = f->sx = f->sz = f->sxx = f->sxz = f->szz = 0.0f;
@@ -837,8 +855,8 @@ static void Wall_FrameUpdate(float v, float front)
                 const float e_deg = asinf(Clamp(b, 0.5f)) * (180.0f / 3.14159265f);
                 if (rms <= WALL_FRAME_RES_MM && fabsf(e_deg) <= WALL_FRAME_MAX_DEG) {
                     const float corr = WALL_FRAME_GAIN * e_deg;
-                    yaw_angle -= corr / yaw_scale;                  // Gyro tin lệch trái hơn thật e -> bớt e (ngắt cùng mức
-                    wall_frame_last_deg = corr;                     // ưu tiên với callback I2C: không cần tắt ngắt)
+                    wf_pending_deg += corr;                         // Tích lũy để Wall_FrameSlew xả dần (tránh bước nhảy 40 dps)
+                    wall_frame_last_deg = corr;
                     wall_frame_fixes++;
                     Wall_FrameReset();                              // Hệ hướng vừa đổi: đo lại từ đầu
                     return;
@@ -1041,7 +1059,9 @@ static float Wall_CenterOffset(float v, float front)
             return 0.0f;
         }
     }
-    const float e = err_mm / SIDE_EYE_WALL_MM;
+    const float err_eff = (err_mm > 0.0f) ? fmaxf(err_mm - WALL_CENTER_RETURN_MM, 0.0f)
+                                          : fminf(err_mm + WALL_CENTER_RETURN_MM, 0.0f);
+    const float e = err_eff / SIDE_EYE_WALL_MM;
     wall_center_e += (CONTROL_DT / (WALL_CENTER_TAU_S + CONTROL_DT)) * (e - wall_center_e);
     const float k_v = fminf(v / WALL_CENTER_FULL_MMS, 1.0f);   // Chậm thì lái ít (đứng yên: 0)
     return Clamp(-WALL_CENTER_KP * wall_center_e, WALL_CENTER_MAX_DEG) * k_v;
@@ -1594,25 +1614,27 @@ static void Curve_ChainExit(void)
 // 3 = cua nối vừa ra khỏi cung, đã chuyển sang MOTION_STRAIGHT (v, w chưa tính)
 static uint8_t Curve_Update(float front, float front_rate, float *v_out, float *w_out)
 {
-    const float s  = Robot_Distance() - cv_start;
+    float s = Robot_Distance() - cv_start;
     const float ds = s - cv_s_prev;
     float u, th_rel, kappa = 0.0f, v, lat_deg = 0.0f;
     uint8_t arrived = 0;
     cv_s_prev = s;
 
-    // 1. PHA A: hiệu chỉnh vị trí dọc bằng cạnh mất tường (PostEdge_Update cho cua nối / cung rộng, hoặc CURVE_EDGE_POS_MM
-    //    cho bài cua đơn 1 ô), kiểm tra phía rẽ trống
+    // 1. PHA A: hiệu chỉnh vị trí dọc bằng cạnh mất tường (PostEdge_Update chạy xuyên suốt CV_APPROACH, dịch cv_start
+    //    tương tự MOTION_STRAIGHT để có thể sửa nhiều cột mà không cộng chồng sai số; fallback CURVE_EDGE_POS_MM cho cua đơn)
     if (cv_phase == CV_APPROACH) {
         uint8_t wall = Curve_TurnSideWall();
-        if ((post_edge_enable != 0U) && !cv_edge_seen && (s < cv_s_arc0 - 8.0f)) {
-            const float pe_corr = PostEdge_Update(s, 0.5f * (speed_left_mms + speed_right_mms), 0U);
-            if ((pe_corr != 0.0f) && (s < cv_s_arc0 + pe_corr)) {
-                cv_edge_seen = 1;
-                cv_s_edge    = s;
-                cv_edge_corr = pe_corr;
-                cv_s_corner += pe_corr; cv_s_sense += pe_corr; cv_s_arc0 += pe_corr; cv_s_arc1 += pe_corr; cv_s_end += pe_corr;
+        if ((post_edge_enable != 0U) && (s < cv_s_arc0 - 8.0f)) {
+            const float pe_corr = PostEdge_Update(s, 0.5f * (speed_left_mms + speed_right_mms), 1U);
+            if ((pe_corr != 0.0f) && ((s - pe_corr) < cv_s_arc0)) {
+                cv_start     += pe_corr;
+                s            -= pe_corr;
+                cv_s_prev     = s;
+                cv_edge_seen  = 1;
+                cv_s_edge     = s;
+                cv_edge_corr += pe_corr;
             }
-        } else if (!cv_edge_seen && cv_side_prev && !wall && s > cv_s_arc0 - 2.0f * CURVE_CELL_MM) {
+        } else if ((post_edge_enable == 0U) && !cv_edge_seen && cv_side_prev && !wall && s > cv_s_arc0 - 2.0f * CURVE_CELL_MM) {
             cv_edge_seen = 1;
             cv_s_edge = s;
             if (CURVE_EDGE_POS_MM > 0.0f) {
@@ -1937,6 +1959,8 @@ static float Wall_Avoid(float v, float head_err)
 }
 static void Motion_Update(void)
 {
+    // Xả từ từ góc sửa hệ hướng từ Wall_FrameUpdate (tránh nhảy bậc yaw_angle trong 1 chu kỳ 2 ms)
+    Wall_FrameSlew();
     // Tốc độ quay đã lọc cho khâu D (lọc cả lúc không chạy -> bắt đầu đoạn nào cũng đã sẵn giá trị đúng).
     // Lọc để nhiễu rung gyro không làm vận tốc đặt 2 bánh nhảy mỗi 2ms (Ka của PID vận tốc nhân lên thành giật)
     heading_rate_f += (CONTROL_DT / (HEADING_D_TAU_S + CONTROL_DT)) * (yaw_scale * yaw_rate_dps - heading_rate_f);
@@ -2035,11 +2059,6 @@ static void Motion_Update(void)
                     return;
                 }
                 v = fminf(v, Wall_SpeedLimit(front));
-                // Tường bên quá gần: cộng thêm lệch hướng ra xa (chỉ vào lệnh lái, không vào báo cáo / hủy)
-                float side = WALL_SIDE_DEG_PER_MM * (fmaxf(WALL_SIDE_MM - IR_R_MM(), 0.0f)
-                                                   - fmaxf(WALL_SIDE_MM - IR_L_MM(), 0.0f));
-                st_wall_deg = Clamp(side, WALL_SIDE_MAX_DEG);
-                w_pd += HEADING_KP * st_wall_deg;
             }
             // Hệ hướng gyro theo vách bên (pid.h WALL_FRAME_*): chỉ sửa yaw_angle, không vào lệnh lái chu kỳ này
             Wall_FrameUpdate(0.5f * (speed_left_mms + speed_right_mms), front);
@@ -2053,15 +2072,21 @@ static void Motion_Update(void)
                 wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
             }
             w_dps = Clamp(w_pd, HEADING_MAX_DPS);
-            // Né tường tức thời theo mắt bên: cộng NGOÀI giới hạn của PD giữ hướng
+            // Né tường tức thời theo mắt bên: cộng NGOÀI giới hạn PD, rồi kẹp tổng lệnh lái theo giới hạn bám ngang a_lat / v
             if (move_wall && v > 0.0f) {
                 w_dps += Wall_Avoid(0.5f * (speed_left_mms + speed_right_mms), head_err);
             }
+            if (v >= 200.0f) {
+                w_dps = Clamp(w_dps, MP->a_lat_mms2 / v * RAD2DEG);
+            }
         }
     } else if (motion_mode == MOTION_CURVE) {
-        // v, w đã tính ở trên (Curve_Update). Ngoài đoạn cung: né theo mắt bên
+        // v, w đã tính ở trên (Curve_Update). Ngoài đoạn cung: né theo mắt bên và kẹp tổng theo bám ngang
         if (cv_phase != CV_ARC && v > 0.0f) {
             w_dps += Wall_Avoid(0.5f * (speed_left_mms + speed_right_mms), heading_target - Robot_Heading());
+            if (v >= 200.0f) {
+                w_dps = Clamp(w_dps, MP->a_lat_mms2 / v * RAD2DEG);
+            }
         }
     } else if (motion_mode == MOTION_HOLD) {
         // Đứng giữ hướng + tường trước (Hold_Update). Không bao giờ xong: giữ tới lệnh chuyển động khác
@@ -2660,6 +2685,9 @@ void Motion_BrakeHold(void)
     target_speed_left  = target_speed_right = 0.0f;
     ref_speed_left     = ref_speed_right = 0.0f;
     rot_d_prev         = 0.0f;
+    a_prev_l           = 0.0f;
+    a_prev_r           = 0.0f;
+    wf_pending_deg     = 0.0f;
     st_ramp = st_dclip = 0U;
     avoid_active       = 0U;
     mo_settle_ticks    = 0;
@@ -2671,6 +2699,7 @@ void Motion_BrakeHold(void)
 // Hướng + vị trí hiện tại làm gốc (bắt đầu lượt / chạy tiếp sau tạm dừng)
 void Motion_SetOriginISR(void)
 {
+    wf_pending_deg = 0.0f;
     heading_target = Robot_Heading();
     heading_grid_ref = heading_target;
     odo_x_mm = 0.0f;
