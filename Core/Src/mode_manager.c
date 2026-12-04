@@ -181,6 +181,41 @@ void MM_Save_Map(uint8_t reason)
              ((mm_rec.flags & FLASH_MAP_EXPLORED) != 0U) ? " (do xong)" : "", Flash_ResultName(r));
     MM_Print(mm_msg);
 }
+uint8_t MM_LoadPresetMap(uint8_t save_flash)
+{
+    FlashResult r;
+    if (!Maze_LoadPresetMap()) {
+        MM_Print("NAP MAP MAU: du lieu map loi\r\n");
+        return 0U;
+    }
+    if (save_flash == 0U) {
+        MM_Print("NAP MAP MAU: da nap vao RAM (khong luu Flash)\r\n");
+        return 1U;
+    }
+    /* Giữ lại mốc LED giữa ô đang có trong Flash (nếu chưa nạp vào mm_ledcal) */
+    if ((mm_ledcal.valid == 0U) && (Flash_LoadMap(&mm_rec) == FLASH_OK)) {
+        MM_LedCal_FromRecord();
+    }
+    Maze_ExportMap(mm_rec.maze_map);
+    mm_rec.last_x        = 0U;
+    mm_rec.last_y        = 0U;
+    mm_rec.last_heading  = 0U;
+    mm_rec.phase         = (uint8_t)MAZE_PHASE_DONE;
+    mm_rec.rounds        = 0U;
+    mm_rec.reason        = FLASH_SAVE_EXPLORED;
+    mm_rec.flags         = (uint8_t)(FLASH_MAP_HAS_PATH | FLASH_MAP_EXPLORED |
+                                     ((mm_ledcal.valid != 0U) ? FLASH_MAP_LEDCAL : 0U));
+    mm_rec.reserved      = 0U;
+    mm_rec.led_ctr_l_x10 = (mm_ledcal.valid != 0U) ? mm_ledcal.l_x10 : 0;
+    mm_rec.led_ctr_r_x10 = (mm_ledcal.valid != 0U) ? mm_ledcal.r_x10 : 0;
+    mm_rec.led_raw_l     = (mm_ledcal.valid != 0U) ? mm_ledcal.raw_l : 0U;
+    mm_rec.led_raw_r     = (mm_ledcal.valid != 0U) ? mm_ledcal.raw_r : 0U;
+    r = Flash_SaveMap(&mm_rec);
+    snprintf(mm_msg, sizeof(mm_msg), "NAP MAP MAU -> Flash lan #%lu (co duong, do xong) -> %s\r\n",
+             (unsigned long)mm_rec.sequence, Flash_ResultName(r));
+    MM_Print(mm_msg);
+    return (r == FLASH_OK) ? 1U : 0U;
+}
 /* ----- MỐC LED GIỮA Ô (pid.h LEDCAL_*) ----- */
 static void LedCal_Apply(void)
 {

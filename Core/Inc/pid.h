@@ -266,9 +266,9 @@
 #define SIDE_EYE_ANGLE_DEG    20.0f           // Từ phương ngang, chếch về trước
 #define SIDE_EYE_TAN          0.36397f        // tan(SIDE_EYE_ANGLE_DEG)
 #define SIDE_EYE_LOOK_MM      (SIDE_EYE_FWD_MM + (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - SIDE_EYE_LAT_MM) * SIDE_EYE_TAN)
-// Số đọc khi xe ở giữa ô (mép thân cách vách 44 mm) theo bảng 01/12/2026 - CHỈ để đối chiếu print_LED, điều khiển dùng mm
+// Số đọc khi xe ở giữa ô (mép thân cách vách 44 mm) theo bảng 03/12/2026 - CHỈ để đối chiếu print_LED, điều khiển dùng mm
 #define WALL_CENTER_L_IR      1510.0f         // IRL thô
-#define WALL_CENTER_R_IR      994.0f          // IRR (bảng mắt phải đo lại 01/12/2026 lần 2; trước 2774)
+#define WALL_CENTER_R_IR      1910.0f         // IRR (bảng mắt phải cập nhật 03/12/2026; trước 994)
 // CÓ / KHÔNG CÓ TƯỜNG BÊN: mép thân - vách (mm, IR_L_MM / IR_R_MM) TỪ mức này trở xuống = có tường, xa hơn = không.
 // Dùng chung cho cân giữa ô, né tường, kiểm phía rẽ của cua và giải mê cung (MAZE_SIDE_WALL_MM). 01/12/2026: thay
 // WALL_SIDE_PRESENT_IR 130 (1 số chung cho IRL thô và IRR - với LED mới IRR ~ 2 x IRL nên 2 bên sẽ lệch nhau).

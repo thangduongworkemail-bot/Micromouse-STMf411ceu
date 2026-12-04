@@ -209,6 +209,7 @@ void      Maze_StartContinue(uint8_t x, uint8_t y, uint8_t h);  /* Dò tiếp (M
 bool      Maze_IsExplored(void);       /* Đường ngắn nhất đã chắc chắn (chỉ qua cạnh đã biết = lạc quan): hết cần dò */
 void      Maze_ExportMap(uint8_t out[MAZE_CELLS]);       /* Chép bản đồ RAM ra (byte ô x*MAZE_SIZE+y) */
 bool      Maze_ImportMap(const uint8_t in[MAZE_CELLS]);  /* Nạp bản đồ vào RAM. false: dữ liệu sai (giữ bản đồ cũ) */
+bool      Maze_LoadPresetMap(void);                      /* Nạp bản đồ mẫu 16x16 vào RAM */
 bool      Maze_HasPath(void);          /* Đã có đường ngắn nhất xuất phát -> đích CHỈ qua cạnh đã biết */
 bool      Maze_StartSpeedRun(void);    /* MODE 2: xe ở (0,0) hướng Bắc, chạy nhanh tới đích. false: chưa có đường */
 void      Maze_StartReturn(void);      /* Đang ở đích: quay 180 rồi chạy đường ngắn nhất về (0,0) */

@@ -286,6 +286,7 @@ int main(void)
   // Xong chờ máy tính mở cổng COM USB (python tools/motor_char_report.py). Dùng trong code: Back_Align() (chặn) hoặc
   // Back_Align_Begin() + Back_Align_Poll() (không chặn); mê cung: MAZE_BACK_ALIGN_ON_UTURN (solving_maze.h)
  // Back_Align_Test(6);
+  MM_LoadPresetMap(1);
   while (1)
   {
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
