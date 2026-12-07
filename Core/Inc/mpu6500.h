@@ -42,6 +42,19 @@
 // Quy ước: yaw_angle TĂNG khi xe quay TRÁI (nhìn từ trên xuống). Dấu phụ thuộc chiều gắn chip (ngửa/úp):
 // xoay tay xe sang trái mà yaw giảm thì đổi dấu. Xe này: gyro Z ngược quy ước -> -1 (đã kiểm tra trên xe)
 #define YAW_SIGN              (-1)
+// Bù góc nghiêng cố định của mạch MPU6500 trên xe bằng vector đơn vị của trục quay thẳng đứng thật (hệ trục chip).
+// Lưu ý: print_mpu6500() in cột gz = YAW_SIGN * rate_gz = -rate_gz, còn gx/gy là rate_gx/rate_gy chưa nhân YAW_SIGN!
+// Nên trong data.log khi gx, gy, gz cùng âm thì rate_gx, rate_gy NGƯỢC DẤU với rate_gz -> YAW_AXIS_X, YAW_AXIS_Y phải mang dấu ÂM.
+// Trung bình 2 lần đo data.log (07/12/2026): nghiêng 4.76 độ, bù +0.345 % và khử ghép trục chéo. Đặt (0, 0, 1) nếu mạch phẳng
+#define YAW_AXIS_X            (-0.06803f)
+#define YAW_AXIS_Y            (-0.04756f)
+#define YAW_AXIS_Z            0.99655f
+// Hệ số độ nhạy quay TRÁI (yaw_rate >= 0) và quay PHẢI (yaw_rate < 0) tách riêng (07/12/2026).
+// Nhân ngay lúc tích phân trong MPU6500_Process_Data() nên cả yaw_angle, yaw_rate_dps lẫn print_mpu6500() đều đã bù.
+// - YAW_SCALE_RIGHT = 1.0020f: từ 4 vòng quay phải (1440 độ -> đọc ~1437.55..1438.92 độ, thiếu ~0.20 %)
+// - YAW_SCALE_LEFT  = 1.0041f: từ 3 vòng quay trái với 1.0020f (1080 độ -> đọc 1077.78 độ, thiếu thêm 0.206 % -> 1.0020 x 1.00206)
+#define YAW_SCALE_LEFT        1.0041f
+#define YAW_SCALE_RIGHT       1.0020f
 // Đứng yên = 2 bánh không quay (encoder) VÀ Gz ÊM (không dao động) VÀ |Gz| nhỏ, liên tục một khoảng thời gian.
 // Khi đứng yên: giữ nguyên yaw và cho offset Gz bám theo bias thật (sai số hiệu chỉnh, trôi theo nhiệt độ).
 // Khi chạy: cộng TOÀN BỘ gyro vào yaw, không có ngưỡng chết (ngưỡng chết cũ 0.8 độ/s nuốt mất các
@@ -138,6 +151,8 @@
 extern float pitch_angle;                 // Góc ngóc đầu/chúi mũi (độ)
 extern float roll_angle;                  // Góc lật nghiêng xe (độ)
 extern float yaw_angle;                   // Góc đã quay cộng dồn (độ), KHÔNG quấn (vd 450 = 1 vòng + 90) - điều khiển dùng
+extern float yaw_scale_left;              // Hệ số độ nhạy chiều quay trái (mặc định YAW_SCALE_LEFT)
+extern float yaw_scale_right;             // Hệ số độ nhạy chiều quay phải (mặc định YAW_SCALE_RIGHT)
 float MPU6500_Wrap360(float deg);         // Quấn góc về [0, 360) - để hiển thị / đổi ra hướng
 extern volatile float yaw_rate_dps;      // Tốc độ quay quanh Z (độ/s) đã trừ offset, cùng chiều yaw (dương = trái)
 extern volatile int16_t imu_raw[7];       // Mẫu thô mới nhất: ax, ay, az, nhiệt, gx, gy, gz

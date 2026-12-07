@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    motor_char.h
-  * @brief   Bài đo đặc tính động cơ + PID vận tốc (động cơ mới 6V, 70 đếm/vòng, 29/11/2026)
+  * @brief   Bài đo đặc tính động cơ + PID vận tốc (full áp pin PWM_MAX = PWM_PERIOD, 04/12/2026)
   *
   * Motor_Char_Sequence(tests) chạy NỐI TIẾP các bài được bật (CHAR_RUN_*: tất cả, chỉ bài 1-3 kê bánh, chỉ bài 4-5
   * trên sàn, hoặc từng bài), theo thứ tự 1 -> 5, không in gì trong lúc chạy:
@@ -19,8 +19,9 @@
   *                   (không tải), vận tốc tối đa, lệch 2 bánh
   *   3 STEP_STAND  : GIÁ KÊ. Bước PWM CHAR_STEP_STAND_PCT1/2 (50% rồi 100%), mỗi bước xong phanh -> tau, gia tốc, phanh (không tải)
   *   (khoảng chuẩn bị trước bài 4: bê xe xuống SÀN, chừa >= 1.5m đường thẳng phía trước)
-  *   4 STEP_FLOOR  : SÀN. Như 3 nhưng duty mỗi bánh = feedforward cho CHAR_STEP_FLOOR_MMS1/2 (400 rồi 900 mm/s),
-  *                   mỗi bước dừng khi đi được CHAR_STEP_DIST_MM -> gia tốc / phanh có tải, tau có tải
+  *   4 STEP_FLOOR  : SÀN. Như 3 nhưng duty mỗi bánh = feedforward cho CHAR_STEP_FLOOR_MMS1/2 (400 rồi 900 mm/s;
+  *                   CHAR_AUTO_GAINS: tự nạp Ks/Kf vừa đo ở bài 2 cho motor mới), mỗi bước dừng khi đi được CHAR_STEP_DIST_MM
+  *                   -> gia tốc / phanh có tải, tau có tải
   *   5 PID         : SÀN. PID vận tốc qua các mức CHAR_PID_SPEEDS (CHAR_AUTO_GAINS: dùng hệ số đề xuất từ bài 2 + 4;
   *                   bài 2 không chạy trong lượt này thì không có đề xuất -> dùng hệ số trong pid.c)
   * Bê xe lên / xuống làm IMU khóa động cơ ("bị nhấc"): bài chỉ bắt đầu khi xe đã nằm yên ~1s (chờ tối đa
@@ -67,8 +68,8 @@
 #define CHAR_LOG_SIZE          2400U    /* 37.5 KB. Cả 5 bài cần tối đa ~4500 mẫu */
 #define CHAR_IMU_DIV           32       /* Gia tốc kế ghi (thô - mốc đầu bài) / 32: 7.8 mg / đơn vị, +-1 g */
 
-/* An toàn khi chạy trên sàn (bài 4, 5) */
-#define CHAR_FLOOR_MAX_MM      1200.0f  /* Tổng quãng đường (tâm xe) vượt mức này -> phanh, hủy bài */
+/* An toàn khi chạy trên sàn (bài 4, 5) - chỉnh gọn cho khoảng trống 1 m (05/12/2026) */
+#define CHAR_FLOOR_MAX_MM      850.0f   /* Tổng quãng đường (tâm xe) vượt mức này -> phanh, hủy bài (an toàn trong 1 m) */
 #define CHAR_WALL_STOP_IR      1000.0f  /* Đang chạy tới mà mắt trước (thang IRFR) vượt mức này -> phanh, hủy bài.
                                            Chỉ là chặn cuối: ở >1 m/s không kịp dừng trước tường, phải chừa đường trống */
 /* Bài 1 ENCODER */
@@ -84,14 +85,11 @@
 #define CHAR_STEP_HOLD_STAND_MS 400U    /* Bài 3 (kê bánh): mỗi bước PWM */
 #define CHAR_STEP_STAND_PCT1   50U      /* Bài 3: bước 1, 2 = chừng này % PWM_MAX */
 #define CHAR_STEP_STAND_PCT2   100U
-#define CHAR_STEP_HOLD_MS      800U     /* Bài 4 (sàn): mỗi bước PWM tối đa chừng này */
-#define CHAR_STEP_DIST_MM      500.0f   /* Bài 4: mỗi bước PWM dừng khi đi được chừng này */
-/* Bài 4: vận tốc nhắm của 2 bước (mm/s), duty mỗi bánh = feedforward Ks + Kf x v của PID (vẫn hở vòng). 30/11/2026:
- * động cơ mới không tải ~3.3 m/s ở 100%, bước 50% (~1.5 m/s) chưa kịp ổn định trong CHAR_STEP_DIST_MM nên không đo
- * được tau trên sàn; cùng 1 duty cho 2 bánh thì ở duty thấp xe quay vòng (Ks trái ~2 lần phải). 400 / 900 mm/s ~ 20 /
- * 35% duty */
-#define CHAR_STEP_FLOOR_MMS1   400
-#define CHAR_STEP_FLOOR_MMS2   900
+#define CHAR_STEP_HOLD_MS      900U     /* Bài 4 (sàn): mỗi bước PWM tối đa chừng này */
+#define CHAR_STEP_DIST_MM      350.0f   /* Bài 4: mỗi bước dừng khi đi được 35 cm (2 bước + phanh ~80 cm, vừa sân 1 m) */
+/* Bài 4: vận tốc nhắm của 2 bước (mm/s), duty mỗi bánh = feedforward Ks + Kf x v của PID (vẫn hở vòng). */
+#define CHAR_STEP_FLOOR_MMS1   350
+#define CHAR_STEP_FLOOR_MMS2   750
 /* Bài 5 PID (1 mẫu / 2ms) */
 #define CHAR_PID_STAGE_MS      350U     /* Mỗi mức vận tốc */
 #define CHAR_PID_SPEEDS        { 200, 400, 600, 300, 0, -300, 0 }   /* mm/s, bị kẹp ở MAX_SPEED_MMS */

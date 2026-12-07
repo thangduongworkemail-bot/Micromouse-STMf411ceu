@@ -19,11 +19,11 @@ cập nhật tiếp ngày 30/11/2026. Số liệu ở mục 8 là của mô hìn
 | Thay đổi | Giá trị | Lý do |
 | :--- | :--- | :--- |
 | `ENCODER_CPR` & chế độ encoder | **140** ở **`TI12`** (`MX_TIM2/3_Init`, `IC1/2Filter`: TIM2 = 5/5, TIM3 = 5/0; trước 01/12 là 70 ở `TI1`; cũ 700) | Đổi từ 01/12/2026 để tăng gấp đôi độ phân giải (`0,656 / 0,651 mm/đếm`), xác nhận ở lần đo `09:59` |
-| `PWM_MAX` | 2168 = 3000 × 6 / 8,3 | Điện áp trung bình trên động cơ không vượt 6 V kể cả lúc pin đầy (`MOTOR_RATED_V`, `MOTOR_SUPPLY_V`). Không có ADC đo pin nên pin vơi thì động cơ nhận dưới 6 V |
-| `PWM_PERIOD` | `PWM_ARR` + 1 = 3000 | Trước là `PWM_MAX` + 1: hạ `PWM_MAX` mà không tách thì chân "giữ 100 %" chỉ còn 71 %, hỏng kiểu chạy / phanh |
+| `PWM_MAX` | **3000** = `PWM_PERIOD` (full áp pin 8,3 V từ 04/12/2026; trước đó 2168 = 3000 × 6 / 8,3) | Bỏ giới hạn 6 V (`MOTOR_RATED_V = MOTOR_SUPPLY_V`) để khai thác tối đa công suất động cơ; bài đo Lần 5–10 và `Max_Accel_Brake_Test` chạy ở mức này |
+| `PWM_PERIOD` | `PWM_ARR` + 1 = 3000 | Giữ tách riêng khỏi `PWM_MAX` để kiểu chạy / phanh luôn đúng |
 | Đo vận tốc (`Motor_Speed_Control` / `Motor_Sensors_Update`) | Quãng đường `SPEED_WIN_TICKS` = 10 chu kỳ (20 ms) / thời gian, rồi lọc `SPEED_LPF_ALPHA` 0,3 | Với 140 đếm / vòng, 1 đếm trong 2 ms ≈ **328 mm/s** và trên cửa sổ 20 ms là **~33 mm/s** (giảm 1/2 nhiễu lượng tử so với `70` đếm = 66 mm/s ở cửa sổ 20 ms) |
-| `PID_TypeDef.Ks_rev` & `Ff_Duty` (mới 01/12/2026) | `Ks_rev` dùng khi `setpoint < 0` (`pid_speed_left.Ks_rev = 600`; `0` = dùng `Ks`) | Bánh trái kẹt chiều lùi (~145–350 PWM cao hơn chiều tới); `motor_char.c` hỗ trợ `Ff_Duty` chiều lùi và xuất `#CH_PARAM,KSR_L/R`; `Char_ApplySuggested` đặt `Ks_rev = 0` |
-| `app_config.h` & `main.c` (cập nhật 30/11/2026) | Mặc định hiện tại: **`APP_MAZE = 1`** (chạy firmware robot đầy đủ dưới HSM). Khi đặt `APP_MAZE = 0`, TIM9 gọi `Motor_Speed_Tick()` + `Motor_Char_Tick()` + `MPU6500_Tick()` | Muốn chạy bài đo `motor_char` thì đổi `APP_MAZE = 0` trong [app_config.h](../Core/Inc/app_config.h) và gọi `Motor_Char_Sequence(...)` + `Motor_Char_Poll()` trong [main.c](../Core/Src/main.c) |
+| `PID_TypeDef.Ks_rev` & `Ff_Duty` (01–05/12/2026) | `Ks_rev` dùng khi `setpoint < 0` (`pid_speed_left.Ks_rev = 425,0`; `0` = dùng `Ks`) | Bù ma sát chiều lùi bánh trái; `motor_char.c` hỗ trợ `Ff_Duty` chiều lùi, thêm `Char_ApplySweepFF()` nạp `Ks/Kf` không tải từ bài 2 trước khi chạy bài 4, và xuất `#CH_PARAM,KSR_L/R` |
+| `app_config.h`, `test_override_isr` & `main.c` (cập nhật 03–05/12/2026) | Cấu hình hiện hành: **`APP_MAZE = 0`** (`main.c` đang gọi `Max_Accel_Brake_Test()`). Ngoài ra `Motor_Char_Sequence` tự bật `test_override_isr = 1` (và gọi `MPU6500_Setup()` nếu `imu_ready == 0`) để mượn ngắt TIM9 ngay cả khi `APP_MAZE = 1` | Muốn chạy bài đo `motor_char` chỉ cần gọi `Motor_Char_Sequence(...)` + `Motor_Char_Poll()` trong [main.c](../Core/Src/main.c) |
 | `main.c`: `CDC_WriteWait()` | In khối lớn qua USB không mất dòng | `CDC_Print` bỏ dòng khi máy tính đọc chậm 20 ms, và `CDC_Transmit_FS` gửi trễ từ bộ đệm của người gọi: hàm mới chờ gói trước xong rồi mới chép vào bộ đệm riêng |
 | `usbd_cdc_if.c` (khối USER CODE) | `cdc_rx_count` | Đếm byte máy tính gửi xuống: gửi 1 ký tự = xin in lại |
 | `pid.c` | `Motor_EncoderCounts()`, `Spin_BorrowBuffer()` | Log dùng đúng số đếm `Motor_Speed_Tick` vừa đọc; mượn bộ đệm 36 KB của `Gyro_Spin_Calibrate` (lúc nó không chạy) để chứa cả 5 bài |
@@ -66,8 +66,8 @@ còi, không có trong CSV. Các bài được bật vẫn chạy theo thứ t�
 | Ghép từng bài, ví dụ `CHAR_RUN_SWEEP \| CHAR_RUN_PID` | Tùy chọn | Theo bài |
 
 Hệ số đề xuất chỉ sống trong RAM của lượt đang chạy. Chạy riêng `CHAR_RUN_FLOOR` thì bài 5 không có số của bài 2, nên
-dùng trực tiếp hệ số đang biên dịch trong `pid.c` (từ 01/12/2026 với `140` đếm/vòng là bộ chạy sàn `Kp = 10·Kf`:
-`Ks 384/292, Ks_rev 600/0, Kf 0,607/0,554, Ka 0,349/0,244, Kp 6,07/5,54, Ki 7,40/8,79`; ngày 30/11 trước đó là bộ `3,64/3,32`). Cách làm khi tách 2 lượt từ đầu:
+dùng trực tiếp hệ số đang biên dịch trong `pid.c` (từ 05/12/2026 là bộ chạy sàn **Lần 8** ở full 8,3 V `PWM_MAX = 3000`:
+`Ks 350/270, Ks_rev 425/0, Kf 0,509/0,505, Ka 0,292/0,223, Kp 5,09/5,05, Ki 6,21/8,02`). Cách làm khi tách 2 lượt từ đầu:
 1. Chạy `CHAR_RUN_STAND`.
 2. Chép Ks, Kf (bài 2) và Ka = Kf × tau, Kp, Ki (bài 3) trong phần đề xuất in sau bài 3 vào `pid.c`, rồi nạp lại.
 3. Chạy `CHAR_RUN_FLOOR`. Bài 5 lúc đó dùng hệ số vừa chép, và in đề xuất mới với Ks, Kf có tải.
@@ -138,17 +138,10 @@ Kê bánh là **không tải**: Ks, Kf, vận tốc tối đa trên sàn sẽ kh
 
 Chương trình (log 2 ms):
 - **Bài 3:** phanh 0,3 s (mốc gia tốc kế lúc đứng yên) → duty 50 % `PWM_MAX` 0,4 s → phanh 0,2 s → duty 100 % 0,4 s → phanh 0,3 s.
-- **Bài 4 (từ 30/11/2026):** bước 1, 2 là `CHAR_STEP_FLOOR_MMS1` / `_MMS2` = 400 / 900 mm/s (khoảng 20 / 35 % duty).
-  - **Duty riêng mỗi bánh:** duty = feedforward Ks + Kf·v của PID trong `pid.c` (đoạn `SEG_PWM2`). Vẫn là bước hở vòng, không
-    có phản hồi, nên tau đo được là của động cơ + xe.
-  - **Vì sao đổi:**
-    - Bước 50 % / 100 % cũ chạy tới ~1,5 / 3 m/s, chưa kịp ổn định trong quãng giới hạn, nên không đo được tau trên sàn.
-    - Cùng một duty cho 2 bánh thì ở duty thấp 2 bánh lệch xa (Ks trái ~2 lần phải): trên mô phỏng xe quay 200–220°.
-  - **Thời gian và quãng:** mỗi bước tối đa 0,8 s, dừng sớm khi đi được `CHAR_STEP_DIST_MM` (500 mm); phanh 0,4 / 0,5 s.
-  - **Mô phỏng (tải trên sàn = kê bánh, tau ×2, tau ×3):**
-    - đo được tau cả 2 bước, 2 bánh: 58 / 68, 113 / 129, 158 / 175 ms (mô hình 57 / 66, 114 / 132, 171 / 198);
-    - hướng xe đổi −57°, −16°, +23°.
-- **An toàn (bài 4):** đi tổng quá `CHAR_FLOOR_MAX_MM` (1200 mm), hoặc mắt trước vượt `CHAR_WALL_STOP_IR`, thì phanh và hủy.
+- **Bài 4 (cập nhật cho sàn 1 m ngày 04/12/2026):** bước 1, 2 là `CHAR_STEP_FLOOR_MMS1` / `_MMS2` = **350 / 750 mm/s** (trước 400 / 900 mm/s).
+  - **Duty riêng mỗi bánh:** duty = feedforward `Ks + Kf·v` (nếu đã chạy bài 2 trước đó, `Char_ApplySweepFF()` nạp sẵn `Ks/Kf` không tải vào `pid.c` trước khi chạy bài 4). Vẫn là bước hở vòng, không có phản hồi, nên tau đo được là của động cơ + xe.
+  - **Thời gian và quãng:** mỗi bước tối đa `CHAR_STEP_HOLD_MS` = **900 ms**, dừng sớm khi đi được `CHAR_STEP_DIST_MM` (**350 mm**, trước 500 mm); phanh 0,4 / 0,5 s.
+- **An toàn (bài 4):** đi tổng quá `CHAR_FLOOR_MAX_MM` (**850 mm**, trước 1200 mm), hoặc mắt trước vượt `CHAR_WALL_STOP_IR`, thì phanh và hủy.
 
 In ra cho mỗi bước, mỗi bánh:
 - thời điểm có đếm đầu tiên;
@@ -185,7 +178,7 @@ Cuối bảng: khớp PWM xác lập = Ks + Kf × v (có tải) trên các mức
 - **Ks, Kf:** từ bài 5 (có tải) nếu đã chạy; chưa có thì từ bài 2 (không tải).
 - **tau:** từ bài 4, hoặc bài 3 nếu chưa có bài 4.
 - **Công thức đề xuất trong `motor_char.c`:** `Ks_rev = 0` (`Char_ApplySuggested`), Ka = Kf × tau, Kp = `CHAR_KP_PER_KF` × Kf (3 từ 30/11/2026; bộ cũ đã kiểm trên xe là 1), Ki = `CHAR_KI_PER_KF` (1) × Kf / tau.
-  Riêng bộ chạy sàn thực tế trong `pid.c` (01/12/2026, `ENCODER_CPR = 140`) đặt `Kp = 10·Kf`, `Ki = Kp/tau`, `Ka = 0,7·Kf·tau`, `Ks_rev = 600` (trái). Chi tiết: [motor-data/README.md](motor-data/README.md).
+  Riêng bộ chạy sàn thực tế trong `pid.c` (Lần 8 ngày 05/12/2026, `ENCODER_CPR = 140`, full 8,3 V `PWM_MAX = 3000`) đặt `Ks 350/270`, `Ks_rev 425/0`, `Kf 0,509/0,505`, `Ka 0,292/0,223`, `Kp 5,09/5,05`, `Ki 6,21/8,02`. Chi tiết: [motor-data/README.md](motor-data/README.md).
 - **Cách dùng:** đề xuất in sau bài 5 dùng Ks, Kf có tải: chép vào `pid_speed_left` / `pid_speed_right` trong `pid.c`, rồi chạy lại trình tự để kiểm (lưu ý chỉ chạy bài 5 trên sàn, không chạy trên giá kê khi dùng bộ `10·Kf`).
 
 ## 5. CSV và báo cáo máy tính
@@ -201,7 +194,7 @@ Khi nhận qua `--port`:
 - Nếu xe đã in xong từ trước (đang ở `Motor_Char_Poll`), sau 5 s không nhận gì script gửi `d` để xin in lại.
 - Script lưu `tools/logs/char_<giờ>.txt` (thư mục này bị git bỏ qua) và tạo file `.html` cùng tên.
 - Cùng script đọc được các bài test mở rộng trong `pid.c` (cập nhật 30/11/2026):
-  - Bài 6 (`#CH_BEGIN,6`): `Straight_Test` đi thẳng tốc độ cao (bảng `ST_SUM`, đồ thị lệch hướng và PWM so với ngưỡng 1968).
+  - Bài 6 (`#CH_BEGIN,6`): `Straight_Test` đi thẳng tốc độ cao (bảng `ST_SUM`, đồ thị lệch hướng và PWM so với ngưỡng `PWM_MAX − 200` = `2800`, trước 04/12 là `1968`).
   - Bài 7–8 (`#CH_BEGIN,7`, `#CH_BEGIN,8`): `Curve_Test` đo độ bám + độ chính xác cua cong (đồ thị gia tốc kế hiệu chỉnh so với `v × gyro`, lệch hướng, PWM, quỹ đạo odometry).
   - Bài 9 (`#CH_BEGIN,9`): `Back_Align_Test` lùi áp tường sau (bảng lặp lại chạm giả, thời gian ép, góc xoay và ước lượng `BACK_AXLE_TO_TAIL_MM`).
   - Bài 10 (`#CH_BEGIN,10`): `Gyro_Wall_Test` đo sai số `YAW_SCALE` và trôi gyro chỉ với 1 tường phẳng.
@@ -251,9 +244,9 @@ Cách tính trong script:
 
 ## 6. Từ số đo tới thông số firmware
 
-Số liệu đã đo (lần 1–4 ngày 29–30/11/2026 và 3 lần `CHAR_RUN_STAND` ngày 01/12/2026) và quá trình cập nhật hệ số: [motor-data/README.md](motor-data/README.md).
+Số liệu đã đo (lần 1–4 ngày 29–30/11/2026, 3 lần `CHAR_RUN_STAND` ngày 01/12/2026 và lần 5 full áp `8,3 V / PWM_MAX = 3000` ngày 04/12/2026) và quá trình cập nhật hệ số: [motor-data/README.md](motor-data/README.md).
 Ngày 30/11/2026, hệ số PID trong `pid.c` đã chuyển sang **bộ chạy sàn** từ lần đo 4 (bổ sung thêm FF quay `ROT_*` và
-`YAW_SCALE = 1,0016f` sau các lượt chạy thử `Gyro_Wall_Test` và `Curve_Test` ngày 30/11/2026). Tới **01/12/2026**, chuyển encoder sang `TI12` (`140` đếm/vòng), nâng `Kp = 10·Kf`, `Ka = 0,7·Kf·tau_sàn` và thêm `Ks_rev = 600` cho bánh trái (mới kiểm trong mô phỏng `charsim`).
+`YAW_SCALE = 1,0016f` sau các lượt chạy thử `Gyro_Wall_Test` và `Curve_Test` ngày 30/11/2026). Tới **01/12/2026**, chuyển encoder sang `TI12` (`140` đếm/vòng), nâng `Kp = 10·Kf`, `Ka = 0,7·Kf·tau_sàn` và thêm `Ks_rev = 600` cho bánh trái (mới kiểm trong mô phỏng `charsim`). Tới **04–05/12/2026**, bỏ giới hạn điện áp 6 V (`PWM_MAX = PWM_PERIOD = 3000`), cập nhật `Motor_Char_Sequence` tự nạp `Ks/Kf` từ bài 2 cho bài 4, đo kê bánh lần 5–7 (`~5,5 m/s`, `tau = 63 / 63 ms`) và đo trên sàn 1 m lần 8 (`tau` sàn **`274 / 277 ms`**, khớp sàn **`300 + 0,5877·v`** / **`259 + 0,5455·v`**, RMS **`18,6 / 18,0 mm/s`**).
 
 | Thông số | Lấy từ | Ghi chú |
 | :--- | :--- | :--- |

@@ -910,6 +910,21 @@ static void Beep(uint32_t ms)
     HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, BUZZER_OFF);
 }
 
+/* Nạp tạm Ks / Kf không tải từ bài 2 vào RAM trước bài 4 (STEP_FLOOR) để Ff_Duty dùng đúng đặc tính motor mới */
+static void Char_ApplySweepFF(void)
+{
+    PID_TypeDef *p[2] = { &pid_speed_left, &pid_speed_right };
+    Motor_Stop();
+    __disable_irq();
+    for (uint8_t w = 0U; w < 2U; w++) {
+        p[w]->Ks       = (sug_ks_sweep[w] > 0.0f) ? sug_ks_sweep[w] : 0.0f;
+        p[w]->Ks_rev   = 0.0f;
+        p[w]->Kf       = sug_kf_sweep[w];
+        p[w]->integral = 0.0f;
+    }
+    __enable_irq();
+}
+
 /* Hệ số đề xuất vào pid_speed_left/right (RAM). 1 = đã nạp */
 static uint8_t Char_ApplySuggested(void)
 {
@@ -1053,6 +1068,7 @@ void Motor_Char_Sequence(uint8_t tests)
 {
     uint32_t bytes = 0U;
     void *p = Spin_BorrowBuffer(&bytes);
+    const uint8_t prev_ovr = test_override_isr;
     ch_ext   = (CharSample *)p;
     ch_ext_n = (p != NULL) ? (uint32_t)(bytes / sizeof(CharSample)) : 0U;
     ch_cap   = CHAR_LOG_SIZE + ch_ext_n;
@@ -1060,11 +1076,20 @@ void Motor_Char_Sequence(uint8_t tests)
     memset(ch_tests, 0, sizeof(ch_tests));
     sug_sweep_ok = sug_floor_ok = sug_tau_ok = sug_tau_floor = sug_gains_applied = 0U;
 
+    /* Tạm mượn ngắt TIM9 (chạy được cả khi APP_MAZE = 1) và bảo đảm IMU đã khởi tạo để đo gia tốc / chống nhấc */
+    test_override_isr = 1U;
+    if (imu_ready == 0U) {
+        (void)MPU6500_Setup();
+    }
+
     ch_seq_tests = tests;
     for (uint8_t test = 1U; test <= CHAR_N_TESTS; test++) {
         if ((tests & CHAR_RUN(test)) == 0U) continue;   // Bài tắt: bỏ hẳn
         Motor_Stop();
         HAL_Delay(CHAR_PREP_MS);                         // Chuẩn bị (đặt xe, bỏ tay ra)
+        if ((test == CHAR_TEST_STEP_FLOOR) && CHAR_AUTO_GAINS && sug_sweep_ok) {
+            Char_ApplySweepFF();                         // Motor mới: nạp Ks/Kf vừa đo ở bài 2 trước khi chạy bước trên sàn
+        }
         if ((test == CHAR_TEST_PID) && CHAR_AUTO_GAINS && Char_ApplySuggested()) {
             sug_gains_applied = sug_tau_floor ? 1U : 2U;
         }
@@ -1074,6 +1099,7 @@ void Motor_Char_Sequence(uint8_t tests)
         Char_Report(Out_None);
     }
     Motor_Stop();
+    test_override_isr = prev_ovr;
     ch_seq_done = 1U;
     Char_DumpAll();
 }
