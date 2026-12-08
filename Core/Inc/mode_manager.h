@@ -84,6 +84,8 @@
 #define PICKUP_ENC_OVERSPEED_MMS 120.0f
 #define PICKUP_ENC_MIN_REF_MMS   50.0f     /* Chỉ xét bánh đang được lệnh chạy nhanh hơn mức này */
 #define PICKUP_ENC_MS            30U
+#define PICKUP_ENC_DECEL_STEP    1.5f      /* |ref| giảm quá mức này / 2 ms (750 mm/s^2) = đang giảm tốc / phanh */
+#define PICKUP_ENC_DECEL_HOLD_MS 50U       /* Giữ tắt kiểm tra mất tải sau khi hết hãm (chờ lọc vận tốc + bánh bám lại) */
 /* 3. IR (chỉ khi đang chạy MODE): xe ĐỨNG YÊN đang thấy tường rõ mà cả 4 mắt cùng tụt về mức không tường =
  *    bị nhấc khỏi mê cung (tường không tự biến mất). Lúc đang chạy thì không dùng: đi ra chỗ trống cũng tụt */
 #define PICKUP_IR_ENABLE         0

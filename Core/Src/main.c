@@ -288,19 +288,19 @@ int main(void)
  // Back_Align_Test(6);
   while (1)
   {
-	 // Maze_FullExplore_Loop_Test(400.0f);
-	 // Wall_Scan_4Cells_Test(2000.0f);   // Đi 4 ô (720 mm) ở 400 mm/s (đổi số tốc độ tùy ý)
-	//  Max_Accel_Brake_Test();            // 4 ô tăng tốc tối đa (720 mm) + 2 ô phanh tối đa tới dừng (USART)
-	  // print_mpu6500();
+	 // Maze_FullExplore_Loop_Test(0.0f);  // 0 = mặc định 800 mm/s (vào/ra cua 400 mm/s, 15 lần rẽ áp tường như MODE 1)
+	 // Wall_Scan_4Cells_Test(2000.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
+	// Max_Accel_Brake_Test();            // 5 ô tăng tốc lên 4 m/s (900 mm) + 3 ô phanh về 0 (540 mm), PID MODE 2 + MPU6500
+	   print_mpu6500();
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
 	//  print_LED();
 //	   PID_Test(1);
 	  // Motor_Char_Poll();               // Máy tính gửi 1 ký tự qua USB -> in lại CSV (motor_char)
 	  // Curve_Test_Poll();               // (khi chạy bài test) máy tính gửi 1 ký tự qua USB -> in lại CSV
 	 // print_SpeedPID();
-#if APP_MAZE
-	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
-#endif
+//#if APP_MAZE
+//	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
+//#endif
 
 		  // ===== THU CUA CONG: 1 vong hinh vuong moi lan nhan phim (HC-05) =====
 //		  UART_WaitStart("Dat xe o tam o giua canh, nhan phim de chay vong vuong\r\n");

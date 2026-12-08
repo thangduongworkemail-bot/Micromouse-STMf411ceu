@@ -679,51 +679,57 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #define MPROF_RUN                 2U
 #define MPROF_N                   3U
 #ifndef MP_SEARCH_DECEL_MMS2
-#define MP_SEARCH_DECEL_MMS2      3400.0f     // Nâng 3000 -> 3400 (< ramp 3800 để bám sát đường hãm sqrt, < 4000 ngưỡng trượt)
+#define MP_SEARCH_DECEL_MMS2      3400.0f     // Hãm 800 -> 0 trong 94.1 mm (< 105 mm MAZE_SENSE_BEFORE_MM), < 4000 ngưỡng trượt
 #endif
 #ifndef MP_SEARCH_RAMP_MMS2
 #define MP_SEARCH_RAMP_MMS2       3800.0f     // Tối đa dưới ngưỡng trượt bánh < 4000 mm/s^2 (07/12/2026)
 #endif
 #ifndef MP_SEARCH_WHEEL_MAX_MMS
-#define MP_SEARCH_WHEEL_MAX_MMS   450.0f      // Bánh ngoài -> giữa cung 243 (= CURVE_WHEEL_MAX_MMS; trước 1400 cho 0.8 m/s)
+#define MP_SEARCH_WHEEL_MAX_MMS   900.0f      // Đủ cho vào/ra cua 400 mm/s (giữa cung 342.3 mm/s, bánh ngoài 657 mm/s)
 #endif
 #ifndef MP_SEARCH_A_LAT_MMS2
-#define MP_SEARCH_A_LAT_MMS2      3000.0f     // (= CURVE_A_LAT_MAX_MMS2; trước 4000)
+#define MP_SEARCH_A_LAT_MMS2      3400.0f     // Giữa cung thực tế 2831 mm/s^2 (~0.29 g, bám chắc khi dò map)
 #endif
 #ifndef MP_SEARCH_A_WHEEL_MMS2
-#define MP_SEARCH_A_WHEEL_MMS2    1500.0f     // -> vào cua 339 (= CURVE_A_WHEEL_MAX_MMS2; trước 3000)
+#define MP_SEARCH_A_WHEEL_MMS2    2600.0f     // Tính khớp để v_entry = v_exit = 400.0 mm/s trên cung L = 130 mm
 #endif
 #ifndef MP_SEARCH_EXIT_ACCEL_MMS2
-#define MP_SEARCH_EXIT_ACCEL_MMS2 3000.0f     // Ra cua tăng tốc lại nhanh hơn (trước 1000, vẫn < 3800)
+#define MP_SEARCH_EXIT_ACCEL_MMS2 3400.0f     // Bằng MP_SEARCH_DECEL_MMS2 để bảng cung đối xứng: v_entry == v_exit == 400 mm/s
+#endif
+#ifndef MP_SEARCH_CURVE_VMAX_MMS
+#define MP_SEARCH_CURVE_VMAX_MMS  400.0f      // Khóa cứng tốc độ vào cua & thoát cua MODE 1/3 đúng 0.4 m/s (07/12/2026)
 #endif
 #ifndef MP_RUN_DECEL_MMS2
-#define MP_RUN_DECEL_MMS2         4500.0f     // 07/12/2026: MODE 2 gia tốc cực đại (hãm sát trần bám lốp ~4500 mm/s^2)
+#define MP_RUN_DECEL_MMS2         4500.0f     // MODE 2: giữ đúng trần phanh thực tế (~4500 mm/s^2) để không lố điểm phanh thẳng
 #endif
 #ifndef MP_RUN_RAMP_MMS2
-#define MP_RUN_RAMP_MMS2          8000.0f     // 07/12/2026: tăng tốc tối đa theo hết sức động cơ 8.3 V (Ramp_AccelLimit tự chừa 200 PWM lái)
+#define MP_RUN_RAMP_MMS2          8000.0f     // MODE 2: tăng tốc tối đa theo hết sức động cơ 8.3 V (Ramp_AccelLimit chừa 200 PWM)
 #endif
 #ifndef MP_RUN_WHEEL_MAX_MMS
-#define MP_RUN_WHEEL_MAX_MMS      1600.0f
+#define MP_RUN_WHEEL_MAX_MMS      2200.0f     // Trần bánh ngoài cho cua MODE 2 ở 1.0 m/s (thực tế giữa cung ~1080 mm/s, còn dư nhiều PWM)
 #endif
 #ifndef MP_RUN_A_LAT_MMS2
-#define MP_RUN_A_LAT_MMS2         4500.0f
+#define MP_RUN_A_LAT_MMS2         7000.0f     // MODE 2 (1.0 m/s): cung rộng 220 mm đạt đúng 1000/700.1/1000 mm/s (~2821 PWM), cung hẹp 130 mm đạt 676.3/538.2/676.3 mm/s (~2852 PWM)
 #endif
 #ifndef MP_RUN_A_WHEEL_MMS2
-#define MP_RUN_A_WHEEL_MMS2       4500.0f
+#define MP_RUN_A_WHEEL_MMS2       7000.0f     // < MP_RUN_RAMP_MMS2 (8000) để ramp không làm méo quỹ đạo và giữ dự phòng ~150-180 PWM cho PD lái
+#endif
+#ifndef MP_RUN_CURVE_VMAX_MMS
+#define MP_RUN_CURVE_VMAX_MMS     1000.0f     // Khóa cứng trần tốc độ vào cua & thoát cua MODE 2 tại 1.0 m/s (07/12/2026)
 #endif
 // CUNG RỘNG CHỈ CHO CHẠY NHANH TỚI ĐÍCH (01/12/2026, người dùng: "tách biệt cua lúc dò map với cua lúc đi nhanh, tăng tốc độ
-// cua cho phù hợp 2 m/s"). Cùng dạng sin^2 nhưng dài CURVE_WIDE_LEN_MM: bán kính nhỏ nhất 70 mm (cung 140: 45), đầu cung
-// cách tâm ô góc D 128.6 mm (cung 140: 81.8). Giới hạn = hồ sơ RUN, riêng gia tốc bánh MP_WIDE_A_WHEEL_MMS2 để PWM không
-// cao hơn cung nhỏ: vào 710 / giữa cung 561 / ra 710 mm/s, cung 354 ms, ngang 4500 mm/s^2, PWM mô hình ~1780 (cung nhỏ
-// RUN: 518 / 428, PWM ~1820). Khe hở thân - tường / cột trong ô góc đủ tường 27.5 mm (cung nhỏ 21.3). Tính bằng
-// scratchpad curve2/wide.py + prof.py. Bộ giải chỉ dùng khi chạy nhanh, ô góc là ô thứ >= 2 của đoạn thẳng và sau góc còn
-// >= 2 ô thẳng (zíc-zắc / ô góc ngay sau cua trước: cung nhỏ); nối cua từ điểm đọc của ô TRƯỚC ô góc (271.5 mm trước tâm)
+// cua cho phù hợp 2 m/s"). Cùng dạng sin^2 nhưng dài CURVE_WIDE_LEN_MM: bán kính nhỏ nhất 70 mm (cung 130: 41.4), đầu cung
+// cách tâm ô góc D 128.6 mm (cung 130: 76.0). Với cấu hình MODE 2 khóa 1.0 m/s (A_LAT = A_WHEEL = 7000, DECEL = EXIT = 4500):
+//   - Cung rộng 220 mm: vào 1000.0 / giữa cung 700.1 / ra 1000.0 mm/s (262 ms, bánh ngoài max 1080 mm/s, PWM đỉnh ~2821)
+//   - Cung hẹp  130 mm: vào  676.3 / giữa cung 538.2 / ra  676.3 mm/s (226 ms, bánh ngoài max 1032 mm/s, PWM đỉnh ~2852)
+// Khe hở thân - tường / cột trong ô góc đủ tường 27.5 mm (cung nhỏ 20.4). Bộ giải chỉ dùng khi chạy nhanh, ô góc là ô thứ
+// >= 2 của đoạn thẳng và sau góc còn >= 2 ô thẳng (zíc-zắc / ô góc ngay sau cua trước: cung nhỏ)
 #define CURVE_WIDE_LEN_MM         220.0f
 #ifndef MP_WIDE_A_WHEEL_MMS2
-#define MP_WIDE_A_WHEEL_MMS2      4000.0f
+#define MP_WIDE_A_WHEEL_MMS2      7000.0f
 #endif
 #ifndef MP_RUN_EXIT_ACCEL_MMS2
-#define MP_RUN_EXIT_ACCEL_MMS2    4500.0f
+#define MP_RUN_EXIT_ACCEL_MMS2    4500.0f     // Bằng MP_RUN_DECEL_MMS2 để bảng cung đối xứng: v_entry == v_exit
 #endif
 // BỘ PID & VÒNG NGOÀI RIÊNG CHO MODE 2 (MPROF_RUN, 07/12/2026):
 //   - Kf nâng lên khớp sàn có tải Lần 10 (0.548 / 0.545 thay vì 0.509 / 0.505 -> triệt thiếu ~80 PWM ở 2 m/s)
@@ -759,6 +765,7 @@ typedef struct {
     float heading_kp;          // PD giữ hướng: Kp (độ/s / độ)
     float heading_kd;          // PD giữ hướng: Kd (độ/s / độ/s)
     float wall_ctr_max_deg;    // Trần góc lái cân giữa ô (độ)
+    float curve_vmax_mms;      // Trần khóa tốc độ vào/ra cua (0 = không kẹp thêm)
 } MotionProfile;
 void    Motion_SetProfile(uint8_t p);       // Chỉ gọi khi xe ĐỨNG YÊN (luồng chính): đổi hồ sơ cho đoạn thẳng / cua sau
 uint8_t Motion_GetProfile(void);
@@ -827,10 +834,10 @@ void Rectangle_Test(float length_mm, float width_mm);
 void Straight_Test(float dist_mm, float v_first_mms, float v_step_mms, uint8_t runs);
 void Straight_Test_Poll(void);            // Gọi trong while(1): máy tính gửi ký tự bất kỳ -> in lại
 
-// BÀI TEST QUÉT TƯỜNG 4 Ô TỪ VỊ TRÍ ĐUÔI ÁP SÁT TƯỜNG SAU (03/12/2026):
+// BÀI TEST QUÉT TƯỜNG 4 Ô TỪ VỊ TRÍ ĐUÔI ÁP SÁT TƯỜNG SAU (03/12/2026; 07/12/2026: dùng bộ PID MODE 2 / MPROF_RUN):
 // Đặt đuôi xe áp sát vào tường sau, gọi Wall_Scan_4Cells_Test(speed_mms) (truyền <= 0 dùng mặc định 400 mm/s).
-// Chờ nhận 1 ký tự qua USART (hoặc che mắt IR trái rồi bỏ tay) -> đứng yên 0.8 s -> zero gyro 0.5 s -> còi 1 tiếng ->
-// đi thẳng đúng 4 ô (720.0 mm), ghi RAM mỗi 2 ms (t_ms, s_mm, v_mms, yaw, cờ giữa ô, 4 giá trị LED gốc) -> dừng hẳn ->
+// Chờ nhận 1 ký tự qua USART (hoặc che mắt IR trái rồi bỏ tay) -> đứng yên 0.8 s -> nạp hồ sơ & PID MODE 2 (MPROF_RUN) ->
+// zero gyro 0.5 s -> còi 1 tiếng -> đi thẳng đúng 4 ô (720.0 mm), ghi RAM mỗi 2 ms -> dừng hẳn -> khôi phục hồ sơ cũ ->
 // còi 2 tiếng -> gửi toàn bộ bảng số liệu CSV qua USART (UART_Print). Chạy được ở cả APP_MAZE = 1 và APP_MAZE = 0.
 #define WALL_SCAN_TEST_CELLS       4U
 #define WALL_SCAN_TEST_DIST_MM     ((float)WALL_SCAN_TEST_CELLS * CURVE_CELL_MM)   // 720.0 mm
@@ -838,26 +845,28 @@ void Straight_Test_Poll(void);            // Gọi trong while(1): máy tính g�
 extern volatile uint8_t test_override_isr;
 void Wall_Scan_4Cells_Test(float speed_mms);
 
-// BÀI TEST TĂNG TỐC TỐI ĐA 4 Ô + HÃM TỐI ĐA 2 Ô (05/12/2026):
-// 4 ô đầu (720 mm): đẩy PWM tối đa (PWM_MAX, không giới hạn ramp, giữ hướng bằng gyro) để đo v_max & a_acc tối đa.
-// 2 ô tiếp theo (360 mm, tiếp tục phanh nếu chưa dừng hẳn): phanh ngược tối đa (-PWM_MAX, vẫn giữ hướng) tới khi dừng hẳn.
+// BÀI TEST TĂNG TỐC TỐI ĐA 5 Ô (900 mm) LÊN 4 m/s + GIẢM TỐC 3 Ô (540 mm) VỀ 0 DÙNG PID MODE 2 (MPROF_RUN):
+// Nạp bộ PID & vòng ngoài giữ hướng MPU6500 của MODE 2 (MPROF_RUN: Kf/Ka/Kp/Ki riêng, cửa sổ vận tốc 5 chu kỳ > 600 mm/s,
+// heading_kp/kd = 28/0.8, ramp = 8000 mm/s^2 có Ramp_AccelLimit chừa 200 PWM cho lái):
+//   - 5 ô đầu (900 mm): tăng tốc kín vòng theo PID MODE 2 tới đích MAX_PERF_TARGET_MMS (4000 mm/s = 4 m/s, giữ hướng MPU6500).
+//   - 3 ô tiếp theo (540 mm, tiếp tục phanh tới khi dừng hẳn): phanh kín vòng về 0 m/s theo PID MODE 2 (giữ hướng MPU6500).
 // Ghi toàn bộ dữ liệu mỗi 2 ms (500 Hz) vào RAM (Spin_BorrowBuffer) rồi gửi toàn bộ CSV + tóm tắt qua USART.
-// Lưu ý: cần sàn trống tối thiểu ~1.3–1.5 m (720 mm tăng tốc + 360 mm hãm + dự phòng).
-#define MAX_PERF_ACCEL_CELLS       4U
-#define MAX_PERF_BRAKE_CELLS       2U
-#define MAX_PERF_ACCEL_DIST_MM     ((float)MAX_PERF_ACCEL_CELLS * CURVE_CELL_MM)   // 720.0 mm
-#define MAX_PERF_BRAKE_DIST_MM     ((float)MAX_PERF_BRAKE_CELLS * CURVE_CELL_MM)   // 360.0 mm
-#define MAX_PERF_SAFETY_DIST_MM    1600.0f                                         // Ngắt an toàn nếu vượt quá 1.6 m
+// Lưu ý: cần sàn trống tối thiểu ~2.0–2.2 m (900 mm tăng tốc + 540 mm giảm tốc + dự phòng).
+#define MAX_PERF_ACCEL_CELLS       5U
+#define MAX_PERF_BRAKE_CELLS       3U
+#define MAX_PERF_ACCEL_DIST_MM     ((float)MAX_PERF_ACCEL_CELLS * CURVE_CELL_MM)   // 900.0 mm
+#define MAX_PERF_BRAKE_DIST_MM     ((float)MAX_PERF_BRAKE_CELLS * CURVE_CELL_MM)   // 540.0 mm
+#define MAX_PERF_TARGET_MMS        4000.0f                                         // Đích tốc độ pha tăng tốc: 4.0 m/s
+#define MAX_PERF_SAFETY_DIST_MM    2200.0f                                         // Ngắt an toàn nếu vượt quá 2.2 m
 void Max_Accel_Brake_Test(void);
 
-// BÀI TEST DÒ TOÀN BỘ TẤT CẢ CÁC Ô TRONG MAP LẶP LIÊN TỤC (03/12/2026):
-// Đặt xe ở tâm ô bất kỳ trong map, gọi Maze_FullExplore_Loop_Test(speed_mms) (<= 0 dùng mặc định 400 mm/s).
-// Xe chờ 1 ký tự USART hoặc che mắt IR trái -> zero gyro, đặt vị trí hiện tại làm gốc -> dùng Flood-Fill quét sạch 100%
-// các ô có thể đi tới trong map (gộp ô thẳng + nối cua cong Curve90 + hiệu chỉnh Encoder theo cạnh mất tường Post-Edge).
-// Khi đã đi hết tất cả các ô trong map: xe dừng ở tâm ô cuối, kêu 2 tiếng bíp, quay đầu 180 độ (căn tường nếu có),
-// đặt lại vị trí + hướng hiện tại làm gốc mới và coi như bắt đầu lại chương trình tiếp tục dò vòng mới liên tục.
-// Gửi ký tự 'q' qua USART bất cứ lúc nào để dừng bài test an toàn. Chạy được ở cả APP_MAZE = 0 và APP_MAZE = 1.
-#define MAZE_EXPLORE_DEFAULT_MMS   400.0f
+// BÀI TEST DÒ TOÀN BỘ TẤT CẢ CÁC Ô TRONG MAP LẶP LIÊN TỤC (03/12/2026; 07/12/2026: đồng bộ MODE 1 mới):
+// Đặt xe ở tâm ô bất kỳ trong map, gọi Maze_FullExplore_Loop_Test(speed_mms) (<= 0 dùng mặc định 800 mm/s như MODE 1).
+// Đồng bộ thông số MODE 1: MPROF_SEARCH (thẳng đã biết 800 mm/s, khóa vào/thoát cua 400 mm/s, áp tường sau mỗi 15 lần rẽ 90 độ
+// liên tiếp chưa áp tường, Post-Edge, Wall-Frame, Wall-Avoid, gỡ lỗi quên 5 ô gần nhất).
+// Khi đã đi hết 100% các ô liên thông trong map: dừng ở tâm ô cuối, kêu 2 bíp, quay đầu 180 độ (+ Back_Align nếu có tường),
+// đặt lại vị trí + hướng hiện tại làm gốc mới và tiếp tục dò vòng mới liên tục. Gửi 'q' qua USART để dừng an toàn.
+#define MAZE_EXPLORE_DEFAULT_MMS   800.0f
 void Maze_FullExplore_Loop_Test(float speed_mms);
 #define STRAIGHT_TEST_PREP_MS      5000   // Chuẩn bị trước mỗi lần chạy (ms)
 #define STRAIGHT_TEST_READY_MAX_MS 20000  // Chờ hết khóa nhấc tối đa (ms), quá thì bỏ lần đó (3 tiếng bíp ngắn)

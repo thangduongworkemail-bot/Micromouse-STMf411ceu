@@ -40,10 +40,8 @@
 
 /* ===== TỐC ĐỘ / VÒNG KHÁM PHÁ ===== */
 #ifndef MAZE_SEARCH_SPEED_MMS
-#define MAZE_SEARCH_SPEED_MMS     400.0f     /* Tốc độ khi khám phá (người dùng 01/12/2026: 0.4 m/s; cùng ngày trước đó 0.8,
-                                                trước nữa 500). Ô đã biết chạy 400; ô có thể phải rẽ (tường trước chưa biết)
-                                                chạy ở tốc độ vào cua của hồ sơ MPROF_SEARCH (339 mm/s, giữa cung 243;
-                                                pid.h MP_SEARCH_*) */
+#define MAZE_SEARCH_SPEED_MMS     800.0f     /* Tốc độ khi khám phá (07/12/2026: nâng lên 0.8 m/s; ô đã biết thẳng >= 2 ô chạy 800,
+                                                ô có thể phải rẽ / vào & thoát cua khóa cứng ở 400 mm/s theo MPROF_SEARCH) */
 #endif
 #ifndef MAZE_RUN_SPEED_MMS
 #define MAZE_RUN_SPEED_MMS        2000.0f    /* Tốc độ chạy nhanh tới đích (người dùng 01/12/2026: 2 m/s; trước 1000). Hồ sơ
@@ -149,7 +147,7 @@
  * hướng gyro + vị trí dọc trong ô), rồi quyết định tiếp. Ô không có tường trước: đi tiếp, chờ ô có tường. Mọi lần lùi ép
  * (kể cả ở ngõ cụt) đếm lại từ 0. 0 = tắt */
 #ifndef MAZE_ALIGN_EVERY_TURNS
-#define MAZE_ALIGN_EVERY_TURNS    3U
+#define MAZE_ALIGN_EVERY_TURNS    15U        /* 07/12/2026: đổi từ 3 -> 15 lần rẽ 90 độ liên tiếp chưa áp tường mới áp tường 1 lần */
 #endif
 #ifndef MAZE_ALIGN_TURNS_IN_SPEED_RUN
 #define MAZE_ALIGN_TURNS_IN_SPEED_RUN 0     /* 0: không dừng căn khi chạy nhanh tới đích (MODE 2, 2 m/s); về nhà vẫn căn */

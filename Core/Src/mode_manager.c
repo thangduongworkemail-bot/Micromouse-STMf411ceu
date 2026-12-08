@@ -331,25 +331,42 @@ uint8_t MM_HandOnLeftEye(void)
     return (uint8_t)(adc_value[1] >= UI_IR_RELEASE_RAW);
 }
 /* Bánh quay NHANH HƠN tốc độ đặt (theo chiều đang chạy) quá PICKUP_ENC_OVERSPEED_MMS = mất tải (nhấc lên, bánh quay tự
- * do). Va tường / kẹt bánh làm bánh CHẬM lại nên không nhầm. Trước đây (Check_Robot_Picked_Up) gọi MPU6500_ForceLifted;
- * giờ chỉ trả kết quả, robot_hsm.c bật FAULT_ENC_SLIP */
-static uint16_t pk_enc_n = 0U;
-static uint8_t Wheel_Overspeed(float meas, float ref)
+ * do). Va tường / kẹt bánh làm bánh CHẬM lại nên không nhầm. 08/12/2026: bỏ qua khi bánh đang giảm tốc / phanh (|ref|
+ * giảm > PICKUP_ENC_DECEL_STEP mỗi chu kỳ 2 ms) và giữ thêm PICKUP_ENC_DECEL_HOLD_MS sau khi hết hãm -> tránh báo nhầm
+ * khi MODE 2 phanh 4500 mm/s^2 (trễ lọc vận tốc + thiếu Ka làm speed_meas > ref > 120 mm/s là bình thường), trong khi
+ * vẫn bắt được mất tải thật ở mọi tốc độ (không phụ thuộc dấu PWM vì khâu Kp đẩy PWM âm ngay khi bánh vọt tốc) */
+typedef struct {
+    float    prev_ref;
+    uint16_t decel_hold;
+} EncSlipWheel;
+static uint16_t     pk_enc_n = 0U;
+static EncSlipWheel pk_wl    = { 0.0f, 0U };
+static EncSlipWheel pk_wr    = { 0.0f, 0U };
+static uint8_t Wheel_Overspeed(EncSlipWheel *w, float meas, float ref)
 {
     uint8_t over = 0U;
-    if (ref > PICKUP_ENC_MIN_REF_MMS) {
+    const uint8_t decel = (uint8_t)(((w->prev_ref > 0.0f) && (ref < (w->prev_ref - PICKUP_ENC_DECEL_STEP))) ||
+                                    ((w->prev_ref < 0.0f) && (ref > (w->prev_ref + PICKUP_ENC_DECEL_STEP))));
+    w->prev_ref = ref;
+    if (decel != 0U) {
+        w->decel_hold = (uint16_t)HSM_TICKS(PICKUP_ENC_DECEL_HOLD_MS);
+    } else if (w->decel_hold > 0U) {
+        w->decel_hold--;
+    } else if (ref > PICKUP_ENC_MIN_REF_MMS) {
         over = (uint8_t)((meas - ref) > PICKUP_ENC_OVERSPEED_MMS);
     } else if (ref < -PICKUP_ENC_MIN_REF_MMS) {
         over = (uint8_t)((ref - meas) > PICKUP_ENC_OVERSPEED_MMS);
     } else {
-        /* Bánh đứng / chạy chậm: không xét */
+        /* Bánh đứng hoặc chạy chậm: không xét */
     }
     return over;
 }
 uint8_t MM_EncSlip_ISR(uint8_t active)
 {
 #if PICKUP_ENC_ENABLE
-    if ((active != 0U) && (Wheel_Overspeed(speed_left_mms, ref_speed_left) || Wheel_Overspeed(speed_right_mms, ref_speed_right))) {
+    const uint8_t slip_l = Wheel_Overspeed(&pk_wl, speed_left_mms, ref_speed_left);
+    const uint8_t slip_r = Wheel_Overspeed(&pk_wr, speed_right_mms, ref_speed_right);
+    if ((active != 0U) && ((slip_l != 0U) || (slip_r != 0U))) {
         if (pk_enc_n < 0xFFFFU) {
             pk_enc_n++;
         }
@@ -360,6 +377,10 @@ uint8_t MM_EncSlip_ISR(uint8_t active)
 #else
     (void)active;
     pk_enc_n = 0U;
+    pk_wl.prev_ref = 0.0f;
+    pk_wl.decel_hold = 0U;
+    pk_wr.prev_ref = 0.0f;
+    pk_wr.decel_hold = 0U;
     return 0U;
 #endif
 }

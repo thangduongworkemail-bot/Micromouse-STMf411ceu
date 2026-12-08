@@ -230,11 +230,11 @@ static void Curve_Params(void);            // Cua cong: D + bảng vận tốc d
 // ===== HỒ SƠ TỐC ĐỘ (pid.h MPROF_*): hãm / ramp / giới hạn cua / vòng ngoài theo giai đoạn mê cung =====
 static const MotionProfile mprof[MPROF_N] = {
     { MOVE_DECEL_MMS2, MAX_ACCEL_MMS2, CURVE_WHEEL_MAX_MMS, CURVE_A_LAT_MAX_MMS2, CURVE_A_WHEEL_MAX_MMS2,
-      CURVE_EXIT_ACCEL_MMS2, HEADING_KP, HEADING_KD, WALL_CENTER_MAX_DEG },                       // BASE
+      CURVE_EXIT_ACCEL_MMS2, HEADING_KP, HEADING_KD, WALL_CENTER_MAX_DEG, 0.0f },                       // BASE
     { MP_SEARCH_DECEL_MMS2, MP_SEARCH_RAMP_MMS2, MP_SEARCH_WHEEL_MAX_MMS, MP_SEARCH_A_LAT_MMS2, MP_SEARCH_A_WHEEL_MMS2,
-      MP_SEARCH_EXIT_ACCEL_MMS2, HEADING_KP, HEADING_KD, WALL_CENTER_MAX_DEG },                   // SEARCH
+      MP_SEARCH_EXIT_ACCEL_MMS2, HEADING_KP, HEADING_KD, WALL_CENTER_MAX_DEG, MP_SEARCH_CURVE_VMAX_MMS }, // SEARCH (MODE 1/3)
     { MP_RUN_DECEL_MMS2, MP_RUN_RAMP_MMS2, MP_RUN_WHEEL_MAX_MMS, MP_RUN_A_LAT_MMS2, MP_RUN_A_WHEEL_MMS2,
-      MP_RUN_EXIT_ACCEL_MMS2, MP_RUN_HEADING_KP, MP_RUN_HEADING_KD, MP_RUN_WALL_CTR_MAX_DEG },    // RUN (MODE 2)
+      MP_RUN_EXIT_ACCEL_MMS2, MP_RUN_HEADING_KP, MP_RUN_HEADING_KD, MP_RUN_WALL_CTR_MAX_DEG, MP_RUN_CURVE_VMAX_MMS }, // RUN (MODE 2)
 };
 typedef struct { float Kf, Ka, Kp, Ki; } SpeedPidGain;
 static const SpeedPidGain pid_gain_search_l = { 0.509f, 0.292f, 5.09f, 6.21f };                   // Lần 8 (BASE / SEARCH)
@@ -1475,6 +1475,7 @@ static float Curve_VPoint(const MotionProfile *P, float u)
     v = cv_speed_k * P->wheel_max_mms / (1.0f + k * h);
     if (k > 1e-7f) v = fminf(v, sqrtf(k2 * P->a_lat_mms2 / k));
     if (fabsf(dk) > 1e-9f) v = fminf(v, sqrtf(k2 * P->a_wheel_mms2 / (fabsf(dk) * h)));
+    if (P->curve_vmax_mms > 0.0f) v = fminf(v, cv_speed_k * P->curve_vmax_mms);
     return v;
 }
 // Độ lớn gia tốc tâm cho phép tại (u, v): brake = 1 hãm, 0 tăng tốc
@@ -4164,7 +4165,7 @@ void Wall_Scan_4Cells_Test(float speed_mms)
 
     while (UART_TryRead() >= 0) {}                        // Xóa ký tự thừa trong bộ đệm nhận USART
     snprintf(line, sizeof(line),
-             "\r\n=== WALL SCAN 4 CELLS (%.0f mm, v=%.0f mm/s) ===\r\n"
+             "\r\n=== WALL SCAN 4 CELLS (%.0f mm, v=%.0f mm/s, PID=MPROF_RUN/MODE2) ===\r\n"
              "Dat duoi xe ap sat tuong sau -> gui 1 ky tu USART (hoac che mat IR trai) de chay...\r\n",
              (double)WALL_SCAN_TEST_DIST_MM, (double)v_cmd);
     UART_Print(line);
@@ -4191,16 +4192,15 @@ void Wall_Scan_4Cells_Test(float speed_mms)
         }
     }
 
-    // Mượn ngắt TIM9, chờ tay rút hẳn + xe nằm phẳng 0.8 s, zero lại gyro tại tường sau
+    // Mượn ngắt TIM9, chờ tay rút hẳn + xe nằm phẳng 0.8 s, nạp PID MODE 2 (MPROF_RUN), zero lại gyro tại tường sau
     test_override_isr = 1U;
     if (!St_WaitPlaced(800U)) {
         test_override_isr = 0U;
         UART_Print("#WALL_SCAN_ABORT: xe chua nam yen tren san!\r\n");
         return;
     }
-#if MOTION_HSM
-    Motion_SetProfile(MPROF_SEARCH);
-#endif
+    const uint8_t prof_saved = Motion_GetProfile();
+    Motion_SetProfile(MPROF_RUN);                         // Dùng trọn bộ PID & vòng ngoài MODE 2 (chạy được cả APP_MAZE 0 & 1)
     Motion_Begin();                                       // Zero gyro Z (0.5 s) + đặt gốc tại vị trí sát tường sau
     St_Beep(250U);
 
@@ -4231,6 +4231,7 @@ void Wall_Scan_4Cells_Test(float speed_mms)
 
     const float s_final = Robot_Distance() - ws_s0;
     const uint8_t res   = (uint8_t)motion_result;
+    Motion_SetProfile(prof_saved);
     wall_center       = wc_saved;
     wall_guard        = wg_saved;
     post_edge_enable  = pe_saved;
@@ -4243,9 +4244,11 @@ void Wall_Scan_4Cells_Test(float speed_mms)
     // Gửi toàn bộ dữ liệu qua USART
     UART_Print("\r\n#WALL_SCAN_BEGIN\r\n");
     snprintf(line, sizeof(line),
-             "#INFO,dist_cmd_mm=%.1f,dist_meas_mm=%.1f,v_cmd_mms=%.0f,run_ms=%lu,samples=%u,dt_ms=%u,result=%s\r\n",
-             (double)WALL_SCAN_TEST_DIST_MM, (double)s_final, (double)v_cmd, (unsigned long)run_ms,
-             (unsigned)ws_rec_n, (unsigned)(ws_decim * 2U), motion_result_str[res]);
+             "#INFO,profile=MPROF_RUN,dist_cmd_mm=%.1f,dist_meas_mm=%.1f,v_cmd_mms=%.0f,ramp_mms2=%.0f,decel_mms2=%.0f,"
+             "run_ms=%lu,samples=%u,dt_ms=%u,result=%s\r\n",
+             (double)WALL_SCAN_TEST_DIST_MM, (double)s_final, (double)v_cmd,
+             (double)MP_RUN_RAMP_MMS2, (double)MP_RUN_DECEL_MMS2,
+             (unsigned long)run_ms, (unsigned)ws_rec_n, (unsigned)(ws_decim * 2U), motion_result_str[res]);
     UART_Print(line);
     snprintf(line, sizeof(line),
              "#REF,tail_to_axle_mm=%.1f,wall_ctr_l_mm=%.1f,wall_ctr_r_mm=%.1f\r\n",
@@ -4269,12 +4272,12 @@ void Wall_Scan_4Cells_Test(float speed_mms)
     UART_Print("#WALL_SCAN_END\r\n");
 }
 
-// ===== BÀI TEST TĂNG TỐC TỐI ĐA 4 Ô (720 mm) + HÃM TỐI ĐA 2 Ô (360 mm) =====
+// ===== BÀI TEST TĂNG TỐC TỐI ĐA 5 Ô (900 mm) LÊN 4 m/s + GIẢM TỐC 3 Ô (540 mm) VỀ 0 =====
 // Ghi 24 byte / mẫu vào bộ đệm mượn từ Spin_BorrowBuffer (36 KB -> ~1536 mẫu = 3.07 s ở nhịp 2 ms, không tốn RAM tĩnh).
 typedef struct {
     uint16_t t_ms;
-    uint8_t  phase;          // 1 = ACCEL (0..720 mm), 2 = BRAKE (>=720 mm tới dừng), 3 = SETTLE (sau khi dừng)
-    uint8_t  flags;          // Bit 0: vượt 2 ô hãm (> 1080 mm), Bit 1: robot_lifted
+    uint8_t  phase;          // 1 = ACCEL (0..900 mm), 2 = BRAKE (>=900 mm tới dừng), 3 = SETTLE (sau khi dừng)
+    uint8_t  flags;          // Bit 0: vượt 3 ô hãm (> 1440 mm), Bit 1: robot_lifted
     int16_t  s_x10;          // Quãng đường (0.1 mm)
     int16_t  v_mms;          // Vận tốc tâm xe (mm/s)
     int16_t  v_l_mms;        // Vận tốc bánh trái (mm/s)
@@ -4294,8 +4297,7 @@ typedef struct {
 #define MP_TEST_RES_DIST_LIM  4U
 #define MP_TEST_SETTLE_TICKS  75U      // Ghi thêm 150 ms sau khi dừng hẳn
 #define MP_TEST_MAX_TICKS     1750U    // Ngắt an toàn ở 3.5 s
-#define MP_TEST_STOP_MMS      25.0f    // Ngưỡng cắt phanh ngược để không bị giật lùi
-#define MP_TEST_STEER_MAX     900.0f   // Biên độ PWM tối đa dành cho giữ hướng
+#define MP_TEST_STOP_MMS      25.0f    // Ngưỡng cắt phanh để không bị giật lùi
 
 static MaxPerfRec       *mp_buf        = NULL;
 static uint16_t          mp_cap        = 0U;
@@ -4328,6 +4330,10 @@ static void MaxPerf_Step_ISR(void)
     const float    v    = 0.5f * (vl + vr);
     int32_t        pl   = 0;
     int32_t        pr   = 0;
+    float          v_tgt = 0.0f;
+
+    // Lọc tốc độ góc gyro cho khâu D của PD giữ hướng MODE 2 (Motor_Control_Step không gọi Motion_Update khi mp_test_active)
+    heading_rate_f += (CONTROL_DT / (HEADING_D_TAU_S + CONTROL_DT)) * (yaw_scale * yaw_rate_dps - heading_rate_f);
 
     if (fabsf(yaw) > mp_yaw_max) mp_yaw_max = fabsf(yaw);
     if (v > mp_v_peak) {
@@ -4337,43 +4343,39 @@ static void MaxPerf_Step_ISR(void)
 
     // Kiểm tra an toàn chung
     if (robot_lifted != 0U) {
+        PID_Reset(&pid_speed_left,  vl);
+        PID_Reset(&pid_speed_right, vr);
         Motor_SetPWM(0, 0);
         mp_res         = MP_TEST_RES_LIFTED;
         mp_test_active = 0U;
         return;
     }
     if (tk >= MP_TEST_MAX_TICKS) {
+        PID_Reset(&pid_speed_left,  vl);
+        PID_Reset(&pid_speed_right, vr);
         Motor_SetPWM(0, 0);
         mp_res         = MP_TEST_RES_TIMEOUT;
         mp_test_active = 0U;
         return;
     }
 
-    // Bộ giữ hướng PD + phản hồi chênh vận tốc 2 bánh (chạy ở cả pha tăng tốc lẫn pha phanh)
-    const float head_err = -yaw;                                                      // Dương: cần quay trái
-    const float w_dps    = Clamp(HEADING_KP * head_err - HEADING_KD * heading_rate_f, HEADING_MAX_DPS);
-    const float dv_cmd   = w_dps * DEG2RAD * TRACK_WIDTH_MM * 0.5f;
-    const float dv_meas  = 0.5f * (vr - vl);
-    const int32_t u_st   = (int32_t)Clamp(0.51f * dv_cmd + 3.5f * (dv_cmd - dv_meas), MP_TEST_STEER_MAX);
-    const int32_t mag_u  = (u_st >= 0) ? u_st : -u_st;
-
     if (mp_phase == 1U) {
-        // PHA 1: TĂNG TỐC TỐI ĐA TRONG 4 Ô ĐẦU (720 mm)
+        // PHA 1: TĂNG TỐC KÍN VÒNG BẰNG PID MODE 2 (MPROF_RUN) TRONG 5 Ô ĐẦU (900 mm) LÊN 4 m/s
         if (s >= MAX_PERF_ACCEL_DIST_MM) {
             mp_phase    = 2U;
             mp_t_brake0 = t_ms;
             mp_s_brake0 = s;
             mp_v_brake0 = v;
         } else {
-            const int32_t base = (int32_t)PWM_MAX - mag_u;   // 1 bánh luôn giữ trọn PWM_MAX, bánh kia bớt 2*|u_st|
-            pl = base - u_st;
-            pr = base + u_st;
+            v_tgt = MAX_PERF_TARGET_MMS;
         }
     }
 
     if (mp_phase == 2U) {
-        // PHA 2: PHANH NGƯỢC TỐI ĐA (MỤC TIÊU TRONG 2 Ô = 360 mm, TIẾP TỤC PHANH TỚI KHI DỪNG HẲN)
+        // PHA 2: PHANH KÍN VÒNG BẰNG PID MODE 2 (MỤC TIÊU TRONG 3 Ô = 540 mm, TIẾP TỤC TỚI KHI DỪNG HẲN)
         if (s >= MAX_PERF_SAFETY_DIST_MM) {
+            PID_Reset(&pid_speed_left,  vl);
+            PID_Reset(&pid_speed_right, vr);
             Motor_SetPWM(0, 0);
             mp_t_stop      = t_ms;
             mp_s_stop      = s;
@@ -4382,16 +4384,18 @@ static void MaxPerf_Step_ISR(void)
             return;
         }
         if ((v <= MP_TEST_STOP_MMS) || ((vl <= 5.0f) && (vr <= 5.0f))) {
-            pl            = 0;
-            pr            = 0;
-            mp_phase      = 3U;
-            mp_t_stop     = t_ms;
-            mp_s_stop     = s;
-            mp_settle_cnt = 0U;
+            PID_Reset(&pid_speed_left,  vl);
+            PID_Reset(&pid_speed_right, vr);
+            ref_speed_left  = 0.0f;
+            ref_speed_right = 0.0f;
+            pl              = 0;
+            pr              = 0;
+            mp_phase        = 3U;
+            mp_t_stop       = t_ms;
+            mp_s_stop       = s;
+            mp_settle_cnt   = 0U;
         } else {
-            const int32_t base = -(int32_t)PWM_MAX + mag_u;  // 1 bánh luôn giữ trọn -PWM_MAX, vẫn giữ thẳng hướng
-            pl = base - u_st;
-            pr = base + u_st;
+            v_tgt = 0.0f;
         }
     } else if (mp_phase == 3U) {
         // PHA 3: ĐỨNG YÊN 150 ms ĐỂ GHI ĐỦ ĐOẠN ỔN ĐỊNH SAU DỪNG
@@ -4403,6 +4407,58 @@ static void MaxPerf_Step_ISR(void)
             mp_test_active = 0U;
             return;
         }
+    }
+
+    if ((mp_phase == 1U) || (mp_phase == 2U)) {
+        // 1. Vòng ngoài giữ hướng PD theo đúng thông số MODE 2 (MP->heading_kp / heading_kd / a_lat_mms2)
+        const float head_err = -yaw;                                    // Dương: cần quay trái
+        float w_dps = Clamp(MP->heading_kp * head_err - MP->heading_kd * heading_rate_f, HEADING_MAX_DPS);
+        if (v >= 200.0f) {
+            w_dps = Clamp(w_dps, MP->a_lat_mms2 / v * RAD2DEG);
+        }
+        const float dv = w_dps * DEG2RAD * TRACK_WIDTH_MM * 0.5f;
+        target_speed_left  = v_tgt - dv;
+        target_speed_right = v_tgt + dv;
+
+        // 2. Ramp tách thành phần chung / lái theo MP->ramp_mms2 + Ramp_AccelLimit chừa STRAIGHT_PWM_HEADROOM cho lái
+        {
+            const float c_ref = 0.5f * (ref_speed_left + ref_speed_right);
+            const float d_ref = 0.5f * (ref_speed_right - ref_speed_left);
+            const float c_tgt = 0.5f * (target_speed_left + target_speed_right);
+            const float d_tgt = 0.5f * (target_speed_right - target_speed_left);
+            const float rl0 = ref_speed_left, rr0 = ref_speed_right;
+            const float a_lim = MP->ramp_mms2;
+            const float a_up  = fminf(Ramp_AccelLimit(&pid_speed_left,  ref_speed_left,  pwm_left,  a_prev_l, a_lim),
+                                      Ramp_AccelLimit(&pid_speed_right, ref_speed_right, pwm_right, a_prev_r, a_lim));
+            uint8_t up;
+            const float c = Ramp_Wheel(c_ref, c_tgt, a_up, a_lim, &up);
+            const float d = Ramp(d_ref, d_tgt, a_lim * CONTROL_DT);
+            if ((c == c_tgt) && (d == d_tgt)) {
+                ref_speed_left  = target_speed_left;
+                ref_speed_right = target_speed_right;
+            } else {
+                ref_speed_left  = c - d;
+                ref_speed_right = c + d;
+            }
+            a_prev_l = (ref_speed_left  - rl0) / CONTROL_DT;
+            a_prev_r = (ref_speed_right - rr0) / CONTROL_DT;
+        }
+
+        // 3. Feedforward phần quay thân xe (ROT_*) giống hệt Motor_Control_Step
+        {
+            const float rd   = 0.5f * (ref_speed_right - ref_speed_left);
+            const float a_d  = (rd - rot_d_prev) / CONTROL_DT;
+            const float rv   = 0.5f * (ref_speed_left + ref_speed_right);
+            const float q    = 2.0f * rd / TRACK_WIDTH_MM * ROT_FRICTION_LEVER_MM;
+            const float fr   = ROT_FRICTION_PWM * q / sqrtf(rv * rv + q * q + ROT_FRICTION_V0_MMS * ROT_FRICTION_V0_MMS);
+            rot_d_prev = rd;
+            pid_speed_left.ff_extra  =  pid_speed_left.Ka  * (1.0f - ROT_KA_FACTOR) * a_d - fr;
+            pid_speed_right.ff_extra = -pid_speed_right.Ka * (1.0f - ROT_KA_FACTOR) * a_d + fr;
+        }
+
+        // 4. Tính PWM bằng bộ PID vận tốc MODE 2 (dùng trực tiếp PID_Compute để phanh chủ động tới ngưỡng MP_TEST_STOP_MMS)
+        pl = (int32_t)PID_Compute(&pid_speed_left,  ref_speed_left,  vl, CONTROL_DT);
+        pr = (int32_t)PID_Compute(&pid_speed_right, ref_speed_right, vr, CONTROL_DT);
     }
 
     Motor_SetPWM(pl, pr);
@@ -4432,7 +4488,7 @@ static void MaxPerf_Step_ISR(void)
 
 void Max_Accel_Brake_Test(void)
 {
-    char line[384];
+    char line[448];
     uint32_t buf_bytes = 0U;
 
     if (!imu_ready) {
@@ -4453,9 +4509,10 @@ void Max_Accel_Brake_Test(void)
 
     while (UART_TryRead() >= 0) {}
     snprintf(line, sizeof(line),
-             "\r\n=== MAX ACCEL 4 CELLS (%.0f mm) + MAX BRAKE 2 CELLS (%.0f mm) ===\r\n"
-             "Can san trong >= 1.5 m. Gui 1 ky tu USART (hoac che mat IR trai) de chay...\r\n",
-             (double)MAX_PERF_ACCEL_DIST_MM, (double)MAX_PERF_BRAKE_DIST_MM);
+             "\r\n=== MAX ACCEL %u CELLS (%.0f mm -> %.0f mm/s) + BRAKE %u CELLS (%.0f mm -> 0) [PID MODE 2 + MPU6500] ===\r\n"
+             "Can san trong >= 2.2 m. Gui 1 ky tu USART (hoac che mat IR trai) de chay...\r\n",
+             (unsigned)MAX_PERF_ACCEL_CELLS, (double)MAX_PERF_ACCEL_DIST_MM, (double)MAX_PERF_TARGET_MMS,
+             (unsigned)MAX_PERF_BRAKE_CELLS, (double)MAX_PERF_BRAKE_DIST_MM);
     UART_Print(line);
 
     // Chờ kích hoạt bằng 1 ký tự USART HOẶC che rồi bỏ tay khỏi mắt IR trái
@@ -4480,13 +4537,15 @@ void Max_Accel_Brake_Test(void)
         }
     }
 
-    // Mượn ngắt TIM9, chờ xe nằm yên 0.8 s, zero gyro 0.5 s
+    // Mượn ngắt TIM9, chờ xe nằm yên 0.8 s, nạp PID MODE 2 (MPROF_RUN), zero gyro 0.5 s
     test_override_isr = 1U;
     if (!St_WaitPlaced(800U)) {
         test_override_isr = 0U;
         UART_Print("#MAX_PERF_ABORT: xe chua nam yen tren san!\r\n");
         return;
     }
+    const uint8_t prof_saved = Motion_GetProfile();
+    Motion_SetProfile(MPROF_RUN);
     Motion_Begin();
     motor_pid_enable = 0U;
     Motor_SetPWM(0, 0);
@@ -4505,7 +4564,20 @@ void Max_Accel_Brake_Test(void)
 
     St_Beep(250U);
 
-    // Khởi tạo trạng thái bài test và bàn giao cho ngắt TIM9
+    // Khởi tạo sạch trạng thái PID / ramp MODE 2 và bàn giao cho ngắt TIM9
+    __disable_irq();
+    target_speed_left  = 0.0f;
+    target_speed_right = 0.0f;
+    ref_speed_left     = 0.0f;
+    ref_speed_right    = 0.0f;
+    rot_d_prev         = 0.0f;
+    a_prev_l           = 0.0f;
+    a_prev_r           = 0.0f;
+    heading_rate_f     = 0.0f;
+    PID_Reset(&pid_speed_left,  speed_left_mms);
+    PID_Reset(&pid_speed_right, speed_right_mms);
+    pid_speed_left.ff_extra  = 0.0f;
+    pid_speed_right.ff_extra = 0.0f;
     mp_n          = 0U;
     mp_ticks      = 0U;
     mp_settle_cnt = 0U;
@@ -4522,11 +4594,13 @@ void Max_Accel_Brake_Test(void)
     mp_res        = MP_TEST_RES_RUNNING;
     mp_phase      = 1U;
     mp_test_active = 1U;
+    __enable_irq();
 
     while (mp_test_active != 0U) {
         HAL_Delay(5U);
     }
     Motor_Stop();
+    Motion_SetProfile(prof_saved);
     test_override_isr = 0U;
 
     St_Beep(200U);
@@ -4539,7 +4613,7 @@ void Max_Accel_Brake_Test(void)
     const float s_brk_dst = (mp_s_brake0 > 0.1f) ? (s_stop - mp_s_brake0) : 0.0f;
     const float a_acc_avg = (mp_s_brake0 > 1.0f) ? (mp_v_brake0 * mp_v_brake0 / (2.0f * mp_s_brake0)) : 0.0f;
     const float a_dec_avg = (s_brk_dst   > 1.0f) ? (mp_v_brake0 * mp_v_brake0 / (2.0f * s_brk_dst))   : 0.0f;
-    const uint8_t in_2c   = (uint8_t)((mp_res == MP_TEST_RES_OK) && (s_brk_dst <= MAX_PERF_BRAKE_DIST_MM));
+    const uint8_t in_brk  = (uint8_t)((mp_res == MP_TEST_RES_OK) && (s_brk_dst <= MAX_PERF_BRAKE_DIST_MM));
     const char *res_str   = "UNKNOWN";
     switch (mp_res) {
     case MP_TEST_RES_OK:       res_str = "OK";         break;
@@ -4551,15 +4625,16 @@ void Max_Accel_Brake_Test(void)
 
     UART_Print("\r\n#MAX_PERF_BEGIN\r\n");
     snprintf(line, sizeof(line),
-             "#INFO,accel_cmd_mm=%.1f,brake_target_mm=%.1f,v_peak_mms=%.1f,s_vpeak_mm=%.1f,"
-             "t_brake_ms=%u,s_brake_start_mm=%.1f,v_brake_start_mms=%.1f,t_stop_ms=%u,s_stop_mm=%.1f,"
-             "brake_dist_mm=%.1f,within_2cells=%u,a_acc_avg_mms2=%.0f,a_dec_avg_mms2=%.0f,"
+             "#INFO,profile=MPROF_RUN,v_tgt_mms=%.0f,ramp_mms2=%.0f,accel_cmd_mm=%.1f,brake_target_mm=%.1f,"
+             "v_peak_mms=%.1f,s_vpeak_mm=%.1f,t_brake_ms=%u,s_brake_start_mm=%.1f,v_brake_start_mms=%.1f,"
+             "t_stop_ms=%u,s_stop_mm=%.1f,brake_dist_mm=%.1f,within_3cells=%u,a_acc_avg_mms2=%.0f,a_dec_avg_mms2=%.0f,"
              "yaw_max_deg=%.2f,pwm_max=%d,samples=%u,dt_ms=2,result=%s\r\n",
+             (double)MAX_PERF_TARGET_MMS, (double)MP_RUN_RAMP_MMS2,
              (double)MAX_PERF_ACCEL_DIST_MM, (double)MAX_PERF_BRAKE_DIST_MM,
              (double)mp_v_peak, (double)mp_s_vpeak,
              (unsigned)mp_t_brake0, (double)mp_s_brake0, (double)mp_v_brake0,
              (unsigned)mp_t_stop, (double)s_stop,
-             (double)s_brk_dst, (unsigned)in_2c,
+             (double)s_brk_dst, (unsigned)in_brk,
              (double)a_acc_avg, (double)a_dec_avg,
              (double)mp_yaw_max, (int)PWM_MAX, (unsigned)mp_n, res_str);
     UART_Print(line);
@@ -4760,7 +4835,7 @@ static void FE_CalcSlowPoint(const FullExploreCtx *ctx, uint8_t x0, uint8_t y0, 
 }
 
 // ===== HỖ TRỢ DÒ MAP ĐỒNG NHẤT 100% VỚI MODE 3 & MODE 1 (solving_maze.h + mode_manager.c) =====
-#define FE_ALIGN_EVERY_TURNS      3U        // = MAZE_ALIGN_EVERY_TURNS: cứ 3 lần rẽ 90 độ, gặp tường trước thì lùi ép tường căn lại
+#define FE_ALIGN_EVERY_TURNS      15U       // = MAZE_ALIGN_EVERY_TURNS: quay 15 lần rẽ 90 độ liên tiếp chưa áp tường mới áp tường 1 lần
 #define FE_RECOVER_CELLS          5U        // = MAZE_RECOVER_CELLS: lỗi chuyển động -> quên 5 ô gần nhất + sửa hướng lưới, dò tiếp
 #define FE_RECOVER_TURN_MIN_DEG   5.0f      // = MAZE_RECOVER_TURN_MIN_DEG
 
@@ -4838,7 +4913,7 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
     char line[256];
     uint32_t buf_bytes = 0U;
     FullExploreCtx *ctx;
-    const float v_cmd = (speed_mms > 1.0f) ? speed_mms : MAZE_EXPLORE_DEFAULT_MMS;   // Mặc định 400 mm/s = MAZE_SEARCH_SPEED_MMS
+    const float v_cmd = (speed_mms > 1.0f) ? speed_mms : MAZE_EXPLORE_DEFAULT_MMS;   // Mặc định 800 mm/s = MAZE_SEARCH_SPEED_MMS
 
     if (!imu_ready) {
         (void)MPU6500_Setup();
@@ -4856,8 +4931,10 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
     }
 
     while (UART_TryRead() >= 0) {}
-    snprintf(line, sizeof(line), "\r\n=== MAZE FULL EXPLORE LOOP TEST (MODE 3/1 params, v=%d mm/s, L_cua=%d mm) ===\r\n",
-             (int)rintf(v_cmd), (int)rintf(CURVE_ARC_LEN_MM));
+    snprintf(line, sizeof(line),
+             "\r\n=== MAZE FULL EXPLORE LOOP TEST (MODE 1 params, v=%d mm/s, v_cua=%d mm/s, L_cua=%d mm, align=%u) ===\r\n",
+             (int)rintf(v_cmd), (int)rintf(Smooth_Turn_SpeedOf(MPROF_SEARCH)),
+             (int)rintf(CURVE_ARC_LEN_MM), (unsigned)FE_ALIGN_EVERY_TURNS);
     UART_Print(line);
     UART_Print("Dat xe o TAM o bat ky -> gui 1 ky tu USART (hoac che mat IR trai) de chay (gui 'q' de dung)...\r\n");
 
@@ -4900,7 +4977,7 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
     const uint8_t wf_saved   = wall_frame_enable;
     const uint8_t pe_saved   = post_edge_enable;
 
-    Motion_SetProfile(MPROF_SEARCH);                      // Hồ sơ dò map MODE 3 / MODE 1 (decel=3000, ramp=3750, cua 339/243)
+    Motion_SetProfile(MPROF_SEARCH);                      // Hồ sơ dò map MODE 1 (decel=3400, ramp=3800, cua khóa 400/342/400)
     wall_center       = 1U;                               // FEAT_WALL_PID = 1
     wall_guard        = 1U;                               // Bảo vệ tường trước + tránh sát vách
     wall_avoid_enable = 1U;                               // FEAT_WALL_AVOID = 1
@@ -4912,16 +4989,21 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
     St_Beep(250U);
 
     // Vòng lặp vô tận các lượt quét toàn bộ map (mỗi lần quét hết 100% ô -> quay đầu 180 -> đặt gốc mới -> quét lại)
+    uint8_t init_back_wall = 0U;                          // Từ vòng 2 trở đi: ghi nhớ nếu sau lưng có tường từ lần quay 180 vòng trước
     for (uint32_t round = 1U; ; round++) {
         uint8_t  rx = FE_ORIGIN, ry = FE_ORIGIN, rh = 0U; // Gốc mới (0,0) tương ứng (FE_ORIGIN, FE_ORIGIN) hướng Bắc
-        uint8_t  turns_since_align = 0U;                  // Đếm số lần rẽ 90 độ để lùi ép tường định kỳ mỗi 3 lần rẽ
+        uint8_t  turns_since_align = 0U;                  // Đếm số lần rẽ 90 độ liên tiếp chưa áp tường (đủ 15 mới áp tường)
         uint16_t rec_cells[FE_RECOVER_CELLS];
         uint8_t  rec_n = 0U;
         uint16_t unique_cells = 0U;
         uint8_t  stop_all = 0U;
 
         FE_ResetMap(ctx);
-        post_edge_fixes = 0U;
+        if (init_back_wall != 0U) {
+            FE_SetEdge(ctx, FE_ORIGIN, FE_ORIGIN, 2U, 1U);
+        }
+        post_edge_fixes  = 0U;
+        wall_frame_fixes = 0U;
 
         while (stop_all == 0U) {
             int ch = UART_TryRead();
@@ -4973,21 +5055,24 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
 
                 // Đúng cơ chế MODE 3/1: tắt Wall_Align trước; quay đầu 180 độ -> nếu có tường sau lưng thì Back_Align chuẩn tâm ô
                 (void)Turn_Angle(u_deg);
-                if (has_front != 0U) {
+                if ((has_front != 0U) && (robot_lifted == 0U)) {
                     post_edge_enable = 0U;
                     (void)Back_Align();
                     post_edge_enable = 1U;
                 }
+                init_back_wall = has_front;
                 HAL_Delay(150U);
 
                 // Đặt vị trí & hướng hiện tại làm gốc mới, coi như bắt đầu lại chương trình từ đầu!
-                Motion_Begin();
-                FE_CalibrateCenterRef_Mode3(0U);          // Có đủ 2 vách thì cập nhật mốc giữa ô, không thì giữ mốc cũ như MODE 1
-                St_Beep(300U);
+                if (robot_lifted == 0U) {
+                    Motion_Begin();
+                    FE_CalibrateCenterRef_Mode3(0U);      // Có đủ 2 vách thì cập nhật mốc giữa ô, không thì giữ mốc cũ như MODE 1
+                    St_Beep(300U);
+                }
                 break;                                    // Sang round + 1 với bản đồ trắng tại gốc mới
             }
 
-            // 3b. Lùi ép tường sau định kỳ sau mỗi 3 lần rẽ 90 độ nếu trước mặt có tường (giống MAZE_ALIGN_EVERY_TURNS = 3)
+            // 3b. Lùi ép tường sau định kỳ sau mỗi 15 lần rẽ 90 độ liên tiếp chưa áp tường nếu trước mặt có tường (MAZE_ALIGN_EVERY_TURNS = 15)
             if ((turns_since_align >= FE_ALIGN_EVERY_TURNS) && ((ctx->walls[rx][ry] & fe_wbit(rh)) != 0U)) {
                 const float u_deg = (IR_L_MM() >= IR_R_MM()) ? 180.0f : -180.0f;
                 if (Turn_Angle(u_deg) != 0U) {
@@ -5087,11 +5172,12 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
                         st_x0      = cx;
                         st_y0      = cy;
                         st_h       = ch_h;
-                        st_cells   = ch_cells;
                         st_sensed  = 0U;
                         st_curving = 0U;
                         seg_t0     = HAL_GetTick();
                         FE_FloodFill(ctx);
+                        st_cells   = FE_PlanStraightCells(ctx, st_x0, st_y0, st_h);
+                        if (st_cells == 0U) st_cells = (ch_cells >= 1U) ? ch_cells : 1U;
                         FE_CalcSlowPoint(ctx, st_x0, st_y0, st_h, 0U, st_cells, v_cmd, &slow_mm, &slow_v);
                         dist_cmd = (float)st_cells * CURVE_CELL_MM;
                         if ((ctx->walls[fe_step_x(st_x0, st_h, st_cells)][fe_step_y(st_y0, st_h, st_cells)] & fe_wbit(st_h)) != 0U) {
@@ -5124,7 +5210,7 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
 
                         FE_FloodFill(ctx);
                         if ((turns_since_align >= FE_ALIGN_EVERY_TURNS) && ((ctx->walls[cx][cy] & fe_wbit(st_h)) != 0U)) {
-                            // Đủ 3 lần rẽ và ô k có tường trước: dừng ở tâm ô k (không nối cua) để lùi ép tường căn lại như MODE 3/1
+                            // Đủ 15 lần rẽ liên tiếp chưa áp tường và ô k có tường trước: dừng ở tâm ô k để lùi ép tường căn lại như MODE 1
                             want = k;
                         } else if (ctx->dist[cx][cy] != FE_DIST_INF) {
                             const uint8_t nd = FE_BestDir(ctx, cx, cy, st_h);

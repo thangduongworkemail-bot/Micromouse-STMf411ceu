@@ -1292,9 +1292,12 @@ static void Curve_SetPosition(float traveled)
     st_curving = false;
 }
 
-/* Đoạn thẳng (có thể kèm cua nối) đã kết thúc, xe đứng yên: cập nhật ô hiện tại theo kết quả */
-static void Straight_Done(uint8_t res)
+/* Đoạn thẳng (có thể kèm cua nối) đã kết thúc, xe đứng yên: cập nhật ô hiện tại theo kết quả.
+ * Trả false khi MODE 2 (bản đồ chỉ đọc) gặp tường trước bất ngờ không có trong bản đồ -> dừng báo lỗi (tránh lặp vô tận
+ * DECIDE -> CRUISE -> E:FWALL -> BRAKE -> DECIDE, 08/12/2026) */
+static bool Straight_Done(uint8_t res)
 {
+    bool ok = true;
     if (st_curving && (HW_CurveExits() == ch_exits))
     {
         /* Dừng lúc đang cua (chưa ra được đoạn sau cua) */
@@ -1320,6 +1323,14 @@ static void Straight_Done(uint8_t res)
                 {
                     Map_SetEdge(rob_x, rob_y, rob_h, true, true);
                 }
+                else if ((!Cell_IsTarget(rob_x, rob_y, maze_phase)) && (!Map_HasWall(rob_x, rob_y, rob_h)))
+                {
+                    ok = false;
+                }
+                else
+                {
+                    /* Ô đích hoặc tường đã biết trong bản đồ: Decide xử lý bình thường */
+                }
             }
         }
     }
@@ -1338,9 +1349,18 @@ static void Straight_Done(uint8_t res)
             {
                 Map_SetEdge(rob_x, rob_y, rob_h, true, true);
             }
+            else if ((!Cell_IsTarget(rob_x, rob_y, maze_phase)) && (!Map_HasWall(rob_x, rob_y, rob_h)))
+            {
+                ok = false;
+            }
+            else
+            {
+                /* Ô đích hoặc tường đã biết trong bản đồ: Decide xử lý bình thường */
+            }
         }
     }
     st_curving = false;
+    return ok;
 }
 
 /* Quay tại chỗ deg (dương = trái), xong thì hướng = new_h */
@@ -1588,7 +1608,15 @@ void Maze_OnEnterDecide(uint8_t res)
     switch (act)
     {
     case ACT_STRAIGHT:
-        Straight_Done(res);
+        if (!Straight_Done(res))
+        {
+            /* MODE 2 gặp tường trước bất ngờ không có trên bản đồ cố định: dừng báo lỗi ngay thay vì lặp lại lệnh đi thẳng */
+            HW_Print("LOI MODE 2: gap tuong truoc bat ngo (khong co trong ban do)\r\n");
+            act = ACT_STOP;
+            maze_report = MAZE_STATE_ERROR;
+            Robot_RequestError(ERR_MOTION_ABORT);
+            return;
+        }
         break;
     case ACT_PIVOT:
         rob_h = pv_new_h;
