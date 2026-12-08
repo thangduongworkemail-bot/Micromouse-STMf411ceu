@@ -117,14 +117,11 @@ trong [mode_manager.c](../Core/Src/mode_manager.c) (mọi thao tác đều chạ
 | `FLASH_SAVE_NEW` | `MM_Mode_Start(MODE_3)` (vào `ST_RUN_DECIDE` từ `ST_PREP_ZERO_GYRO`) | Bắt đầu MODE 3, ngay sau `Maze_Init()`: bản đồ trống đè bản cũ, để tắt nguồn giữa chừng không bị dò tiếp nhầm mê cung cũ |
 | `FLASH_SAVE_GOAL` | `ST_RUN_CHECKPOINT` (`Robot_MainExecute`) | Mỗi lần chạm đích trong lúc dò (mỗi vòng khám phá) |
 | `FLASH_SAVE_EXPLORED` | `ST_RUN_FINISH` (MODE 1 / 3) | Dò xong, đã về (0,0) và quay mũi về Bắc |
-| `FLASH_SAVE_LIFTED` | `ST_PAUSE_SAVE` | Bị nhấc / va chạm / mất tải bánh trong lượt chạy |
-| `FLASH_SAVE_ERROR` | `ST_ERR_LOG_SAVE` (khi `run_active` = true) | Lỗi trong lượt (không còn đường, lệch hướng > 30°, quá giờ kể cả `ST_STRAIGHT_BRAKE` quá 2,5 s) ở MODE 1/2/3 và lúc quay về. Từ 01/12/2026, luồng chính gọi `Trace_Dump()` in `#TRACE_BEGIN…#TRACE_END` qua UART **trước** rồi mới gọi `MM_Save_Map` và `Maze_SendMap()` |
+| `FLASH_SAVE_LIFTED` | `ST_PAUSE_SAVE` (MODE 1 / 3; **bỏ qua ở MODE 2** từ 04/12/2026) | Bị nhấc / va chạm / mất tải bánh trong lượt chạy |
+| `FLASH_SAVE_ERROR` | `ST_ERR_LOG_SAVE` (khi `run_active` = true và **`run_mode != MODE_2`** từ 04/12/2026) | Lỗi trong lượt (không còn đường, lệch hướng > 30°, quá giờ kể cả `ST_STRAIGHT_BRAKE` quá 2,5 s) ở MODE 1 / 3. Luồng chính gọi `Trace_Dump()` in `#TRACE_BEGIN…#TRACE_END` qua UART **trước** rồi mới gọi `MM_Save_Map` và `Maze_SendMap()` |
 
-Không lưu: khi `FEAT_FLASH_AUTOSAVE` tắt, khi chạy nhanh tới đích và khi quay về xong (MODE 2), khi chọn chế độ bị từ
-chối (`ERR_UI_INVALID`), khi chờ xuất phát quá 20 s (`ERR_PREP_TIMEOUT`) hoặc khi `MM_Mode_Start(MODE_2)` thất bại
-(`run_active` đặt lại khi thoát hoặc kiểm tra ở `ST_ERR_LOG_SAVE`). (Lưu ý nhỏ trong `ST_RUN_DECIDE`: `run_active = true`
-được bật trước `MM_Mode_Start`, nhưng `MM_Mode_Validate` đã kiểm `Maze_HasPath()` từ bước chọn mode nên trường hợp lỗi ở
-`MM_Mode_Start(MODE_2)` bình thường không xảy ra.)
+Không lưu: khi `FEAT_FLASH_AUTOSAVE` tắt, **toàn bộ lượt MODE 2** (chạy nhanh tới đích, quay về xong, và từ 04/12/2026 kể cả khi tạm dừng `ST_PAUSE_SAVE` hay gặp lỗi `ST_ERR_LOG_SAVE` để không bao giờ ghi đè bản đồ Flash đã dò sẵn), khi chọn chế độ bị từ
+chối (`ERR_UI_INVALID`), khi chờ xuất phát quá 20 s (`ERR_PREP_TIMEOUT`) hoặc khi `MM_Mode_Start(MODE_2)` thất bại.
 
 Trình tự `MM_Save_Map`: kiểm `FEAT_FLASH_AUTOSAVE` → `Maze_ExportMap` → ô / hướng (`Maze_GetPose`) → `phase` →
 `rounds` → `reason` → `flags` (`Maze_HasPath()`, `Maze_IsExplored()`) → `reserved` = 0 → `Flash_SaveMap` → in qua

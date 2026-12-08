@@ -263,7 +263,7 @@ int main(void)
   // kết thúc, chỉ ghi RAM. Xong thì dừng động cơ, chờ máy tính mở cổng COM USB rồi in CSV (tools/motor_char_report.py).
   // Chọn bài: CHAR_RUN_STAND (bài 1-3, xe trên GIÁ KÊ), CHAR_RUN_FLOOR (bài 4-5, TRÊN SÀN), CHAR_RUN_ALL (1-5: bật
   // nguồn trên giá kê, bê xuống sàn trong lúc chờ trước bài 4), hoặc ghép từng bài: CHAR_RUN_SWEEP | CHAR_RUN_PID ...
- //  Motor_Char_Sequence(CHAR_RUN_STAND);   // (đổi lại: bỏ 2 dòng Straight_Test, bật dòng này + Motor_Char_Poll)
+  // Motor_Char_Sequence(CHAR_RUN_FLOOR );   // (đổi lại: bỏ 2 dòng Straight_Test, bật dòng này + Motor_Char_Poll)
   // TEST ĐI THẲNG TỐC ĐỘ CAO (pid.h): 3 lần 2 m, trần 800 / 1200 / 1600 mm/s, TRÊN SÀN TRỐNG dài >= 2.5 m. Mỗi lần
   // chờ 5s (đặt xe ở vạch), còi 0.3s, chạy, còi, tự lùi về vạch. Xong chờ máy tính mở cổng COM USB rồi in CSV
   // (python tools/motor_char_report.py)
@@ -288,8 +288,10 @@ int main(void)
  // Back_Align_Test(6);
   while (1)
   {
-	  Maze_FullExplore_Loop_Test(400.0f);
-	//  Wall_Scan_4Cells_Test(800.0f);   // Đi 4 ô (720 mm) ở 400 mm/s (đổi số tốc độ tùy ý)
+	 // Maze_FullExplore_Loop_Test(0.0f);  // 0 = mặc định 800 mm/s (vào/ra cua 400 mm/s, 15 lần rẽ áp tường như MODE 1)
+	 // Wall_Scan_4Cells_Test(2000.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
+	// Max_Accel_Brake_Test();            // 5 ô tăng tốc lên 4 m/s (900 mm) + 3 ô phanh về 0 (540 mm), PID MODE 2 + MPU6500
+	   print_mpu6500();
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
 	//  print_LED();
 //	   PID_Test(1);
@@ -908,9 +910,16 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
     {
         // Nhịp điều khiển 2ms (ngắt TIM1_BRK_TIM9). Chỉ gọi hàm không chặn, không in USB ở đây.
 #if APP_MAZE
-        // HSM (robot_hsm.c), đúng 4 bước: cảm biến + cờ lỗi -> bộ phân xử (người ghi duy nhất g_robot.state)
-        // -> động cơ theo vỏ bọc trạng thái -> DMA đọc IMU
-        Robot_ISR_2ms_Update();
+        if (test_override_isr != 0U) {
+            // Bài test độc lập (Motor_Char_Sequence / Straight_Test / Curve_Test...) tạm mượn ngắt TIM9
+            Motor_Speed_Tick();
+            Motor_Char_Tick();
+            MPU6500_Tick();
+        } else {
+            // HSM (robot_hsm.c), đúng 4 bước: cảm biến + cờ lỗi -> bộ phân xử (người ghi duy nhất g_robot.state)
+            // -> động cơ theo vỏ bọc trạng thái -> DMA đọc IMU
+            Robot_ISR_2ms_Update();
+        }
 #else
         // Bản test: 1. Đọc encoder + PID vận tốc động cơ (pid.c, API chặn cũ cho các bài test)
         Motor_Speed_Tick();

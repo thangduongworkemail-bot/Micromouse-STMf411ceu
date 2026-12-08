@@ -18,9 +18,7 @@ Theo comment trong [pid.h](../Core/Inc/pid.h) (số đo của người dùng ng�
 ### 2.1 Cầu H và PWM
 
 Cả hai chân IN của mỗi động cơ là PWM trên cùng một timer (20 kHz, ARR 2999 = `PWM_ARR`, `PWM_PERIOD` = 3000).
-Duty bị kẹp ở `PWM_MAX` = `PWM_PERIOD` × `MOTOR_RATED_V` / `MOTOR_SUPPLY_V` = 3000 × 6 / 8,3 = 2168 (từ 29/11/2026,
-động cơ mới 6 V; trước đó 2999), để điện áp trung bình trên động cơ không vượt 6 V. `MOTOR_SUPPLY_V` = 8,3 V là điện
-áp pin 2S lúc đầy (người dùng cung cấp); không có ADC đo pin nên pin vơi thì động cơ nhận dưới 6 V.
+Từ **04/12/2026**, firmware mở full điện áp pin 2S: `MOTOR_RATED_V = MOTOR_SUPPLY_V` = **8,3 V**, nên `PWM_MAX = PWM_PERIOD = 3000` (trước 04/12 giới hạn 6 V → `PWM_MAX = 2168`). Không có ADC đo pin nên khi pin vơi, sức kéo thực tế giảm tỉ lệ theo điện áp pin.
 `Motor_Write` dùng kiểu chạy / phanh (slow decay):
 
 | Duty | Chân giữ 100 % | Chân băm | Trạng thái (IN1, IN2) trong chu kỳ |
@@ -60,14 +58,16 @@ một bánh đi nhiều hơn x % → trái × (1 + x/200), phải × (1 − x/20
 
 | Bánh | Ks | `Ks_rev` | Kf | Ka | Kp | Ki | Kd |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Trái (`pid_speed_left`) | 384 | **600** | 0,607 | **0,349** | **6,07** | **7,40** | 0 |
-| Phải (`pid_speed_right`) | 292 | **0** (= `Ks`) | 0,554 | **0,244** | **5,54** | **8,79** | 0 |
+| Trái (`pid_speed_left`) | **350,0** | **425,0** | **0,509** | **0,292** | **5,09** | **6,21** | 0 |
+| Phải (`pid_speed_right`) | **270,0** | **0,0** (= `Ks`) | **0,505** | **0,223** | **5,05** | **8,02** | 0 |
 
-- FF = `(sp > 0 ? Ks : -Ks_rev_eff)` + `Kf × ref` + `Ka × d(ref)/dt` + `ff_extra` (`Ks_rev_eff = (Ks_rev > 0) ? Ks_rev : Ks`); giới hạn ra ±`PWM_MAX` (2168); tích phân chống bão hòa có điều kiện.
-- **Bộ PID sàn 01/12/2026 (`ENCODER_CPR = 140` ở `TI12`):**
-  - Thêm trường `Ks_rev` trong `PID_TypeDef`: bánh trái hay kẹt nhẹ chiều lùi (lần đo 01/12: ~530–660 PWM) nên đặt `Ks_rev = 600`; bánh phải `0` (dùng chung `Ks = 292`).
-  - Độ phân giải 140 đếm/vòng cho phép tăng độ lợi vòng kín lên **`Kp = 10 × Kf`**, `Ki = Kp / tau_sàn` (~820 / 630 ms từ lần đo 4), `Ka = 0,7 × Kf × tau_sàn` (phương án dự phòng ghi chú trong `pid.c`: `Kp = 6 × Kf` = `3,64 / 3,32`, `Ki = 4,44 / 5,27`, `Ka = 0,423 / 0,297`).
-  - **Cảnh báo kiểm tra mô phỏng (`charsim`):** bộ `10·Kf` được dự đoán ổn định trên sàn (dự trữ pha PM **69–80°**, dự trữ biên GM **15–24 dB**), nhưng **trên giá kê sát ngưỡng mất ổn định (PM 0–8°, GM 0,1–1,3 dB, vọt lố 53–82 %)**. **Không chạy bài 5 (`CHAR_TEST_PID`) trên giá kê** khi đang dùng bộ số này; hiện cũng chưa chạy kiểm thực tế trên sàn.
+- FF = `(sp > 0 ? Ks : -Ks_rev_eff)` + `Kf × ref` + `Ka × d(ref)/dt` + `ff_extra` (`Ks_rev_eff = (Ks_rev > 0) ? Ks_rev : Ks`); giới hạn ra ±`PWM_MAX` (**3000**, full 8,3 V từ 04/12/2026); tích phân chống bão hòa có điều kiện; đặt lại `a_prev_l`/`a_prev_r` khi ngắt PID / phanh.
+- **Bộ PID sàn Lần 8 hiện hành (05/12/2026, `ENCODER_CPR = 140` ở `TI12`, `PWM_MAX = 3000`):**
+  - Đã đo thực tế trên sàn 1 m ở **Lần 8** (`2026-12-05_lan8_san_full-8v3`) và kiểm lặp lại ở **Lần 10** (`2026-12-05_lan10_san`): **14/14 bước** vào ngưỡng ổn định (`96–190 ms`), RMS **`18,6 / 18,0 mm/s`** (Lần 10: `19,3 / 21,1 mm/s`), `|dPWM|` trung bình **`21,9 / 19,0`**, chiều lùi `-300 mm/s` sai số `-1,7 / +4,2 mm/s`, vọt lố dừng về `0` là **`0 %`**.
+  - Thử hạ `Ka` về `0,137 / 0,128` theo `tau` 274 ms ở **Lần 9** làm RMS xấu đi (`45–48 mm/s`, vọt lố `28 %`), nên giữ nguyên bộ nền **Lần 8**.
+  - Lưu ý vẫn **không chạy bài 5 trên giá kê** khi đang dùng bộ gain sàn này (xem [motor-data/README.md](motor-data/README.md)).
+- **Bộ PID sàn 01/12/2026 (`PWM_MAX = 2168`, `TI12` 140 đếm/vòng — lịch sử trước khi mở full 8,3 V):**
+  - Trái `Ks 384, Ks_rev 600, Kf 0,607, Ka 0,349, Kp 6,07, Ki 7,40`; phải `Ks 292, Ks_rev 0, Kf 0,554, Ka 0,244, Kp 5,54, Ki 8,79` (`Kp = 10·Kf`, kiểm trên mô phỏng `charsim`).
 - **Bộ sàn ngày 30/11/2026 (đã kiểm trên sàn ở `Curve_Test` / `Gyro_Wall_Test`, `TI1` 70 đếm/vòng):** trái `384 / 0,607 / 0,423 / 3,64 / 4,44`, phải `292 / 0,554 / 0,297 / 3,32 / 5,27`, bổ sung **FF phần quay thân xe (`ROT_*`)**:
   - Trên sàn tau ~820 / 630 ms (giá kê 57 / 66 ms) và Ks ~384 / 292 (giá kê 178 / 88), khớp từ 1 bước PWM chưa ổn định
     nên có thể sai ±30 %.
@@ -99,7 +99,7 @@ một bánh đi nhiều hơn x % → trái × (1 + x/200), phải × (1 − x/20
 - **Hình học 2 mắt bên (cập nhật 30/11/2026, `SIDE_EYE_*` trong `pid.h`)**: đặt cách trục bánh **`SIDE_EYE_FWD_MM = 70 mm`**
   về trước, cách đường tâm xe **`SIDE_EYE_LAT_MM = 25 mm`**, hướng **`SIDE_EYE_ANGLE_DEG = 20°`** về trước so với phương
   ngang (`SIDE_EYE_TAN = 0,36397`). Khi xe ở giữa ô (vách cách tâm 84 mm), tia nhìn chạm vách bên ở **`SIDE_EYE_LOOK_MM` =
-  70 + (84 − 25) × 0,36397 ≈ `91,5 mm`** trước trục (`MAZE_SENSE_BEFORE_MM` = `CURVE_SENSE_BEFORE_MM` = `91,5 mm`; đường tia
+  70 + (84 − 25) × 0,36397 ≈ `91,5 mm`** trước trục (`CURVE_SENSE_BEFORE_MM` = `91,5 mm`; riêng `MAZE_SENSE_BEFORE_MM` nâng lên `105,0 mm` từ 03/12/2026 để mở rộng cửa sổ nối cua; đường tia
   59 / cos 20° ≈ `62,8 mm`). Nhờ gần ngang nên lệch ngang 10 mm chỉ làm điểm nhìn trôi ~3,6 mm.
 - **Lưu ý phản xạ nền & đổi sang mm (01/12/2026):** trước đây (30/11) trên sàn trống mắt trái đọc `107–139`, mắt phải đọc `217–232` (> `WALL_SIDE_PRESENT_IR` 130 cũ). Sau khi đổi cả 4 mắt LED ngày 01/12/2026, không có vách bên đọc IRL ~`138` / IRR ~`340–800` (ứng với ~120–200 mm theo bảng, ngoài khoảng tường 80 mm); điều khiển bên đã chuyển sang **mm** (`WALL_SIDE_PRESENT_MM` = 80 mm), còn `Curve_Test` vẫn đặt `CURVE_TEST_SIDE_CHECK = 0` trên sàn trống.
 
@@ -152,9 +152,9 @@ một bánh đi nhiều hơn x % → trái × (1 + x/200), phải × (1 − x/20
 | Hằng số | Giá trị | So với | Dùng ở |
 | :--- | :---: | :--- | :--- |
 | `WALL_SIDE_PRESENT_MM` (= `MAZE_SIDE_WALL_MM`) | 80 mm | `IR_L_MM` / `IR_R_MM` (mép thân → vách) | Có vách bên: cân giữa ô, né tường, bản đồ, kiểm tra phía rẽ của cua |
-| `WALL_CENTER_L_IR` / `WALL_CENTER_R_IR` | 1510 / 2774 | IRL thô / IRR | Chỉ để đối chiếu `print_LED` ở tâm ô (điều khiển dùng mm, tâm ô = 44 mm) |
+| `WALL_CENTER_L_IR` / `WALL_CENTER_R_IR` | 1510 / **994** | IRL thô / IRR | Đối chiếu ở tâm ô (bảng mắt phải đo lại lần 2; điều khiển dùng mm quanh `wall_ctr_l/r_mm` mặc định `44 mm`) |
 | `WALL_CENTER_FRONT_IR` | 1000 | max(FL, FR) | Thôi cân giữa ô (và ngắt `Wall_FrameUpdate`) khi tường trước gần (trước 600) |
-| `WALL_SIDE_MM` | 5,0 mm | `IR_L_MM` / `IR_R_MM` | Tránh vách bên khi đi thẳng (`WALL_SIDE_DEG_PER_MM` 2,0 °/mm) |
+| `WALL_SIDE_MM` | 5,0 mm *(đã bỏ khỏi `Motion_Update` 03/12)* | `IR_L_MM` / `IR_R_MM` | Hằng số cũ; từ 03/12/2026 bỏ khâu tỉ lệ này, né tường do `Wall_Avoid` đảm nhiệm kèm kẹp bám ngang tổng |
 | `WALL_SLOW_IR` / `WALL_TARGET_IR` / `WALL_STOP_IR` | **450 / 3000 / 3500** | max(FL, FR) | Bắt đầu giảm tốc (~13,8 cm mũi xe – tường, trước 1000) / dừng khẩn (~3,1 cm, trước 1700) / lùi khi giữ hướng (~2,6 cm, trước 2500). Tính từ bảng `ir_front_*` + mô phỏng 1 chiều `front_thr.py` (01/12/2026) |
 | `WALL_PRESENT_IR` | 800 | min(FL, FR) | Có tường trước để căn (trước 600) |
 | `MAZE_FRONT_FAR_IR` | 400 | (FL + FR) / 2 | Tường trước của ô k khi đọc lúc đang chạy (mũi cách ~105,5 mm, IR ~670; ô kế tiếp trống cách 285,5 mm, IR ~165; trước 120 rồi 500) |
@@ -221,8 +221,10 @@ Các khoảng cách mm của `IR_L_MM`, `IR_R_MM` và `IR_F_MM` được nội s
 | `WALL_APPROACH_MMS` | 80 mm/s | Vận tốc khi tới `WALL_TARGET_IR` |
 | `WALL_STOP_LEAD_S` / `WALL_RATE_TAU_S` | 0,04 s / 0,01 s | Dừng sớm theo tốc độ tăng IR |
 | `WALL_SIDE_MM` / `WALL_SIDE_DEG_PER_MM` / `WALL_SIDE_MAX_DEG` | **5,0 mm / 2,0 °/mm / 10°** | Đổi sang mm 01/12/2026: tránh vách bên khi gần hơn 5 mm (thay `WALL_SIDE_IR` 1200 / 0,1 °/IR) |
-| `WALL_CENTER_KP` / `WALL_CENTER_MAX_DEG` / `WALL_CENTER_TAU_S` / `WALL_CENTER_FULL_MMS` | 60 / 5° / 0,02 s / 150 mm/s | Cân giữa ô (`Wall_CenterOffset`, tính theo `(44 - d) / 59` từ 01/12/2026) |
-| `WALL_FRAME_PRESENT_MM` / `WIN_MM` / `MIN_N` / `RES_MM` / `MAX_DEG` / `GAIN` / `MIN_MMS` | **70 / 150 mm / 30 / 2,0 mm / 4,0° / 0,5 / 100 mm/s** | Mới 01/12/2026 (`Wall_FrameUpdate`): sửa hệ hướng `yaw_angle` theo hồi quy vách bên khi đi thẳng |
+| `WALL_CENTER_DEADBAND_MM` / `WALL_CENTER_RETURN_MM` | **10,0 mm / 3,0 mm** | Mới 03/12/2026 (`Wall_CenterOffset`): chỉ đẩy khi lệch gần vách đơn > 10 mm (`WALL_CENTER_STATE_CORRECT = 0`), kéo về trong ±3 mm thì trả về thuần MPU6500 + Encoder (`WALL_CENTER_STATE_IN_CENTER = 1`) |
+| `WALL_CENTER_KP` / `WALL_CENTER_MAX_DEG` / `WALL_CENTER_TAU_S` / `WALL_CENTER_FULL_MMS` | 60 / 5° / 0,02 s / 150 mm/s | Cân giữa ô (`Wall_CenterOffset`, tính theo `(wall_ctr_mm - d) / 59`) |
+| `WALL_FRAME_PRESENT_MM` / `WIN_MM` / `MIN_N` / `RES_MM` / `MAX_DEG` / `GAIN` / `MIN_MMS` / **`SLEW_DEG`** | **70 / 150 mm / 30 / 2,0 mm / 4,0° / 0,5 / 100 mm/s / 0,12°** | Cập nhật 03/12/2026 (`Wall_FrameUpdate` + `Wall_FrameSlew`): tích lũy vào `wf_pending_deg`, xả tối đa `0,12° / 2 ms` vào `yaw_angle` |
+| `POST_EDGE_OFFSET_MM` / `MIN_WALL_MM` / `PLATEAU_MAX_MM` / `DROP_RATIO` / `DROP_SPAN_MM` / `MAX_CORR_MM` / `MIN_SPEED_MMS` | **4,5 mm / 40 mm / 58 mm / 0,50 / 50 mm / 20 mm / 80 mm/s** | Mới 03/12/2026 (`PostEdge_Update`): đồng bộ quãng đường dọc theo cạnh mất tường cột ở cả đi thẳng và `CV_APPROACH`, dịch `move_start_mm` / `cv_start` |
 | `SIDE_EYE_FWD_MM` / `SIDE_EYE_LAT_MM` / `SIDE_EYE_ANGLE_DEG` / `SIDE_EYE_LOOK_MM` | 70 mm / 25 mm / 20° / 91,5 mm | Mới 30/11/2026: vị trí và góc nghiêng 2 mắt bên (`SIDE_EYE_TAN = 0,36397`) → tầm nhìn trước trục `91,5 mm` |
 | `AVOID_ENABLE` / `ROBOT_HALF_W_MM` / `SIDE_EYE_WALL_MM` / `SIDE_WALL_EDGE_MM` / `AVOID_GAP_MM` / `AVOID_LOOK_S` | 1 / 40 mm / 59 mm / 44 mm / 15 mm / 0,12 s | `Wall_Avoid`: tâm ô mép thân → vách 44 mm, ngưỡng khe dự đoán ở mũi xe 15 mm |
 | `AVOID_KP_DPS_PER_MM` / `AVOID_MAX_DPS` / `AVOID_MIN_MMS` / `AVOID_SETTLE_MS` / `AVOID_RATE_HOLD_MS` / `AVOID_RATE_TAU_S` / `AVOID_DIFF_ACCEL_MMS2` | 15 / 300 °/s / 100 mm/s / 40 ms / **20 ms** / 0,02 s / 6000 mm/s² | Lái né tức thời ngoài `HEADING_MAX_DPS`; thêm `AVOID_RATE_HOLD_MS` (01/12) không lọc tốc độ đổi khe khi vách mới hiện |
@@ -243,20 +245,22 @@ Các khoảng cách mm của `IR_L_MM`, `IR_R_MM` và `IR_F_MM` được nội s
 | `BACK_PUSH_PWM0` / `BACK_PUSH_DUTY` / `BACK_PUSH_EXTRA` / `BACK_PUSH_EXTRA_MS` / `BACK_PUSH_PWM_MAX` / `BACK_PUSH_RATE` | 700 / 1400 / 400 / 400 ms / 1800 / 3000/s | Ép hở vòng tường sau (`EXTRA` chỉ cộng trong 400 ms đầu từ 30/11) |
 | `BACK_PUSH_MIN_MS` / `BACK_PUSH_MAX_MS` / `BACK_STILL_MS` / `BACK_SQUARE_DPS` / `BACK_PIVOT_MAX_DEG` / `BACK_SETTLE_MS` / `BACK_MAX_ROT_DEG` / `BACK_SNAP_MIN_DEG` / `BACK_REZERO_GYRO` / `BACK_FWD_MMS` / `BACK_ALIGN_TIMEOUT_MS` | 1200 / 2500 / 150 ms / 3 °/s / 25° / 80 ms / 15° / **1,5°** / 1 / 200 mm/s / 8000 ms | Thêm `BACK_SNAP_MIN_DEG` 1,5° (01/12): lệch nhỏ hơn tin gyro thay vì ép lại hướng |
 
-### 6.3 Cua cong (`pid.h`)
+### 6.3 Cua cong & bài test mới (`pid.h`, cập nhật 03–05/12/2026)
 
 | Hằng số | Giá trị | Ý nghĩa |
 | :--- | :---: | :--- |
-| `CURVE_ARC_LEN_MM` | 140 mm | Chiều dài cung → D = 81,8 mm, bán kính nhỏ nhất 44,6 mm |
+| `CURVE_ARC_LEN_MM` | **130,0 mm** | Cập nhật 03/12/2026 (trước 140 mm): chiều dài cung → `D = 76,0 mm`, `R_min = 41,4 mm`, bánh trong `+0,082 v`, khoảng thẳng giữa hai cua `k=1` tăng `16,4 → 28,1 mm` |
 | `CURVE_CELL_MM` | 180 mm | Kích thước ô cho `Smooth_Turn_Left_90` / `Right_90` |
 | `CURVE_V_MAX_MMS` | 300 mm/s | Tốc độ tối đa tiếp cận / ra của cua đứng riêng |
-| `CURVE_WHEEL_MAX_MMS` / `CURVE_A_LAT_MAX_MMS2` / `CURVE_A_WHEEL_MAX_MMS2` | 450 mm/s / 3000 mm/s² / 1500 mm/s² | Giới hạn cho hồ sơ `MPROF_BASE` (giữa cung 242,9, đầu/cuối 334,6 mm/s; `Curve_Test` 30/11 đã chạy ở đây). Mê cung dùng `MP_SEARCH_*` / `MP_RUN_*`. Chưa đo độ bám bánh (`grip_runs`) |
-| `CURVE_LAT_KP_DEG_PER_MM` / `CURVE_LAT_MAX_DEG` | 0,5 °/mm / 5° | Sửa lệch ngang theo odometry trong cung |
-| `CURVE_SENSE_BEFORE_MM` | `SIDE_EYE_LOOK_MM` (91,5 mm) | Mới 30/11/2026: điểm kiểm tra phía rẽ (> D 81,8 mm, còn ~9,7 mm tới đầu cung) |
+| `CURVE_WHEEL_MAX_MMS` / `CURVE_A_LAT_MAX_MMS2` / `CURVE_A_WHEEL_MAX_MMS2` | 450 mm/s / 3000 mm/s² / 1500 mm/s² | Giới hạn cho hồ sơ `MPROF_BASE` (`Curve_Profile` tự tính lại bảng 71 điểm theo `L = 130`). Mê cung dùng `MP_SEARCH_*` / `MP_RUN_*` |
+| `CURVE_LAT_KP_DEG_PER_MM` / `CURVE_LAT_MAX_DEG` | 0,5 °/mm / 5° | Sửa lệch ngang theo odometry trong cung (kèm khởi tạo `y0` từ vách lưng `≤ 60 mm`, kẹp `±12 mm` từ 03/12) |
+| `CURVE_SENSE_BEFORE_MM` | `SIDE_EYE_LOOK_MM` (91,5 mm) | Điểm kiểm tra phía rẽ trước khi vào cung (> `D = 76,0 mm`, còn `15,5 mm` tới đầu cung) |
 | `CURVE_SETTLE_DEG` / `CURVE_SETTLE_MM` / `CURVE_EXIT_BLEND_MM` / `CURVE_EXIT_ACCEL_MMS2` | 2° / 3 mm / 60 mm / 1000 mm/s² | Pha ra của cua đứng riêng (mê cung dùng `MP_*_EXIT_ACCEL_MMS2` 3000 / 3500) |
-| `CURVE_EDGE_POS_MM` / `CURVE_EDGE_MAX_CORR_MM` | 0 (tắt) / 30 mm | Sửa vị trí dọc theo mép vách bên (chưa hiệu chỉnh) |
-| `CURVE_CHAIN_MIN_MM` / `CURVE_CHAIN_V_TOL_MMS` | 2 mm / 20 mm/s | Điều kiện nhận cua nối tiếp |
-| `CURVE_TEST_SQ_DECIM` / `CURVE_TEST_SIDE_CHECK` | 20 (40 ms) / 0 | Mới 30/11/2026: log thưa ở `Curve_Test` phần B và tắt kiểm tường bên trên sàn trống |
+| `CURVE_EDGE_POS_MM` / `CURVE_EDGE_MAX_CORR_MM` | **175,2 mm / 20,0 mm** | Cập nhật 03/12/2026 (đo từ 3 log, bật cho cua đơn khi `post_edge_enable == 0`; cửa sổ bảo vệ đồng bộ với `POST_EDGE_MAX_CORR_MM`) |
+| `CURVE_CHAIN_MIN_MM` / `CURVE_CHAIN_V_TOL_MMS` | **−6,0 mm** / 20 mm/s | Cập nhật 03/12/2026: bắt mềm đầu cung tới 6 mm (góc mẫu < 0,04°, lệch < 0,01 mm) |
+| `CURVE_TEST_SQ_DECIM` / `CURVE_TEST_SIDE_CHECK` | 20 (40 ms) / 0 | Log thưa ở `Curve_Test` phần B và tắt kiểm tường bên trên sàn trống |
+| `WALL_SCAN_TEST_CELLS` / `WALL_SCAN_DEFAULT_MMS` / `MAZE_EXPLORE_DEFAULT_MMS` | **4 ô (720 mm) / 400 / 400 mm/s** | Mới 03/12/2026: tham số cho `Wall_Scan_4Cells_Test` và `Maze_FullExplore_Loop_Test` |
+| `MAX_PERF_ACCEL_CELLS` / `BRAKE_CELLS` / `SAFETY_DIST_MM` | **4 ô (720 mm) / 2 ô (360 mm) / 1600 mm** | Mới 05/12/2026 (`Max_Accel_Brake_Test`): tăng tốc `+3000` PWM 4 ô rồi phanh `-3000` PWM 2 ô |
 
 ### 6.4 Giải mê cung (`solving_maze.h`)
 
@@ -265,16 +269,17 @@ Các khoảng cách mm của `IR_L_MM`, `IR_R_MM` và `IR_F_MM` được nội s
 | `MAZE_SIZE` / `MAZE_CELL_MM` | 16 / 180 mm | Mê cung 16 × 16 |
 | `MAZE_GOAL_LO` / `MAZE_GOAL_HI` | 7 / 8 | Đích = 4 ô (7..8, 7..8) |
 | `MAZE_START_EAST_WALL` | 1 | Ô (0,0) có tường Đông |
-| `MAZE_SEARCH_SPEED_MMS` / `MAZE_RUN_SPEED_MMS` / `MAZE_RETURN_SPEED_MMS` | 800 / 2000 / 800 mm/s | Tốc độ tối đa theo giai đoạn (đoạn thẳng đã biết), từ 01/12/2026 (trước 500 / 1000 / 400). Dò map + quay về dùng hồ sơ `MPROF_SEARCH`, chạy nhanh `MPROF_RUN` (`pid.h`) |
+| `MAZE_SEARCH_SPEED_MMS` / `MAZE_RUN_SPEED_MMS` / `MAZE_RETURN_SPEED_MMS` | 800 / 2000 / 800 mm/s | Tốc độ tối đa theo giai đoạn (đoạn thẳng đã biết). Dò map + quay về dùng `MPROF_SEARCH`, chạy nhanh `MPROF_RUN` |
 | `MAZE_MAX_ROUNDS` | 3 | Số vòng khám phá tối đa |
 | `MAZE_TURN_TIMEOUT_MS` / `MAZE_STRAIGHT_TIMEOUT_MS` | 4000 ms / 3000 ms | Giới hạn thời gian (đoạn thẳng cộng 2 × thời gian chạy) |
 | `MAZE_FAST_MIN_CELLS` | 2 | Chỉ tăng tốc quá tốc độ vào cua khi ô có thể rẽ kế tiếp cách ≥ 2 ô |
-| `MAZE_SENSE_BEFORE_MM` | `SIDE_EYE_LOOK_MM` (91,5 mm) | Điểm đọc tường ô k (cập nhật 30/11/2026 từ 90 → 91,5 mm theo mắt hông 20°) |
-| `MAZE_SIDE_WALL_MM` | `WALL_SIDE_PRESENT_MM` (**80 mm**) | Đổi sang mm 01/12/2026: mép thân – vách từ mức này trở xuống = có tường bên |
-| `MAZE_STOP_SHORT_MM` | **10,0 mm** | Mới 01/12/2026: dừng sớm trước tâm ô khi ô đích có tường trước đã biết để quay tại chỗ không quệt tường |
-| `MAZE_UTURN_PICK_SIDE` | **1** | Mới 01/12/2026: quay đầu về phía mép thân – vách rộng hơn (`HW_LeftMM` vs `HW_RightMM`) |
+| `MAZE_SENSE_BEFORE_MM` | **105,0 mm** | Cập nhật 03/12/2026 (trước 91,5 mm): mở rộng cửa sổ nối cua lên `35,0 mm` (`105 − 76 + 6`) và thêm quãng phanh |
+| `MAZE_SIDE_WALL_MM` | `WALL_SIDE_PRESENT_MM` (**80 mm**) | Mép thân – vách từ mức này trở xuống = có tường bên |
+| `MAZE_WEIGHTED_PATH` / `MAZE_W_TURN_NORM` / `MAZE_W_TURN_WIDE` / `MAZE_W_UTURN` | **1 / 26 / 16 / 80** | Mới 04/12/2026: bật Dijkstra 3D có trọng số trên `1024` trạng thái `(x, y, hướng)` với bảng thẳng lõm `straight_cost_tab[16]` |
+| `MAZE_STOP_SHORT_MM` | **10,0 mm** | Dừng sớm trước tâm ô khi ô đích có tường trước đã biết để quay tại chỗ không quệt tường |
+| `MAZE_UTURN_PICK_SIDE` | **1** | Quay đầu về phía mép thân – vách rộng hơn (`HW_LeftMM` vs `HW_RightMM`) |
 | `MAZE_ALIGN_ON_FRONT_WALL` / `MAZE_ALIGN_MIN_INTERVAL_MS` | **0** / 0 | Căn tường trước khi quay đầu: TẮT từ 01/12/2026 |
-| `MAZE_BACK_ALIGN_ON_UTURN` | 1 | Bật 30/11/2026 (trước 0): lùi áp tường sau sau khi quay đầu ở ngõ cụt có tường sau |
+| `MAZE_BACK_ALIGN_ON_UTURN` | 1 | Lùi áp tường sau sau khi quay đầu ở ngõ cụt có tường sau |
 
 ### 6.5 IMU, nhấc xe, va chạm (`mpu6500.h`)
 
@@ -300,7 +305,7 @@ Các khoảng cách mm của `IR_L_MM`, `IR_R_MM` và `IR_F_MM` được nội s
 
 | Hằng số | Giá trị | Ý nghĩa |
 | :--- | :---: | :--- |
-| `APP_MAZE` / `APP_OLD_TESTS` (`app_config.h`) | 1 / 0 | Bật firmware HSM đầy đủ, tắt biên dịch các bài test cũ (chuyển sang bài đo / test đặt `APP_MAZE = 0`) |
+| `APP_MAZE` / `APP_OLD_TESTS` (`app_config.h`) | **0** / 0 | Hiện đang đặt `0` để chạy `Max_Accel_Brake_Test()` trong `main.c`; đặt `APP_MAZE = 1` để biên dịch firmware HSM giải mê cung đầy đủ |
 | `BUZZ_ON_MS` | 250 ms | 1 tiếng còi (che tay, đích, lỗi) |
 | `UI_DEBOUNCE_MS` / `UI_BEEP_GAP_MS` / `UI_WINDOW_MS` | 30 / 300 / 3000 ms | Nút ảo, khoảng cách tiếng, cửa sổ chốt |
 | `MODE_START_DELAY_MS` / `CONFIRM_LONG_BEEP_MS` | 500 / 1000 ms | Chờ trước khi chạy; tiếng dài xác nhận MODE 3 |

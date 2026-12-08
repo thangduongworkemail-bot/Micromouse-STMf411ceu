@@ -17,7 +17,7 @@ sequenceDiagram
     participant MM as mode_manager.c
     participant HW as TIM1 TIM5 I2C1 DMA1
 
-    T9->>CB: ngắt update, mỗi 2 ms (APP_MAZE=1)
+    T9->>CB: ngắt update, mỗi 2 ms (APP_MAZE=1 và test_override_isr=0)
     CB->>HSM: Robot_ISR_2ms_Update()
     Note over HSM,MM: Bước 1: cảm biến, lỗi, nút IR, zero gyro ISR
     HSM->>PID: Motor_Sensors_Tick() -> encoder TIM3/TIM2, tốc độ, odometry
@@ -33,8 +33,8 @@ sequenceDiagram
     alt motor_output_enable = 0 (FEAT_MOTOR_OUTPUT tắt)
         HSM->>HW: Motor_SetPWM(0, 0) - thả trôi
     else trạng thái chạy PID hoặc ST_ALIGN_BACK_PUSH
-        HSM->>PID: Motion_PID_Step_2ms() -> Motion_Update (+ Stop_Profile, Wall_FrameUpdate, Wall_Avoid) + Ramp + Wheel_PID
-        PID->>HW: Motor_SetPWM ghi CCR
+        HSM->>PID: Motion_PID_Step_2ms() -> Motion_Update (+ Wall_FrameSlew, PostEdge_Update, Stop_Profile, Wall_CenterOffset, Wall_Avoid) + Ramp + Wheel_PID
+        PID->>HW: Motor_SetPWM ghi CCR (kẹp +-3000)
     else trạng thái tĩnh / PAUSED / ERROR / BOOT
         HSM->>PID: Motion_BrakeHold() - reset PID, phanh giữ
     end
@@ -87,7 +87,7 @@ sequenceDiagram
     MAIN->>MZ: Maze_OnEnterDecide -> Decide gửi lệnh chạy
 ```
 
-## 3. Chạy thẳng, `Wall_Avoid`, đọc tường (91,5 mm) và cua cong nối tiếp
+## 3. Chạy thẳng, `Wall_Avoid`, đọc tường (105,0 mm) và cua cong nối tiếp
 
 ```mermaid
 sequenceDiagram
@@ -101,23 +101,27 @@ sequenceDiagram
     MZ->>HSM: Straight_Send (trừ 10 mm nếu tường trước đã biết) -> HW_Straight -> CMD_REQ_STRAIGHT
     HSM->>PID: Motion_LoadStraight -> ST_STRAIGHT_CRUISE
     loop mỗi 2 ms
+        PID->>PID: Wall_FrameSlew xả dần wf_pending_deg (<= 0.12 độ/2 ms), PostEdge_Update đồng bộ cạnh cột
         PID->>PID: v = min(Stop_Profile, điểm hãm, trần động cơ, trần trước tường)
-        PID->>PID: Wall_FrameUpdate (nếu dọc vách <= 70 mm) sửa yaw_angle
-        PID->>PID: w = PD giữ hướng + cân giữa ô (mm) + Wall_Avoid(IR_L_MM, IR_R_MM)
+        PID->>PID: Wall_FrameUpdate (nếu dọc vách <= 70 mm) tích lũy wf_pending_deg
+        PID->>PID: w = PD giữ hướng + Wall_CenterOffset (vùng chết 10/3 mm) + Wall_Avoid, kẹp bám ngang khi v >= 200
     end
-    MZ->>HSM: Maze_SenseWalls_OnStraight - HW_Traveled đạt k x 180 - 91.5 mm
-    MZ->>IR: HW_LeftWall / HW_RightWall (<= 80 mm), HW_FrontIR (> 400)
-    MZ->>MZ: Straight_SenseCell ghi cạnh chưa biết, Flood_Fill, Plan_BestDir
+    MZ->>HSM: Maze_SenseWalls_OnStraight - HW_Traveled đạt k x 180 - 105.0 mm
+    opt không phải MODE 2 (Phase_ReadOnlyMap = false)
+        MZ->>IR: HW_LeftWall / HW_RightWall (<= 80 mm), HW_FrontIR (> 400)
+        MZ->>MZ: Straight_SenseCell ghi cạnh chưa biết (bật plan_dirty)
+    end
+    MZ->>MZ: Straight_Replan: Dijkstra 3D (có cache), Plan_BestDir
     alt hướng tốt nhất vẫn đi thẳng
         MZ->>HSM: HW_Straight(want x 180 - 10*tường, slow mới) -> CMD_REQ_STRAIGHT
         HSM->>PID: Motion_UpdateStraight
     else rẽ trái hoặc phải tại ô k
         MZ->>HSM: HW_ChainCurve(dir, k x 180, m x 180) -> CMD_REQ_CURVE (chain_status = PENDING)
-        HSM->>PID: Motion_ChainCurve -> CHAIN_ACCEPTED, ST_CURVE_ENTRY
-        PID->>PID: Curve_Update pha A, kiểm tra mắt bên phía rẽ (<= 80 mm)
-        PID->>PID: Curve_Update pha B (ST_CURVE_ARC), cung 140 mm, bảng hồ sơ (SEARCH 480-396-480 / RUN 518-428-518 / BASE 335-243-335)
+        HSM->>PID: Motion_ChainCurve (room >= -6.0 mm) -> CHAIN_ACCEPTED, ST_CURVE_ENTRY
+        PID->>PID: Curve_Update pha A: PostEdge_Update, kiểm tra mắt bên phía rẽ tại 91.5 mm (<= 80 mm)
+        PID->>PID: Curve_Update pha B (ST_CURVE_ARC): khởi tạo y0 từ vách lưng, cung 130 mm (D = 76.0 mm) theo bảng hồ sơ
         PID->>HSM: hết cung -> EVT_PHASE_DONE
-        HSM->>PID: Motion_LoadChainExit -> ST_STRAIGHT_CRUISE hướng mới, cv_exits tăng
+        HSM->>PID: Motion_LoadChainExit (chiếu ds_exit, PostEdge_Reset) -> ST_STRAIGHT_CRUISE hướng mới, cv_exits tăng
         MZ->>MZ: thấy HW_CurveExits đổi -> Straight_FromCorner, đoạn mới từ ô góc
     else quay đầu hoặc tới ô đích (hoặc CHAIN_REFUSED)
         MZ->>HSM: HW_Straight(k x 180 - 10*tường, 0)
@@ -186,7 +190,9 @@ sequenceDiagram
     HSM->>PID: TIM9 bước 3 Motor_Reflex_ISR gọi Motion_BrakeHold (ngắt PWM)
     HSM->>MZ: Main ST_PAUSE_SAVE: Maze_OnPauseRecordPose(prev_state)
     HSM->>UART: TAM DUNG - dat lai o x y mui huong ...
-    HSM->>MM: MM_Save_Map(FLASH_SAVE_LIFTED) -> FS
+    opt run_mode != MODE_2
+        HSM->>MM: MM_Save_Map(FLASH_SAVE_LIFTED) -> FS
+    end
     HSM->>HSM: CMD_MAIN_STEP_DONE -> ST_PAUSE_WAIT_FLAT
     U->>U: đặt xe lại đúng ô và hướng đã in
     loop mỗi mẫu IMU
@@ -299,7 +305,9 @@ sequenceDiagram
         HSM->>HSM: đặt lại trace_frozen = 0
     end
     opt run_active = true
-        HSM->>MM: MM_Save_Map(FLASH_SAVE_ERROR) -> Flash_SaveMap (FS)
+        opt run_mode != MODE_2
+            HSM->>MM: MM_Save_Map(FLASH_SAVE_ERROR) -> Flash_SaveMap (FS)
+        end
         HSM->>MZ: Maze_SendMap() -> UART (#MAZE_BEGIN ... #MAZE_END)
     end
     HSM->>ISR: CMD_MAIN_STEP_DONE -> ST_ERR_ALARM_BEEP (MM_Beep_Error 3 tiếng) -> ST_IDLE_READY

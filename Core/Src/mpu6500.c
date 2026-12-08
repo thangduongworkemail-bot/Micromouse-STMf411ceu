@@ -25,7 +25,10 @@ float gyro_z_offset = 0.0f;
 float pitch_angle = 0.0f;                 // Góc ngóc đầu/chúi mũi
 float roll_angle = 0.0f;                  // Góc lật nghiêng xe
 float yaw_angle = 0.0f;
-volatile float yaw_rate_dps = 0.0f;       // Tốc độ quay Z mới nhất (độ/s), dương = quay trái
+float yaw_scale_left  = YAW_SCALE_LEFT;   // Hệ số độ nhạy chiều quay trái (yaw_rate >= 0)
+float yaw_scale_right = YAW_SCALE_RIGHT;  // Hệ số độ nhạy chiều quay phải (yaw_rate < 0)
+volatile float yaw_rate_dps = 0.0f;       // Tốc độ quay yaw đã bù trục + hệ số trái/phải (độ/s), dương = quay trái
+static float yaw_rate_prev = 0.0f;        // Mẫu tốc độ yaw chu kỳ trước cho tích phân hình thang
 volatile int16_t imu_raw[7];              // Mẫu thô mới nhất (thứ tự như 14 byte từ 0x3B)
 volatile uint32_t imu_sample_count = 0;
 // Ngắt TIM9 chỉ bắt đầu đọc IMU bằng DMA sau khi MPU6500_Init + MPU6500_Calibrate xong
@@ -112,10 +115,10 @@ HAL_StatusTypeDef MPU6500_Init(void) {
     status = HAL_I2C_Master_Transmit(&hi2c1, MPU6500_ADDR, data, 2, 100);
     if (status != HAL_OK) return status;
 
-    // 3. Tốc độ lấy mẫu (Sample Rate) = 1kHz / (1 + 1) = 500 Hz
-    // Khớp với ngắt TIM9 đọc IMU mỗi 2ms -> mỗi lần đọc là 1 mẫu mới, không đọc lặp mẫu cũ
+    // 3. Tốc độ lấy mẫu (Sample Rate) = 1kHz / (1 + 0) = 1000 Hz (cập nhật 07/12/2026; trước là 0x01 = 500 Hz)
+    // Gấp đôi nhịp đọc TIM9 (500 Hz) để tránh trượt pha clock nội MPU <-> HSE STM32 gây đọc lặp/sót mẫu khi quay nhanh
     data[0] = REG_SMPLRT_DIV;
-    data[1] = 0x01;
+    data[1] = 0x00;
     status = HAL_I2C_Master_Transmit(&hi2c1, MPU6500_ADDR, data, 2, 100);
     if (status != HAL_OK) return status;
 
@@ -206,7 +209,8 @@ HAL_StatusTypeDef MPU6500_Setup(void)
 
     status = MPU6500_Calibrate();
     gyro_offsets_ok = (status == HAL_OK);
-    yaw_angle  = 0.0f;
+    yaw_angle     = 0.0f;
+    yaw_rate_prev = 0.0f;
     still_time = 0.0f;
     gz_avg     = 0.0f;
     gz_dev     = 1.0f;                    // Bắt đầu "chưa êm": phải êm thật mới tính là đứng yên
@@ -299,18 +303,22 @@ void MPU6500_Process_Data(float dt) {
     // |Gz| < 1 độ/s: đứng yên sau 0.25s. 1..5 độ/s (chỉ có thể là offset sai): phải êm liên tục 2s
     imu_still = (still_time >= ((fabsf(rate_gz) < STILL_GZ_DPS) ? STILL_HOLD_S : STILL_HOLD_LONG_S));
 
-    // 6. Góc Yaw (Heading): không có accel để bù, chỉ tích phân gyro
-    yaw_rate_dps = YAW_SIGN * rate_gz;    // Cho khâu D giữ hướng (pid.c) và so sánh với encoder
+    // 6. Góc Yaw (Heading): chiếu vector tốc độ góc 3 trục lên trục quay thẳng đứng thật (YAW_AXIS_X/Y/Z)
+    //    để bù góc nghiêng cố định, nhân hệ số độ nhạy riêng cho chiều trái / phải, rồi tích phân hình thang (07/12/2026)
+    float rate_yaw = YAW_AXIS_X * rate_gx + YAW_AXIS_Y * rate_gy + YAW_AXIS_Z * rate_gz;
+    float r_dps    = YAW_SIGN * rate_yaw;
+    yaw_rate_dps   = r_dps * ((r_dps >= 0.0f) ? yaw_scale_left : yaw_scale_right);
     if (imu_still) {
         // Đứng yên: Gz đo được lúc này chính là bias -> offset bám theo (lọc thông thấp GYRO_BIAS_TAU_S),
         // sửa sai số hiệu chỉnh lúc khởi động và bias trôi theo nhiệt độ. Yaw giữ nguyên.
         float k = dt / GYRO_BIAS_TAU_S;
         if (k > 1.0f) k = 1.0f;
         gyro_z_offset += k * (raw_gz - gyro_z_offset);
+        yaw_rate_prev = 0.0f;
     } else {
-        // Đang chạy / đang quay: cộng toàn bộ, không ngưỡng chết (offset đã chính xác, nhiễu trung bình 0)
-        // YAW_SIGN: yaw tăng khi xe quay trái
-        yaw_angle += YAW_SIGN * rate_gz * dt;
+        // Đang chạy / đang quay: tích phân hình thang (giảm sai số diện tích ở sườn dốc tăng/giảm tốc quay)
+        yaw_angle += 0.5f * (yaw_rate_prev + yaw_rate_dps) * dt;
+        yaw_rate_prev = yaw_rate_dps;
     }
 
     // 7. Nhấc xe / đặt xe xuống
@@ -497,7 +505,8 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
     lift_ref_ok = 1;
     Lift_SetBasis();
     lift_vz_ms  = 0.0f;
-    yaw_angle   = 0.0f;
+    yaw_angle     = 0.0f;
+    yaw_rate_prev = 0.0f;
     robot_lifted = 0;
     imu_state    = IMU_STATE_NORMAL;
     Lift_ResetWindow();

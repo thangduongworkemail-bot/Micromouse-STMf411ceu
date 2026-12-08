@@ -44,9 +44,29 @@ static const int8_t dir_dx[4] = { 0, 1, 0, -1 };
 static const int8_t dir_dy[4] = { 1, 0, -1, 0 };
 
 /* Bản đồ: mỗi ô 1 byte. Bit 0..3: có tường N E S W. Bit 4..7: cạnh N E S W đã biết */
-static uint8_t  maze_map[MAZE_SIZE][MAZE_SIZE];
-static uint16_t maze_dist[MAZE_SIZE][MAZE_SIZE];   /* Flood fill: số ô tới đích gần nhất, DIST_INF = không tới */
-static uint16_t bfs_queue[MAZE_CELLS];             /* Mỗi ô vào hàng đợi tối đa 1 lần */
+static uint8_t   maze_map[MAZE_SIZE][MAZE_SIZE];
+#if (MAZE_WEIGHTED_PATH == 0)
+static uint16_t  maze_dist[MAZE_SIZE][MAZE_SIZE];   /* Flood fill: số ô tới đích gần nhất, DIST_INF = không tới */
+static uint16_t  bfs_queue[MAZE_CELLS];             /* Mỗi ô vào hàng đợi tối đa 1 lần */
+static bool      dist_cached = false;               /* MODE 2 (bản đồ cố định): maze_dist đã tính sẵn cho dist_cached_phase */
+static MazePhase dist_cached_phase = MAZE_PHASE_DONE;
+#else
+#define NODE_COUNT        (MAZE_CELLS * 4U)
+#define HEAP_POS_NONE     0xFFFFU
+static const uint16_t straight_cost_tab[MAZE_SIZE] = {
+    0U, 14U, 24U, 32U, 39U, 45U, 50U, 54U, 58U, 62U, 66U, 70U, 74U, 78U, 82U, 86U
+};
+static uint16_t  w_cost[MAZE_SIZE][MAZE_SIZE][4];
+static uint8_t   w_best_dir[MAZE_SIZE][MAZE_SIZE][4];
+static uint8_t   w_run_len[MAZE_SIZE][MAZE_SIZE][4];
+static uint8_t   w_end_dir[MAZE_SIZE][MAZE_SIZE][4];
+static uint16_t  heap_states[NODE_COUNT];
+static uint16_t  heap_pos[NODE_COUNT];
+static uint16_t  heap_sz = 0U;
+static bool      plan_dirty = true;
+static MazePhase plan_ph = MAZE_PHASE_DONE;
+static bool      plan_opt = false;
+#endif
 
 /* Vị trí + hướng xe theo ô */
 static uint8_t   rob_x = 0U;
@@ -87,6 +107,9 @@ static uint8_t  st_y0 = 0U;
 static uint8_t  st_h = DIR_N;
 static uint8_t  st_cells = 0U;      /* Đích hiện tại = tâm ô thứ st_cells kể từ ô bắt đầu */
 static uint8_t  st_sensed = 0U;     /* Đã đọc tường tới ô thứ mấy */
+#if (MAZE_WEIGHTED_PATH != 0)
+static uint8_t  st_end_dir = DIR_NONE; /* Hướng dự kiến tại cuối đoạn thẳng (từ Dijkstra 3D) */
+#endif
 static float    st_speed = MAZE_SEARCH_SPEED_MMS;
 static float    st_slow_mm = 0.0f;  /* Điểm hãm (Straight_SetSlow), gửi cùng lệnh đoạn thẳng */
 static float    st_slow_v = 0.0f;
@@ -145,6 +168,13 @@ static bool Cell_IsTarget(uint8_t x, uint8_t y, MazePhase ph)
     return t;
 }
 
+static bool Phase_ReadOnlyMap(MazePhase ph)
+{
+    /* MODE 2 (chạy nhanh tới đích + quay về): chỉ chạy theo bản đồ cố định, KHÔNG ghi tường mới / sửa map,
+     * KHÔNG ghi rec_cells và KHÔNG tự xóa 5 ô khi lỗi như MODE 1 */
+    return (ph == MAZE_PHASE_SPEED_RUN) || (ph == MAZE_PHASE_RETURN);
+}
+
 static bool Map_IsKnown(uint8_t x, uint8_t y, uint8_t d) { return (maze_map[x][y] & Known_Bit(d)) != 0U; }
 static bool Map_HasWall(uint8_t x, uint8_t y, uint8_t d) { return (maze_map[x][y] & Wall_Bit(d)) != 0U; }
 
@@ -156,6 +186,8 @@ static void Map_SetEdge(uint8_t x, uint8_t y, uint8_t d, bool wall, bool force)
     {
         const int16_t nx = (int16_t)x + (int16_t)dir_dx[d];
         const int16_t ny = (int16_t)y + (int16_t)dir_dy[d];
+        const uint8_t old_a = maze_map[x][y];
+        bool          changed = false;
         maze_map[x][y] |= Known_Bit(d);
         if (wall)
         {
@@ -165,9 +197,14 @@ static void Map_SetEdge(uint8_t x, uint8_t y, uint8_t d, bool wall, bool force)
         {
             maze_map[x][y] &= (uint8_t)(~Wall_Bit(d));
         }
+        if (maze_map[x][y] != old_a)
+        {
+            changed = true;
+        }
         if (Cell_Inside(nx, ny))
         {
             const uint8_t od = Dir_Back(d);
+            const uint8_t old_b = maze_map[(uint8_t)nx][(uint8_t)ny];
             maze_map[(uint8_t)nx][(uint8_t)ny] |= Known_Bit(od);
             if (wall)
             {
@@ -177,7 +214,19 @@ static void Map_SetEdge(uint8_t x, uint8_t y, uint8_t d, bool wall, bool force)
             {
                 maze_map[(uint8_t)nx][(uint8_t)ny] &= (uint8_t)(~Wall_Bit(od));
             }
+            if (maze_map[(uint8_t)nx][(uint8_t)ny] != old_b)
+            {
+                changed = true;
+            }
         }
+#if (MAZE_WEIGHTED_PATH != 0)
+        if (changed)
+        {
+            plan_dirty = true;
+        }
+#else
+        (void)changed;
+#endif
     }
 }
 /* Đi được từ (x,y) sang ô kề theo d: còn trong mê cung và (đã biết không tường, hoặc chưa biết mà optimistic).
@@ -210,7 +259,9 @@ static void Map_Init(void)
         for (j = 0U; j < MAZE_SIZE; j++)
         {
             maze_map[i][j] = 0U;
+#if (MAZE_WEIGHTED_PATH == 0)
             maze_dist[i][j] = DIST_INF;
+#endif
         }
     }
     for (i = 0U; i < MAZE_SIZE; i++)
@@ -223,8 +274,14 @@ static void Map_Init(void)
 #if (MAZE_START_EAST_WALL != 0)
     Map_SetEdge(0U, 0U, DIR_E, true, true);
 #endif
+#if (MAZE_WEIGHTED_PATH == 0)
+    dist_cached = false;
+#else
+    plan_dirty = true;
+#endif
 }
 
+#if (MAZE_WEIGHTED_PATH == 0)
 /* FLOOD FILL: maze_dist = số ô từ mỗi ô tới ô đích gần nhất của giai đoạn ph. BFS nhiều nguồn (mọi ô đích vào hàng
  * đợi với khoảng cách 0), lan qua các cạnh Map_CanPass. Không đệ quy, mỗi ô vào hàng đợi 1 lần: O(số ô) */
 static void Flood_Fill(MazePhase ph, bool optimistic)
@@ -271,6 +328,19 @@ static void Flood_Fill(MazePhase ph, bool optimistic)
             }
         }
     }
+    dist_cached = Phase_ReadOnlyMap(ph) && (!optimistic);
+    dist_cached_phase = ph;
+}
+
+/* Đảm bảo maze_dist hợp lệ cho giai đoạn ph: ở MODE 2 (bản đồ cố định) chỉ tính 1 lần duy nhất cho cả pha,
+ * KHÔNG gọi lại Flood_Fill ở mỗi ô lúc đang chạy nhanh (Straight_Replan / Straight_FromCorner) */
+static void Plan_EnsureDist(MazePhase ph, bool optimistic)
+{
+    if (Phase_ReadOnlyMap(ph) && (!optimistic) && dist_cached && (dist_cached_phase == ph))
+    {
+        return;
+    }
+    Flood_Fill(ph, optimistic);
 }
 
 /* Hướng đi tiếp từ (x,y) khi xe nhìn hướng h (sau Flood_Fill): ô kề có khoảng cách NHỎ HƠN ô hiện tại và nhỏ nhất.
@@ -326,6 +396,280 @@ static uint8_t Plan_StraightCells(uint8_t x, uint8_t y, uint8_t h, MazePhase ph,
     }
     return n;
 }
+#else
+static uint16_t State_Id(uint8_t x, uint8_t y, uint8_t h)
+{
+    return (uint16_t)(((((uint16_t)x * MAZE_SIZE) + (uint16_t)y) * 4U) + (uint16_t)h);
+}
+
+static uint16_t Heap_NodeCost(uint16_t id)
+{
+    const uint16_t cell = (uint16_t)(id >> 2U);
+    return w_cost[(uint8_t)(cell / MAZE_SIZE)][(uint8_t)(cell % MAZE_SIZE)][(uint8_t)(id & 3U)];
+}
+
+static void Heap_SiftUp(uint16_t pos)
+{
+    uint16_t cur = pos;
+    const uint16_t id = heap_states[cur];
+    const uint16_t cost = Heap_NodeCost(id);
+    while (cur > 0U)
+    {
+        const uint16_t par = (uint16_t)((cur - 1U) >> 1U);
+        const uint16_t par_id = heap_states[par];
+        if (cost < Heap_NodeCost(par_id))
+        {
+            heap_states[cur] = par_id;
+            heap_pos[par_id] = cur;
+            cur = par;
+        }
+        else
+        {
+            break;
+        }
+    }
+    heap_states[cur] = id;
+    heap_pos[id] = cur;
+}
+
+static void Heap_SiftDown(uint16_t pos)
+{
+    uint16_t cur = pos;
+    const uint16_t id = heap_states[cur];
+    const uint16_t cost = Heap_NodeCost(id);
+    for (;;)
+    {
+        const uint16_t left = (uint16_t)((cur << 1U) + 1U);
+        const uint16_t right = (uint16_t)(left + 1U);
+        uint16_t best = cur;
+        uint16_t best_cost = cost;
+        if (left < heap_sz)
+        {
+            const uint16_t lc = Heap_NodeCost(heap_states[left]);
+            if (lc < best_cost)
+            {
+                best = left;
+                best_cost = lc;
+            }
+        }
+        if (right < heap_sz)
+        {
+            const uint16_t rc = Heap_NodeCost(heap_states[right]);
+            if (rc < best_cost)
+            {
+                best = right;
+            }
+        }
+        if (best != cur)
+        {
+            const uint16_t best_id = heap_states[best];
+            heap_states[cur] = best_id;
+            heap_pos[best_id] = cur;
+            cur = best;
+        }
+        else
+        {
+            break;
+        }
+    }
+    heap_states[cur] = id;
+    heap_pos[id] = cur;
+}
+
+static void Heap_PushOrDecrease(uint16_t id)
+{
+    if (heap_pos[id] == HEAP_POS_NONE)
+    {
+        const uint16_t pos = heap_sz;
+        heap_sz++;
+        heap_states[pos] = id;
+        heap_pos[id] = pos;
+        Heap_SiftUp(pos);
+    }
+    else
+    {
+        Heap_SiftUp(heap_pos[id]);
+    }
+}
+
+static uint16_t Heap_Pop(void)
+{
+    const uint16_t top = heap_states[0];
+    heap_pos[top] = HEAP_POS_NONE;
+    heap_sz--;
+    if (heap_sz > 0U)
+    {
+        const uint16_t last = heap_states[heap_sz];
+        heap_states[0] = last;
+        heap_pos[last] = 0U;
+        Heap_SiftDown(0U);
+    }
+    return top;
+}
+
+/* DIJKSTRA 3D TRỌNG SỐ PHI TUYẾN (1024 trạng thái = 16x16x4): ưu tiên đoạn thẳng dài (straight_cost_tab hàm lõm)
+ * và cua cung rộng Turn_Wide (k >= 2 && k_out >= 2). Cache theo (plan_dirty, plan_ph, plan_opt) */
+static void Flood_Fill(MazePhase ph, bool optimistic)
+{
+    uint8_t  x;
+    uint8_t  y;
+    uint8_t  d;
+    uint16_t i;
+    if ((!plan_dirty) && (plan_ph == ph) && (plan_opt == optimistic))
+    {
+        return;
+    }
+    for (i = 0U; i < NODE_COUNT; i++)
+    {
+        heap_pos[i] = HEAP_POS_NONE;
+    }
+    heap_sz = 0U;
+    for (x = 0U; x < MAZE_SIZE; x++)
+    {
+        for (y = 0U; y < MAZE_SIZE; y++)
+        {
+            const bool tgt = Cell_IsTarget(x, y, ph);
+            for (d = 0U; d < 4U; d++)
+            {
+                w_best_dir[x][y][d] = DIR_NONE;
+                w_run_len[x][y][d]  = 0U;
+                w_end_dir[x][y][d]  = DIR_NONE;
+                if (tgt)
+                {
+                    w_cost[x][y][d] = 0U;
+                    Heap_PushOrDecrease(State_Id(x, y, d));
+                }
+                else
+                {
+                    w_cost[x][y][d] = DIST_INF;
+                }
+            }
+        }
+    }
+    while (heap_sz > 0U)
+    {
+        const uint16_t id = Heap_Pop();
+        const uint16_t cell = (uint16_t)(id >> 2U);
+        const uint8_t  cx = (uint8_t)(cell / MAZE_SIZE);
+        const uint8_t  cy = (uint8_t)(cell % MAZE_SIZE);
+        const uint8_t  h_out = (uint8_t)(id & 3U);
+        const uint16_t cur_cost = w_cost[cx][cy][h_out];
+        const bool     is_tgt = Cell_IsTarget(cx, cy, ph);
+        const uint8_t  k_out = w_run_len[cx][cy][h_out];
+        if ((!is_tgt) && (w_best_dir[cx][cy][h_out] != h_out))
+        {
+            continue;
+        }
+        if (is_tgt)
+        {
+            const uint8_t h_in = h_out;
+            const uint8_t rev = Dir_Back(h_in);
+            uint8_t px = cx;
+            uint8_t py = cy;
+            uint8_t k;
+            for (k = 1U; k < MAZE_SIZE; k++)
+            {
+                uint32_t cand;
+                if (!Map_CanPass(px, py, rev, optimistic))
+                {
+                    break;
+                }
+                px = Cell_StepX(px, rev, 1U);
+                py = Cell_StepY(py, rev, 1U);
+                cand = (uint32_t)cur_cost + (uint32_t)straight_cost_tab[k];
+                if (cand < (uint32_t)w_cost[px][py][h_in])
+                {
+                    w_cost[px][py][h_in]     = (uint16_t)cand;
+                    w_best_dir[px][py][h_in] = h_in;
+                    w_run_len[px][py][h_in]  = k;
+                    w_end_dir[px][py][h_in]  = DIR_NONE;
+                    Heap_PushOrDecrease(State_Id(px, py, h_in));
+                }
+            }
+        }
+        else
+        {
+            uint8_t h_in;
+            for (h_in = 0U; h_in < 4U; h_in++)
+            {
+                const uint8_t back_out = Dir_Back(h_out);
+                const uint8_t rev = Dir_Back(h_in);
+                uint16_t pen0;
+                uint32_t cand0;
+                uint8_t  px = cx;
+                uint8_t  py = cy;
+                uint8_t  k;
+                if (h_in == h_out)
+                {
+                    continue;
+                }
+                pen0 = (h_in == back_out) ? (uint16_t)MAZE_W_UTURN : (uint16_t)MAZE_W_TURN_NORM;
+                cand0 = (uint32_t)cur_cost + (uint32_t)pen0;
+                if (cand0 < (uint32_t)w_cost[cx][cy][h_in])
+                {
+                    w_cost[cx][cy][h_in]     = (uint16_t)cand0;
+                    w_best_dir[cx][cy][h_in] = h_out;
+                    w_run_len[cx][cy][h_in]  = 0U;
+                    w_end_dir[cx][cy][h_in]  = DIR_NONE;
+                    Heap_PushOrDecrease(State_Id(cx, cy, h_in));
+                }
+                for (k = 1U; k < MAZE_SIZE; k++)
+                {
+                    uint16_t pen;
+                    uint32_t cand;
+                    if (!Map_CanPass(px, py, rev, optimistic))
+                    {
+                        break;
+                    }
+                    px = Cell_StepX(px, rev, 1U);
+                    py = Cell_StepY(py, rev, 1U);
+                    if (h_in == back_out)
+                    {
+                        pen = (uint16_t)MAZE_W_UTURN;
+                    }
+                    else if ((MAZE_WIDE_TURN != 0) && (k >= 2U) && (k_out >= 2U))
+                    {
+                        pen = (uint16_t)MAZE_W_TURN_WIDE;
+                    }
+                    else
+                    {
+                        pen = (uint16_t)MAZE_W_TURN_NORM;
+                    }
+                    cand = (uint32_t)cur_cost + (uint32_t)pen + (uint32_t)straight_cost_tab[k];
+                    if (cand < (uint32_t)w_cost[px][py][h_in])
+                    {
+                        w_cost[px][py][h_in]     = (uint16_t)cand;
+                        w_best_dir[px][py][h_in] = h_in;
+                        w_run_len[px][py][h_in]  = k;
+                        w_end_dir[px][py][h_in]  = h_out;
+                        Heap_PushOrDecrease(State_Id(px, py, h_in));
+                    }
+                }
+            }
+        }
+    }
+    plan_ph    = ph;
+    plan_opt   = optimistic;
+    plan_dirty = false;
+}
+
+static void Plan_EnsureDist(MazePhase ph, bool optimistic)
+{
+    Flood_Fill(ph, optimistic);
+}
+
+static uint8_t Plan_BestDir(uint8_t x, uint8_t y, uint8_t h, bool optimistic)
+{
+    (void)optimistic;
+    return w_best_dir[x][y][h];
+}
+
+static uint8_t Plan_StraightCells(uint8_t x, uint8_t y, uint8_t h, MazePhase ph, bool optimistic)
+{
+    (void)optimistic;
+    return ((!Cell_IsTarget(x, y, ph)) && (w_best_dir[x][y][h] == h)) ? w_run_len[x][y][h] : 0U;
+}
+#endif
 
 /* Ghi nhớ 1 ô vừa đọc tường (gỡ lỗi MODE 1): đưa lên đầu danh sách; ô đã có thì chỉ dời lên, đầy thì bỏ ô cũ nhất */
 static void Rec_Cell(uint8_t x, uint8_t y)
@@ -385,14 +729,23 @@ static uint16_t Map_ForgetRecent(char *line, uint16_t p)
         p = Str_Put(line, p, ")");
     }
     rec_n = 0U;
+#if (MAZE_WEIGHTED_PATH != 0)
+    plan_dirty = true;
+#else
+    dist_cached = false;
+#endif
     return p;
 }
 
-/* Độ dài đường ngắn nhất xuất phát -> tâm (số ô). optimistic = false: chỉ qua cạnh đã biết mở */
+/* Độ dài đường ngắn nhất xuất phát -> tâm (chi phí / số ô). optimistic = false: chỉ qua cạnh đã biết mở */
 static uint16_t Plan_PathLength(bool optimistic)
 {
     Flood_Fill(MAZE_PHASE_SEARCH_GOAL, optimistic);
+#if (MAZE_WEIGHTED_PATH != 0)
+    return w_cost[0][0][DIR_N];
+#else
     return maze_dist[0][0];
+#endif
 }
 
 /* =====================================================================================================
@@ -587,7 +940,23 @@ static void Straight_SetSlow(uint8_t k, uint8_t want)
         const uint8_t y = Cell_StepY(st_y0, st_h, j);
         if (j == want)
         {
-            const uint8_t td = Plan_CornerTurnDir(x, y, st_h, maze_phase, opt);
+            uint8_t td;
+#if (MAZE_WEIGHTED_PATH != 0)
+            if ((st_end_dir == Dir_Left(st_h)) || (st_end_dir == Dir_Right(st_h)))
+            {
+                td = st_end_dir;
+            }
+            else if (st_end_dir == DIR_NONE)
+            {
+                td = Plan_CornerTurnDir(x, y, st_h, maze_phase, opt);
+            }
+            else
+            {
+                td = DIR_NONE;
+            }
+#else
+            td = Plan_CornerTurnDir(x, y, st_h, maze_phase, opt);
+#endif
             found = (td != DIR_NONE);
             if (found && Turn_Wide(j, td))
             {
@@ -647,6 +1016,9 @@ static void Straight_Start(uint8_t n)
     st_h = rob_h;
     st_cells = n;
     st_sensed = 0U;
+#if (MAZE_WEIGHTED_PATH != 0)
+    st_end_dir = w_end_dir[st_x0][st_y0][st_h];
+#endif
     st_curving = false;
     wide_block_k = -1;
     st_speed = Phase_Speed(maze_phase);
@@ -712,7 +1084,87 @@ static void Straight_Replan(uint8_t k)
     const uint8_t y = Cell_StepY(st_y0, st_h, k);
     const bool    opt = Phase_Optimistic(maze_phase);
     uint8_t       want = k;
+#if (MAZE_WEIGHTED_PATH != 0)
+    const bool    had_dirty = plan_dirty;
     Flood_Fill(maze_phase, opt);
+    if (Align_Due() && Map_IsKnown(x, y, st_h) && Map_HasWall(x, y, st_h))
+    {
+        /* Đủ số lần rẽ, ô k có tường trước: dừng ở tâm ô k (không cua) để lùi ép tường căn lại (Decide) */
+    }
+    else if ((!had_dirty) && (k < st_cells))
+    {
+        /* Không có tường mới giữa đoạn thẳng hàm lõm: giữ nguyên want = st_cells */
+        want = st_cells;
+        if (want == (uint8_t)(k + 1U))
+        {
+            const uint8_t d2 = ((st_end_dir == Dir_Left(st_h)) || (st_end_dir == Dir_Right(st_h)))
+                               ? st_end_dir : DIR_NONE;
+            if (Turn_Wide(want, d2) && Straight_ChainTurn(want, d2, true))
+            {
+                st_cells = want;
+                return;
+            }
+        }
+    }
+    else if ((!had_dirty) && (k == st_cells))
+    {
+        if (!Cell_IsTarget(x, y, maze_phase))
+        {
+            const uint8_t d = (st_end_dir != DIR_NONE) ? st_end_dir : Plan_BestDir(x, y, st_h, opt);
+            if ((d == Dir_Left(st_h)) || (d == Dir_Right(st_h)))
+            {
+                if (Straight_ChainTurn(k, d, false))
+                {
+                    return;
+                }
+            }
+            else if (d == st_h)
+            {
+                want = (uint8_t)(k + Plan_StraightCells(x, y, st_h, maze_phase, opt));
+                st_end_dir = w_end_dir[x][y][st_h];
+            }
+            else
+            {
+                /* Quay đầu / hết đường: dừng ở tâm ô k */
+            }
+        }
+    }
+    else if (!Cell_IsTarget(x, y, maze_phase))
+    {
+        const uint8_t d = Plan_BestDir(x, y, st_h, opt);
+        if (d == st_h)
+        {
+            want = (uint8_t)(k + Plan_StraightCells(x, y, st_h, maze_phase, opt));
+            st_end_dir = w_end_dir[x][y][st_h];
+            if (want == (uint8_t)(k + 1U))
+            {
+                const uint8_t d2 = ((st_end_dir == Dir_Left(st_h)) || (st_end_dir == Dir_Right(st_h)))
+                                   ? st_end_dir : DIR_NONE;
+                if (Turn_Wide(want, d2) && Straight_ChainTurn(want, d2, true))
+                {
+                    st_cells = want;
+                    return;
+                }
+            }
+        }
+        else if ((d == Dir_Left(st_h)) || (d == Dir_Right(st_h)))
+        {
+            if (Straight_ChainTurn(k, d, false))
+            {
+                return;
+            }
+        }
+        else
+        {
+            /* Quay đầu / hết đường: dừng ở tâm ô k */
+        }
+    }
+    else
+    {
+        /* Ô k là đích: dừng ở tâm ô k */
+    }
+#else
+    Plan_EnsureDist(maze_phase, opt);
     if (Align_Due() && Map_IsKnown(x, y, st_h) && Map_HasWall(x, y, st_h))
     {
         /* Đủ số lần rẽ, ô k có tường trước: dừng ở tâm ô k (không cua) để lùi ép tường căn lại (Decide) */
@@ -749,6 +1201,11 @@ static void Straight_Replan(uint8_t k)
             /* Quay đầu / hết đường: dừng ở tâm ô k */
         }
     }
+    else
+    {
+        /* Ô k là đích: dừng ở tâm ô k */
+    }
+#endif
     if (want > st_cells)      { maze_stats.extends++; }
     else if (want < st_cells) { maze_stats.shortens++; }
     else                      { /* Giữ đích */ }
@@ -792,7 +1249,10 @@ static void Straight_FromCorner(bool send)
     {
         maze_stats.run_cells = (uint16_t)(maze_stats.run_cells + ch_k);
     }
-    Map_SetEdge(cx, cy, ch_h, false, false);        /* Vừa đi qua: cạnh phía rẽ của ô góc mở */
+    if (!Phase_ReadOnlyMap(maze_phase))
+    {
+        Map_SetEdge(cx, cy, ch_h, false, false);        /* Vừa đi qua: cạnh phía rẽ của ô góc mở */
+    }
     st_x0 = cx;
     st_y0 = cy;
     st_h = ch_h;
@@ -804,7 +1264,10 @@ static void Straight_FromCorner(bool send)
     st_sensed = 0U;
     st_curving = false;
     maze_stats.straights++;
-    Flood_Fill(maze_phase, Phase_Optimistic(maze_phase));
+    Plan_EnsureDist(maze_phase, Phase_Optimistic(maze_phase));
+#if (MAZE_WEIGHTED_PATH != 0)
+    st_end_dir = w_end_dir[st_x0][st_y0][st_h];
+#endif
     Straight_SetSlow(0U, st_cells);
     if (send)
     {
@@ -829,9 +1292,12 @@ static void Curve_SetPosition(float traveled)
     st_curving = false;
 }
 
-/* Đoạn thẳng (có thể kèm cua nối) đã kết thúc, xe đứng yên: cập nhật ô hiện tại theo kết quả */
-static void Straight_Done(uint8_t res)
+/* Đoạn thẳng (có thể kèm cua nối) đã kết thúc, xe đứng yên: cập nhật ô hiện tại theo kết quả.
+ * Trả false khi MODE 2 (bản đồ chỉ đọc) gặp tường trước bất ngờ không có trong bản đồ -> dừng báo lỗi (tránh lặp vô tận
+ * DECIDE -> CRUISE -> E:FWALL -> BRAKE -> DECIDE, 08/12/2026) */
+static bool Straight_Done(uint8_t res)
 {
+    bool ok = true;
     if (st_curving && (HW_CurveExits() == ch_exits))
     {
         /* Dừng lúc đang cua (chưa ra được đoạn sau cua) */
@@ -842,7 +1308,10 @@ static void Straight_Done(uint8_t res)
             st_cells = ch_k;
             st_curving = false;
             Straight_SetPosition((float)ch_k * MAZE_CELL_MM);
-            Map_SetEdge(rob_x, rob_y, ch_h, true, false);
+            if (!Phase_ReadOnlyMap(maze_phase))
+            {
+                Map_SetEdge(rob_x, rob_y, ch_h, true, false);
+            }
         }
         else
         {
@@ -850,7 +1319,18 @@ static void Straight_Done(uint8_t res)
             if (res == MRES_FRONT_WALL)
             {
                 maze_stats.wall_stops++;
-                Map_SetEdge(rob_x, rob_y, rob_h, true, true);
+                if (!Phase_ReadOnlyMap(maze_phase))
+                {
+                    Map_SetEdge(rob_x, rob_y, rob_h, true, true);
+                }
+                else if ((!Cell_IsTarget(rob_x, rob_y, maze_phase)) && (!Map_HasWall(rob_x, rob_y, rob_h)))
+                {
+                    ok = false;
+                }
+                else
+                {
+                    /* Ô đích hoặc tường đã biết trong bản đồ: Decide xử lý bình thường */
+                }
             }
         }
     }
@@ -863,12 +1343,24 @@ static void Straight_Done(uint8_t res)
         Straight_SetPosition(HW_Traveled());
         if (res == MRES_FRONT_WALL)
         {
-            /* IR trước dừng xe sớm: có tường mà từ xa không thấy -> ghi chắc chắn */
+            /* IR trước dừng xe sớm: có tường mà từ xa không thấy -> chỉ ghi khi đang dò (MODE 1 / 3) */
             maze_stats.wall_stops++;
-            Map_SetEdge(rob_x, rob_y, rob_h, true, true);
+            if (!Phase_ReadOnlyMap(maze_phase))
+            {
+                Map_SetEdge(rob_x, rob_y, rob_h, true, true);
+            }
+            else if ((!Cell_IsTarget(rob_x, rob_y, maze_phase)) && (!Map_HasWall(rob_x, rob_y, rob_h)))
+            {
+                ok = false;
+            }
+            else
+            {
+                /* Ô đích hoặc tường đã biết trong bản đồ: Decide xử lý bình thường */
+            }
         }
     }
     st_curving = false;
+    return ok;
 }
 
 /* Quay tại chỗ deg (dương = trái), xong thì hướng = new_h */
@@ -962,11 +1454,15 @@ static void Decide(void)
 {
     bool    opt;
     uint8_t d;
-    /* 1. Đứng yên ở tâm ô -> đọc cảm biến cập nhật bản đồ */
-    Map_SetEdge(rob_x, rob_y, rob_h, HW_FrontIR() > MAZE_FRONT_NEAR_IR, true);
-    Map_SetEdge(rob_x, rob_y, Dir_Left(rob_h), HW_LeftWall(), false);
-    Map_SetEdge(rob_x, rob_y, Dir_Right(rob_h), HW_RightWall(), false);
-    Rec_Cell(rob_x, rob_y);
+    /* 1. Đứng yên ở tâm ô -> chỉ đọc cảm biến cập nhật bản đồ khi đang dò (MODE 1 / MODE 3).
+     *    MODE 2 (SPEED_RUN / RETURN) bản đồ cố định: không ghi thêm tường mới, không sửa map, không ghi rec_cells */
+    if (!Phase_ReadOnlyMap(maze_phase))
+    {
+        Map_SetEdge(rob_x, rob_y, rob_h, HW_FrontIR() > MAZE_FRONT_NEAR_IR, true);
+        Map_SetEdge(rob_x, rob_y, Dir_Left(rob_h), HW_LeftWall(), false);
+        Map_SetEdge(rob_x, rob_y, Dir_Right(rob_h), HW_RightWall(), false);
+        Rec_Cell(rob_x, rob_y);
+    }
     /* 2. Tới ô đích của giai đoạn -> sang giai đoạn sau */
     if (Cell_IsTarget(rob_x, rob_y, maze_phase))
     {
@@ -1004,11 +1500,12 @@ static void Decide(void)
     }
     else
     {
-        /* 3b. Flood fill, chọn hướng */
+        /* 3b. Flood fill (MODE 2 dùng lại bảng đã tính sẵn cho cả pha), chọn hướng */
         opt = Phase_Optimistic(maze_phase);
-        Flood_Fill(maze_phase, opt);
+        Plan_EnsureDist(maze_phase, opt);
         d = Plan_BestDir(rob_x, rob_y, rob_h, opt);
-        if ((d == DIR_NONE) && (g_robot.run_mode == (uint8_t)MODE_1) && (g_robot.recover_count < MAZE_RECOVER_MAX))
+        if ((d == DIR_NONE) && (!Phase_ReadOnlyMap(maze_phase)) && (g_robot.run_mode == (uint8_t)MODE_1) &&
+            (g_robot.recover_count < MAZE_RECOVER_MAX))
         {
             /* MODE 1 không còn đường: xóa tường 5 ô ghi gần nhất, đọc lại quanh xe, tính lại (solving_maze.h) */
             char     line[128];
@@ -1057,6 +1554,16 @@ void Maze_OnEnterDecide(uint8_t res)
     Motion_SetProfile((maze_phase == MAZE_PHASE_SPEED_RUN) ? MPROF_RUN : MPROF_SEARCH);
     if (res == MRES_RECOVER)
     {
+        /* Tách riêng biệt MODE 1 và MODE 2: chỉ MODE 1 mới tự xóa 5 ô ghi gần nhất và dò tiếp.
+         * MODE 2 bản đồ cố định: không bao giờ xóa map, gặp lỗi thì dừng và báo lỗi luôn */
+        if (Phase_ReadOnlyMap(maze_phase) || (g_robot.run_mode != (uint8_t)MODE_1))
+        {
+            act = ACT_STOP;
+            st_curving = false;
+            maze_report = MAZE_STATE_ERROR;
+            Robot_RequestError(ERR_MOTION_ABORT);
+            return;
+        }
         /* MODE 1 lỗi chuyển động (bộ phân xử đã gỡ, xe đã đứng): chốt ô theo quãng đã đi, xóa tường 5 ô ghi gần nhất,
          * quay về đúng hướng lưới nếu lệch, rồi quyết định lại */
         char     line[128];
@@ -1101,7 +1608,15 @@ void Maze_OnEnterDecide(uint8_t res)
     switch (act)
     {
     case ACT_STRAIGHT:
-        Straight_Done(res);
+        if (!Straight_Done(res))
+        {
+            /* MODE 2 gặp tường trước bất ngờ không có trên bản đồ cố định: dừng báo lỗi ngay thay vì lặp lại lệnh đi thẳng */
+            HW_Print("LOI MODE 2: gap tuong truoc bat ngo (khong co trong ban do)\r\n");
+            act = ACT_STOP;
+            maze_report = MAZE_STATE_ERROR;
+            Robot_RequestError(ERR_MOTION_ABORT);
+            return;
+        }
         break;
     case ACT_PIVOT:
         rob_h = pv_new_h;
@@ -1178,12 +1693,17 @@ void Maze_SenseWalls_OnStraight(void)
         }
     }
     traveled = HW_Traveled();
-    /* 1. Có thể vượt nhiều điểm đọc 1 lúc nếu vòng lặp bị chậm (vd in UART): đọc lần lượt */
+    /* 1. Có thể vượt nhiều điểm đọc 1 lúc nếu vòng lặp bị chậm (vd in UART): xử lý lần lượt.
+     *    MODE 2 (SPEED_RUN / RETURN): bản đồ cố định, KHÔNG gọi Straight_SenseCell để ghi tường mới;
+     *    chỉ gọi Straight_Replan (dùng maze_dist đã tính sẵn) để nối cua đúng thời điểm */
     while ((!st_curving) && (st_sensed < st_cells) &&
            (traveled >= ((((float)st_sensed + 1.0f) * MAZE_CELL_MM) - MAZE_SENSE_BEFORE_MM)))
     {
         st_sensed++;
-        Straight_SenseCell(st_sensed);
+        if (!Phase_ReadOnlyMap(maze_phase))
+        {
+            Straight_SenseCell(st_sensed);
+        }
         Straight_Replan(st_sensed);
     }
 }
@@ -1272,6 +1792,7 @@ bool Maze_StartSpeedRun(void)
         maze_phase = MAZE_PHASE_SPEED_RUN;
         maze_stats.run_cells = 0U;
         Maze_ResetRun();
+        Flood_Fill(MAZE_PHASE_SPEED_RUN, false);    /* Tính 1 lần duy nhất cho cả pha chạy nhanh */
     }
     return ok;
 }
@@ -1281,6 +1802,7 @@ void Maze_StartReturn(void)
     maze_phase = MAZE_PHASE_RETURN;
     act = ACT_NONE;
     pending_uturn = true;               /* Lần quyết định tới: quay 180 độ trước, rồi đường ngắn nhất về (0,0) */
+    Flood_Fill(MAZE_PHASE_RETURN, false);           /* Tính 1 lần duy nhất cho cả pha quay về */
 }
 
 void Maze_StartContinue(uint8_t x, uint8_t y, uint8_t h)
@@ -1363,6 +1885,11 @@ bool Maze_ImportMap(const uint8_t in[MAZE_CELLS])
                 maze_map[x][y] = in[((uint16_t)x * MAZE_SIZE) + y];
             }
         }
+#if (MAZE_WEIGHTED_PATH != 0)
+        plan_dirty = true;
+#else
+        dist_cached = false;
+#endif
     }
     return ok;
 }
