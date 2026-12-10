@@ -30,16 +30,15 @@ MEMORY
 - Code hiện tại không có chức năng xóa bản đồ từ giao diện: `Flash_EraseMap()` có nhưng không được gọi ở đâu. Muốn "xóa",
   chọn MODE 3 (ghi một bản đồ trống đè lên) hoặc xóa toàn chip.
 
-## 2. Bản ghi `FlashMapData` (280 byte)
+## 2. Bản ghi `FlashMapData` v2 (288 byte)
 
-Khai báo trong [flash_storage.h](../Core/Inc/flash_storage.h). Kích thước là bội số của 4 (ghi theo word), được kiểm tra
-lúc biên dịch bằng `_Static_assert`.
+Khai báo trong [flash_storage.h](../Core/Inc/flash_storage.h) (từ 01/12/2026 nâng lên `FLASH_MAP_VERSION = 2` để lưu kèm mốc LED giữa ô đo lúc khởi động MODE 3). Kích thước là bội số của 4 (ghi theo word 32-bit), được kiểm tra lúc biên dịch bằng `_Static_assert`.
 
 | Offset | Trường | Kiểu | Ý nghĩa |
 | :---: | :--- | :--- | :--- |
 | 0 | `magic_word` | `uint32_t` | `FLASH_MAP_MAGIC` = 0xA5A5B6B6 (Flash trống đọc ra 0xFFFFFFFF) |
-| 4 | `version` | `uint16_t` | `FLASH_MAP_VERSION` = 1; đổi cấu trúc thì tăng để bản cũ bị bỏ qua |
-| 6 | `record_size` | `uint16_t` | `sizeof(FlashMapData)` = 280 |
+| 4 | `version` | `uint16_t` | `FLASH_MAP_VERSION` = **2** (vẫn đọc tương thích ngược bản v1 280 byte `FLASH_MAP_V1_BYTES`) |
+| 6 | `record_size` | `uint16_t` | `sizeof(FlashMapData)` = **288** |
 | 8 | `sequence` | `uint32_t` | Số thứ tự lần lưu, bản hợp lệ cuối cùng + 1 (bắt đầu từ 1) |
 | 12 | `maze_map[256]` | `uint8_t[]` | Bản đồ, byte của ô (x, y) ở chỉ số x × 16 + y; bit 0..3 tường N E S W, bit 4..7 đã biết N E S W |
 | 268 | `last_x` | `uint8_t` | Ô của xe lúc lưu (`Maze_GetPose`) |
@@ -48,17 +47,21 @@ lúc biên dịch bằng `_Static_assert`.
 | 271 | `phase` | `uint8_t` | `MazePhase`: 0 `SEARCH_GOAL`, 1 `SEARCH_START`, 2 `SPEED_RUN`, 3 `DONE`, 4 `RETURN` |
 | 272 | `rounds` | `uint8_t` | Số vòng khám phá đã xong (`MazeStats.rounds`) |
 | 273 | `reason` | `uint8_t` | 0 `FLASH_SAVE_NEW`, 1 `GOAL`, 2 `EXPLORED`, 3 `LIFTED`, 4 `ERROR` |
-| 274 | `flags` | `uint8_t` | bit 0 `FLASH_MAP_HAS_PATH`: có đường tới đích chỉ qua cạnh đã biết; bit 1 `FLASH_MAP_EXPLORED`: đường đó đã chắc chắn ngắn nhất |
+| 274 | `flags` | `uint8_t` | bit 0 `FLASH_MAP_HAS_PATH`; bit 1 `FLASH_MAP_EXPLORED`; bit 2 `FLASH_MAP_LEDCAL` (`0x04`, mốc LED hợp lệ) |
 | 275 | `reserved` | `uint8_t` | `MM_Save_Map` ghi 0 |
-| 276 | `checksum` | `uint32_t` | CRC-32 của 276 byte phía trước |
+| 276 | `led_ctr_l_x10` | `int16_t` | Mép thân trái – vách khi xe ở giữa ô (mm × 10, chỉ MODE 3 đo) |
+| 278 | `led_ctr_r_x10` | `int16_t` | Mép thân phải – vách khi xe ở giữa ô (mm × 10) |
+| 280 | `led_raw_l` | `uint16_t` | IR trái thô trung bình lúc đo mốc (đối chiếu `print_LED`) |
+| 282 | `led_raw_r` | `uint16_t` | IR phải thô trung bình lúc đo mốc |
+| 284 | `checksum` | `uint32_t` | CRC-32 của 284 byte phía trước |
 
 CRC-32 (`Crc32`): đa thức đảo 0xEDB88320, giá trị đầu 0xFFFFFFFF, đảo bit kết quả, tính từng bit (không dùng bảng tra).
-Bản ghi hợp lệ (`Rec_Valid`) khi đúng magic, version, `record_size` và CRC.
+Bản ghi hợp lệ (`Rec_Valid`) khi đúng magic, version (1 hoặc 2), `record_size` tương ứng và CRC. Lần ghi đầu tiên lên sector còn dữ liệu v1 sẽ tự xóa sector để chuyển sạch sang định dạng v2.
 
 ## 3. Ghi nối tiếp nhiều ô (wear leveling)
 
-Sector 7 được chia thành `SLOT_COUNT` = 131072 / 280 = **468 ô** liên tiếp (dư 32 byte cuối sector không dùng). Ô i bắt
-đầu tại 0x08060000 + i × 280: ô 0 = 0x08060000, ô 1 = 0x08060118, ô 2 = 0x08060230, …, ô 467 = 0x0807FEC8.
+Sector 7 được chia thành `SLOT_COUNT` = 131072 / 288 = **455 ô** liên tiếp (dư 32 byte cuối sector không dùng). Ô i bắt
+đầu tại 0x08060000 + i × 288: ô 0 = 0x08060000, ô 1 = 0x08060120, ô 2 = 0x08060240, …, ô 454 = 0x0807FEC0.
 
 ```text
 0x08060000 0x08060118 0x08060230              0x0807FEC8
@@ -69,28 +72,28 @@ Sector 7 được chia thành `SLOT_COUNT` = 131072 / 280 = **468 ô** liên ti�
 ```
 
 ### 3.1 `Scan(latest, seq, next_free)`
-1. Từ ô 0 đi tới ô đầu tiên có **word đầu** = 0xFFFFFFFF → `next_free` (468 nếu không còn). Vì bản ghi được ghi từ word
+1. Từ ô 0 đi tới ô đầu tiên có **word đầu** = 0xFFFFFFFF → `next_free` (455 nếu không còn). Vì bản ghi được ghi từ word
    đầu, mọi ô sau ô này đều trống.
 2. Từ `next_free − 1` dò ngược, chép ô vào RAM, ô hợp lệ đầu tiên gặp được là bản mới nhất → `latest`, `seq`. Thường chỉ
    phải kiểm tra CRC 1 ô. Không có ô hợp lệ → `latest` = `NO_SLOT`, `seq` = 0.
 
 ### 3.2 `Flash_SaveMap(rec)`
 1. `Scan`.
-2. Điền `magic_word`, `version`, `record_size`, `sequence = seq + 1`, `checksum`.
-3. Ô "trống theo word đầu" mà còn rác ở word sau → bỏ qua, sang ô kế (`Slot_Blank` kiểm tra đủ 70 word).
+2. Điền `magic_word`, `version = 2`, `record_size = 288`, `sequence = seq + 1`, `checksum`.
+3. Ô "trống theo word đầu" mà còn rác ở word sau → bỏ qua, sang ô kế (`Slot_Blank` kiểm tra đủ 72 word).
 4. `HAL_FLASH_Unlock()`, xóa cờ lỗi Flash.
-5. Hết ô (`slot` ≥ 468) hoặc `FLASH_ERASE_EVERY_SAVE` = 1 (hiện 0) → `Erase_Sector()` (`HAL_FLASHEx_Erase`, sector 7,
+5. Hết ô (`slot` ≥ 455) hoặc phát hiện sector còn bản ghi v1 cũ hoặc `FLASH_ERASE_EVERY_SAVE` = 1 (hiện 0) → `Erase_Sector()` (`HAL_FLASHEx_Erase`, sector 7,
    `FLASH_VOLTAGE_RANGE_3`), ô = 0. Lỗi xóa → `FLASH_ERR_ERASE`.
-6. Ghi 70 word bằng `HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, …)`; lỗi → `FLASH_ERR_PROGRAM`.
+6. Ghi 72 word bằng `HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, …)`; lỗi → `FLASH_ERR_PROGRAM`.
 7. `HAL_FLASH_Lock()`, `Flash_FlushDataCache()` (tắt, reset, bật lại ART data cache nếu `DCEN` đang bật) để lần đọc sau
    thấy dữ liệu mới.
-8. So sánh 280 byte trong Flash với `rec` → khác thì `FLASH_ERR_VERIFY`, giống thì `FLASH_OK`.
+8. So sánh 288 byte trong Flash với `rec` → khác thì `FLASH_ERR_VERIFY`, giống thì `FLASH_OK`.
 
 ### 3.3 `Flash_LoadMap(out)`
-`Scan`; không có bản hợp lệ → `FLASH_EMPTY`; có → chép 280 byte của ô `latest` vào `out`, `FLASH_OK`.
+`Scan`; không có bản hợp lệ → `FLASH_EMPTY`; có → chép 288 byte của ô `latest` vào `out` (hoặc đọc tương thích ngược bản ghi v1 280 byte rồi để cờ `FLASH_MAP_LEDCAL = 0`), `FLASH_OK`.
 
 ### 3.4 Độ bền
-- Một sector chỉ bị xóa khi đã ghi hết 468 ô, tức khoảng 468 lần lưu mới xóa 1 lần. Comment trong `flash_storage.h` ghi
+- Một sector chỉ bị xóa khi đã ghi hết 455 ô, tức khoảng 455 lần lưu mới xóa 1 lần. Comment trong `flash_storage.h` ghi
   Flash chịu khoảng 10 000 lần xóa mỗi sector (số này lấy từ comment, chưa đối chiếu datasheet trong repo).
 - Ghi 1 bản ghi mất vài ms; xóa sector mất khoảng 1–2 s (theo comment trong code).
 

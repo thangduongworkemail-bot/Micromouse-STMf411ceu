@@ -77,7 +77,7 @@ stateDiagram-v2
     ST_PREP_WAIT_SAFE --> ST_ERR_LOG_SAVE : quá 20 s (ERR_PREP_TIMEOUT)
     ST_PREP_ZERO_GYRO --> ST_RUN_DECIDE : EVT_GYRO_ZERO_DONE
 
-    ST_RUN_DECIDE --> ST_STRAIGHT_CRUISE : CMD_REQ_STRAIGHT
+    ST_RUN_DECIDE --> ST_STRAIGHT_CRUISE : CMD_REQ_STRAIGHT / CMD_REQ_RUN_QUEUE
     ST_RUN_DECIDE --> ST_CURVE_ENTRY : CMD_REQ_CURVE (FEAT_SMOOTH_CURVE)
     ST_RUN_DECIDE --> ST_PIVOT_TURN_90 : CMD_REQ_PIVOT_90
     ST_RUN_DECIDE --> ST_PIVOT_UTURN_180 : CMD_REQ_PIVOT_180
@@ -88,8 +88,9 @@ stateDiagram-v2
     ST_RUN_DECIDE --> ST_RUN_FINISH : CMD_REQ_FINISH
 
     ST_STRAIGHT_CRUISE --> ST_CURVE_ENTRY : CMD_REQ_CURVE (CHAIN_ACCEPTED)
+    ST_STRAIGHT_CRUISE --> ST_CURVE_ARC : EVT_PHASE_DONE (run_queue: Arbiter_DispatchQueueSeg)
     ST_CURVE_ENTRY --> ST_CURVE_ARC : EVT_PHASE_DONE
-    ST_CURVE_ARC --> ST_STRAIGHT_CRUISE : EVT_PHASE_DONE (nối cua: Motion_LoadChainExit)
+    ST_CURVE_ARC --> ST_STRAIGHT_CRUISE : EVT_PHASE_DONE (nối cua / run_queue: DispatchQueueSeg)
     ST_CURVE_ARC --> ST_CURVE_EXIT : EVT_PHASE_DONE (cua đơn)
     ST_STRAIGHT_CRUISE --> ST_STRAIGHT_BRAKE : EVT_PHASE_DONE / EVT_FRONT_WALL_STOP
     ST_CURVE_ENTRY --> ST_STRAIGHT_BRAKE : EVT_CURVE_BLOCKED / EVT_FRONT_WALL_STOP
@@ -129,7 +130,7 @@ Quy trình tầng Vỏ cha (kiểm tra trước khi vào switch lá ở `Robot_D
 | `ST_UI_VALIDATE` | `MM_Mode_Validate(ui_count)` kiểm tra phần cứng + Flash; hợp lệ thì đặt `run_mode`, MODE 3 kêu dài `MM_Beep_Confirm()`, chờ còi im → | `ST_PREP_WAIT_SAFE` / `ST_ERR_LOG_SAVE` |
 | `ST_PREP_WAIT_SAFE` / `ZERO_GYRO` | Chờ bỏ tay (`MM_HandOnLeftEye() == 0`), hết `FAULT_LIFTED | FAULT_IMU_UNCALIB`, xe đứng yên liên tục 500 ms (`HSM_PREP_SAFE_TICKS`), báo `"CHO CHAY"` mỗi 3 s (`START_WAIT_REPORT_MS`); đạt → `Gyro_Zero_ISR_Begin` → xong thì `Motion_SetOriginISR()` | `ST_RUN_DECIDE` (`MRES_NONE`) |
 | `ST_RUN_DECIDE` | Lượt mới: gọi `MM_Mode_Start(run_mode)`; sau tạm dừng: `Maze_OnResume()`; sau đó `Maze_OnEnterDecide(last_motion_result)` tính flood fill & gửi `CMD_REQ_*` | Các nhóm chuyển động / `CHECKPOINT` / `GOAL_BEEP` / `FINISH` |
-| `ST_STRAIGHT_*` / `ST_CURVE_*` | Ngắt chạy `Motion_PID_Step_2ms` (kèm `Wall_FrameSlew`, `PostEdge_Update`, `Wall_CenterOffset` có vùng chết); luồng chính gọi `Maze_SenseWalls_OnStraight()` đọc tường tại `105,0 mm` (bỏ qua đọc ở MODE 2), kéo dài/rút ngắn hoặc nối cua `CMD_REQ_CURVE` (`Motion_ChainCurve` → `Motion_LoadChainExit`) | `ST_CURVE_*` / `ST_STRAIGHT_BRAKE` / `ST_RUN_DECIDE` |
+| `ST_STRAIGHT_*` / `ST_CURVE_*` | Ngắt chạy `Motion_PID_Step_2ms` (kèm `Wall_FrameSlew`, `PostEdge_Update` có pha tâm ô, `Wall_CenterOffset` có vùng chết; riêng đoạn chéo `is_diag=1` dùng `straight_diag_lat_mm` + `Diag_PillarAvoid` + `DiagPost_Update`). Khi `rq_active=1` (MODE 2 `run_queue[]`), `Arbiter_DispatchQueueSeg()` tự chuyển `ST_STRAIGHT_CRUISE ↔ ST_CURVE_ARC` ngay trong ngắt TIM9 (0 ms trễ); khi `rq_active=0`, luồng chính gọi `Maze_SenseWalls_OnStraight()` | `ST_CURVE_*` / `ST_STRAIGHT_BRAKE` / `ST_RUN_DECIDE` |
 | `ST_PIVOT_*` / `ST_ALIGN_*` | Quay tại chỗ 90°/180°, căn tường trước (`Motion_LoadAlignFront`), hoặc áp lưng tường sau (`BACK_PUSH` → `BACK_ZERO` → `BACK_FWD`), timeout nhóm `ALIGN` = 6 s | `ST_RUN_DECIDE` |
 | `ST_RUN_CHECKPOINT` / `GOAL_BEEP` / `FINISH` | `CHECKPOINT` lưu Flash `FLASH_SAVE_GOAL`; `GOAL_BEEP` kêu `MM_Beep_Goal()` rồi `Maze_StartReturn()`; `FINISH` lưu `EXPLORED` (MODE 1/3), gửi map → | `ST_RUN_DECIDE` / `ST_IDLE_READY` |
 | `ST_PAUSE_*` | `Maze_OnPauseRecordPose`, in tọa độ + số liệu va chạm, lưu Flash `FLASH_SAVE_LIFTED`, chờ đặt phẳng & đứng yên 3 s (`MM_Still_Holding_ISR`), `Motion_SetOriginISR()` | `ST_RUN_DECIDE` |

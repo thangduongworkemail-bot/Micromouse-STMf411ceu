@@ -120,6 +120,39 @@
 #ifndef MAZE_WIDE_TURN
 #define MAZE_WIDE_TURN            1
 #endif
+/* CHẠY CHÉO 45 ĐỘ & HÀNG ĐỢI 7 CUNG CUA C^2 Ở MODE 2 (09/12/2026):
+ *   MAZE_DIAG_SPEEDRUN = 1 : biên dịch đường chạy nhanh tới đích thành hàng đợi run_queue[] nối trực tiếp trong ngắt TIM9
+ *   MAZE_EDGE_DIJKSTRA = 1 : tìm đường tối ưu thời gian trên đồ thị cạnh (Edge-Graph Dijkstra, tự chọn cầu thang chéo);
+ *                        0 : dùng trình biên dịch trượt cửa sổ Path_CompileDiagonal trên đường 4 hướng để đối chiếu A/B */
+#ifndef MAZE_DIAG_SPEEDRUN
+#define MAZE_DIAG_SPEEDRUN        1
+#endif
+#ifndef MAZE_EDGE_DIJKSTRA
+#define MAZE_EDGE_DIJKSTRA        1
+#endif
+#define RUN_QUEUE_MAX             128U
+
+typedef enum
+{
+    RSEG_STRAIGHT = 0U,   /* Đoạn thẳng vuông góc (is_diag = 0) hoặc chéo 45 độ (is_diag = 1) */
+    RSEG_ARC      = 1U    /* Pha cung cong thuần CV_ARC theo CurveType_t (pid.h) */
+} RunSegKind_t;
+
+typedef struct
+{
+    uint8_t kind;              /* RunSegKind_t */
+    uint8_t curve_type;        /* CurveType_t (khi kind == RSEG_ARC) */
+    int8_t  turn_dir;          /* +1: rẽ trái, -1: rẽ phải (quy ước góc nội bộ pid.c) */
+    uint8_t is_diag;           /* 1: chạy thẳng chéo 45 độ, 0: chạy thẳng vuông góc */
+    uint8_t stop_end;          /* 1: đoạn cuối vào tâm ô đích -> hãm về 0 qua ST_STRAIGHT_BRAKE */
+    uint8_t cell_x;            /* Ô đại diện của phần tử (phục vụ chốt vị trí khi bị nhấc giữa chừng) */
+    uint8_t cell_y;
+    uint8_t heading_cardinal;  /* Hướng lưới gần nhất 0..3 */
+    float   dist_mm;           /* RSEG_STRAIGHT: tổng quãng thẳng (đã cộng post_mm cung trước + pre_mm cung sau) */
+    float   edge_off_mm;       /* RSEG_STRAIGHT chéo: khoảng cách từ đầu đoạn tới trung điểm cạnh đầu tiên (= post_mm) */
+    float   v_max_mms;         /* RSEG_STRAIGHT: trần vận tốc; RSEG_ARC: vận tốc tâm hằng trong cung */
+    float   v_end_mms;         /* RSEG_STRAIGHT: vận tốc đích ở cuối đoạn (từ Backward Speed Pass) */
+} RunSeg_t;
 #ifndef MAZE_WEIGHTED_PATH
 #define MAZE_WEIGHTED_PATH        1
 #endif
@@ -237,5 +270,7 @@ void      Maze_PrintMap(void);         /* In bản đồ + vị trí qua UART (c
  *                                              bit 4..7 cạnh N E S W đã biết)
  *   #MAZE_END <tổng các byte ô, mod 65536>    (kiểm tra mất ký tự qua Bluetooth) */
 void      Maze_SendMap(void);
+uint16_t  Maze_GetRunQueueLen(void);
+const RunSeg_t *Maze_GetRunSeg(uint16_t idx);
 
 #endif /* SOLVING_MAZE_H */

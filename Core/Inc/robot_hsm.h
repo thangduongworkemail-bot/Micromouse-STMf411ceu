@@ -151,6 +151,7 @@ enum {
 #define CMD_MAIN_STEP_DONE       (1UL << 11)  /* Main xong việc của trạng thái chờ main (lưu Flash, còi, in...) */
 #define CMD_REQ_IDLE             (1UL << 12)
 #define CMD_REQ_ERROR            (1UL << 13)  /* Kèm err_code (Robot_RequestError) */
+#define CMD_REQ_RUN_QUEUE        (1UL << 14)  /* MODE 2: chạy chuỗi quỹ đạo chéo & cua C^2 đã biên dịch sẵn trong run_queue[] */
 
 /* ===== KẾT QUẢ CHUYỂN ĐỘNG GẦN NHẤT (last_motion_result, main đọc ở ST_RUN_DECIDE) ===== */
 #define MRES_NONE                0U           /* Bắt đầu lượt / chạy tiếp sau tạm dừng */
@@ -217,6 +218,8 @@ typedef struct {
     uint8_t chain_straight;    /* 1: sau cua nối thẳng luôn (cua nối từ đoạn thẳng đang chạy) */
     uint8_t wide_arc;          /* Cua nối: 1 = cung rộng (chỉ chạy nhanh, pid.h CURVE_WIDE_LEN_MM). Không nhận thì đoạn thẳng
                                   chạy tiếp như cũ (bộ giải thử cung thường ở điểm đọc ô góc) */
+    uint8_t curve_type;        /* CurveType_t (CURVE_SS90..CURVE_SS90_WIDE, pid.h) */
+    uint8_t is_diag;           /* 1: đoạn thẳng chéo 45 độ, 0: đoạn thẳng vuông góc */
 } MotionGoal_t;
 
 typedef struct {
@@ -250,6 +253,9 @@ typedef struct {
     volatile uint8_t      recover_count;       /* Số lần đã gỡ lỗi trong lượt này (MODE 1, MAZE_RECOVER_MAX). Bộ phân xử tăng
                                                   (lỗi chuyển động), bộ giải tăng (không còn đường, lúc xe đứng); main xóa
                                                   lúc bắt đầu lượt */
+    volatile uint8_t      rq_active;           /* 1: đang phát chuỗi run_queue[] trực tiếp trong ngắt TIM9 (MODE 2 SPEED_RUN) */
+    volatile uint16_t     rq_idx;              /* Chỉ số phần tử run_queue[] đang chạy */
+    volatile uint16_t     rq_len;              /* Tổng số phần tử trong run_queue[] */
 } RobotContext_t;
 
 extern RobotContext_t g_robot;

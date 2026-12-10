@@ -767,6 +767,81 @@ typedef struct {
     float wall_ctr_max_deg;    // Trần góc lái cân giữa ô (độ)
     float curve_vmax_mms;      // Trần khóa tốc độ vào/ra cua (0 = không kẹp thêm)
 } MotionProfile;
+
+// ===== BỘ 7 (+1 CUNG RỘNG) CUNG CUA TỔNG QUÁT C^2 & CHẠY THẲNG CHÉO 45 ĐỘ CHO MODE 2 (09/12/2026) =====
+// Neo đầu & cuối tại TRUNG ĐIỂM CẠNH Ô (Edge Midpoint). Hồ sơ độ cong C^2 thống nhất:
+//   0 <= s < L_t            : kappa(s) = kappa_max * sin^2(pi * s / (2 * L_t))
+//   L_t <= s < L_t + L_c    : kappa(s) = kappa_max
+//   L_t + L_c <= s <= L_arc : kappa(s) = kappa_max * cos^2(pi * (s - L_t - L_c) / (2 * L_t)),  L_arc = 2*L_t + L_c
+// Ràng buộc góc xoay chính xác: delta_theta_rad = kappa_max * (L_t + L_c). Khi L_c = 0 trở về thuần sin^2.
+// Số liệu hình học đã kiểm chứng bằng tools/curve_geom_design.py trên thân xe thật 100x80 mm (x_rear=-30, x_front=+70):
+// mọi cung đạt khoảng hở danh định >= 14.5 mm (cung rộng 90: 27.5 mm) và không quẹt cột khi lệch +-5 mm / +-2 độ.
+typedef enum {
+    CURVE_SS90      = 0U,      // Thẳng (0)   -> Thẳng (+90), 1 ô góc, thuần sin^2 (L=154 mm, R_min=49.0 mm, pre=post=0)
+    CURVE_SS180     = 1U,      // Thẳng (0)   -> Thẳng (+180), chữ U qua 2 ô, C^2 (L=306.2 mm, R_min=89.8 mm, pre=post=0)
+    CURVE_SD45      = 2U,      // Thẳng (0)   -> Chéo (+45), vào đường chéo, thuần sin^2 (L=183 mm, R_min=116.5 mm)
+    CURVE_DS45      = 3U,      // Chéo (+45)  -> Thẳng (+90), thoát đường chéo, đối xứng gương của SD45
+    CURVE_SD135     = 4U,      // Thẳng (0)   -> Chéo (+135), rẽ gắt vào đường chéo qua 2 ô, C^2 (L=202.5 mm, R_min=59.8 mm)
+    CURVE_DS135     = 5U,      // Chéo (+45)  -> Thẳng (+180), thoát đường chéo gắt, đối xứng gương của SD135
+    CURVE_DD90      = 6U,      // Chéo (+45)  -> Chéo (+135), bẻ góc 90 giữa 2 chuỗi chéo, thuần sin^2 (L=135 mm, R_min=43.0 mm)
+    CURVE_SS90_WIDE = 7U,      // Thẳng (0)   -> Thẳng (+90), cung rộng 2 ô (L=220 mm, R_min=70.0 mm, pre=post=141.43 mm)
+    CURVE_COUNT     = 8U
+} CurveType_t;
+
+typedef struct {
+    float angle_deg;           // Độ lớn góc rẽ (độ): 45, 90, 135, 180
+    float l_t_mm;              // Chiều dài đoạn chuyển tiếp sin^2 ở đầu và cuối cung (mm)
+    float l_c_mm;              // Chiều dài đoạn cung tròn độ cong hằng ở giữa (mm, >= 0)
+    float kappa_max;           // Độ cong đỉnh 1 / R_min (1/mm)
+    float pre_mm;              // Đoạn thẳng đệm từ trung điểm cạnh vào tới đầu cung (mm, >= 0)
+    float post_mm;             // Đoạn thẳng đệm từ cuối cung tới trung điểm cạnh ra (mm, >= 0)
+    float v_turn_safe_mms;     // Vận tốc tâm an toàn sàn gỗ (A_lat=3600, V_whl=2000, A_wdiff=3500)
+} CurveSpec_t;
+
+#ifndef DIAG_STEP_MM
+#define DIAG_STEP_MM              127.2792206f  // 180 / sqrt(2): bước giữa 2 trung điểm cạnh kề nhau trên đường chéo
+#endif
+#ifndef CURVE7_USE_MPROF_LIMITS
+#define CURVE7_USE_MPROF_LIMITS   1             // 1: tính v_turn theo MotionProfile đang chọn (BASE chậm, RUN khớp bám MODE 2); 0: khóa v_turn_safe_mms
+#endif
+#ifndef DIAG_PILLAR_SAFE_MM
+#define DIAG_PILLAR_SAFE_MM       26.0f         // Khi chạy chéo (khe chuẩn 15.2 mm tại đỉnh trụ): mép thân < mức này mới bẻ nhẹ né trụ
+#endif
+#ifndef DIAG_PILLAR_TRIG_MM
+#define DIAG_PILLAR_TRIG_MM       12.5f         // Khoảng cách mép thân - trụ quá sát (< 12.5 mm, đã lệch > 2.7 mm về phía trụ): đẩy nhẹ ra
+#endif
+#ifndef DIAG_PILLAR_KP_DEG_MM
+#define DIAG_PILLAR_KP_DEG_MM     0.45f         // Độ lái bù cho mỗi mm quá sát trụ chéo
+#endif
+#ifndef DIAG_PILLAR_MAX_DEG
+#define DIAG_PILLAR_MAX_DEG       4.0f          // Kẹp góc bẻ tránh trụ tối đa +-4 độ để không dao động trong kênh chéo hẹp
+#endif
+#ifndef DIAG_LAT_RATE_INV_S
+#define DIAG_LAT_RATE_INV_S       4.5f          // Tốc độ hội tụ lệch ngang odometry khi chạy chéo (1/s -> tau ~220 ms, tắt lệch motor trái/phải)
+#endif
+#ifndef DIAG_LAT_MAX_DEG
+#define DIAG_LAT_MAX_DEG          4.0f          // Trần góc lái bù lệch ngang odometry khi chạy thẳng chéo (độ)
+#endif
+#ifndef DIAG_POST_DETECT_MM
+#define DIAG_POST_DETECT_MM       28.0f         // Ngưỡng nhận diện đỉnh trụ góc đi ngang qua mắt bên khi chạy chéo (mm)
+#endif
+#ifndef DIAG_POST_RELEASE_MM
+#define DIAG_POST_RELEASE_MM      38.0f         // Ra khỏi vùng đỉnh trụ (mm) -> chốt vị trí cực tiểu đã qua
+#endif
+#ifndef DIAG_POST_LOOK_MM
+#define DIAG_POST_LOOK_MM         82.0f         // Tia mắt bên (+70 mm, chếch 20 độ) quét đỉnh trụ sớm hơn trục bánh ~82.0 mm
+#endif
+#ifndef DIAG_POST_MAX_CORR_MM
+#define DIAG_POST_MAX_CORR_MM     14.0f         // Cửa sổ chấp nhận hiệu chỉnh dọc theo đỉnh trụ chéo (+-14 mm << 63.6 mm nửa bước)
+#endif
+#ifndef DIAG_POST_GAIN
+#define DIAG_POST_GAIN            0.50f         // Hệ số giảm chấn khi dịch move_start_mm theo đỉnh trụ chéo
+#endif
+
+const CurveSpec_t *Curve_GetSpec(CurveType_t type);
+float   Curve_SpecSpeed(CurveType_t type, uint8_t profile_idx);
+void    Curve7_Single_Test(CurveType_t type, int8_t dir, float speed_scale);
+void    Diag_Zigzag_Test(uint8_t diag_steps, float v_straight_mms, uint8_t with_dd90);
 void    Motion_SetProfile(uint8_t p);       // Chỉ gọi khi xe ĐỨNG YÊN (luồng chính): đổi hồ sơ cho đoạn thẳng / cua sau
 uint8_t Motion_GetProfile(void);
 const MotionProfile *Motion_ProfileOf(uint8_t p);
@@ -812,6 +887,9 @@ void     Motion_AlignBackSnap(void);
 void     Motion_AlignBackZeroDone(uint8_t ok);
 void     Motion_LoadAlignBackFwd(float dist_mm);
 float    Motion_BackReturnDist(void);
+void     Motion_QueueResetISR(void);            // Xóa trạng thái nối chuỗi run_queue[] (gọi khi bắt đầu / thoát hàng đợi)
+uint32_t Motion_LoadQueueStraight(float dist_mm, float v_max_mms, float v_end_mms, uint8_t is_diag, float diag_edge_off_mm, uint8_t stop_at_end);
+uint32_t Motion_LoadQueueArc(CurveType_t type, int8_t dir, float v_turn_mms);
 #endif
 extern float yaw_scale;                   // Độ nhạy gyro đang dùng (khởi đầu = YAW_SCALE, Gyro_Spin_Calibrate sửa)
 

@@ -153,11 +153,12 @@ flowchart TD
     B1 -->|"chưa"| C1["Ngắt TIM9 tiếp tục Motion_Update + PostEdge + Wall_Avoid tới khi có EVT_* -> ST_RUN_DECIDE"]
 ```
 
-Ghi chú tốc độ và hồ sơ tốc độ (cập nhật 01–05/12/2026):
-- Dò map & quay về (`MAZE_SEARCH_SPEED_MMS` = `MAZE_RETURN_SPEED_MMS` = **800 mm/s**) dùng hồ sơ `MPROF_SEARCH` (hãm **3000 mm/s²**). Từ điểm đọc `105,0 mm` hãm dừng kịp tới `√(2 × 3000 × 105) ≈ 794 mm/s`.
-- Chạy nhanh (`MAZE_RUN_SPEED_MMS` = **2000 mm/s**) dùng hồ sơ `MPROF_RUN` (hãm **3500 mm/s²** — bài đo `Max_Accel_Brake_Test` ngày 05/12/2026 xác nhận độ bám phanh tối đa của lốp là `4430–4560 mm/s²`, nên 3500 mm/s² nằm trong vùng an toàn): `Straight_SetSlow` gài điểm hãm từ ~3 ô trước ô rẽ đã biết (đoạn thẳng chỉ đạt 2000 mm/s khi dài ≥ ~6–7 ô).
+Ghi chú tốc độ và hồ sơ tốc độ (cập nhật 07–09/12/2026):
+- Dò map & quay về (`MAZE_SEARCH_SPEED_MMS` = `MAZE_RETURN_SPEED_MMS` = **800 mm/s**) dùng hồ sơ `MPROF_SEARCH` (hãm **3400 mm/s²**, khóa vào/ra cua **400 mm/s**).
+- Chạy nhanh MODE 2 (`MAZE_RUN_SPEED_MMS` = **2000 mm/s**) dùng hồ sơ `MPROF_RUN` riêng (`decel = 4500 mm/s²`, `ramp = 8000 mm/s²`, `a_lat = a_wheel = 7000 mm/s²`, khóa cua `1000 mm/s`, bộ PID & PD hướng riêng `Kf = 0,548 / 0,545`, cửa sổ tốc độ 10 ms khi `> 600 mm/s`, bù trễ pha cung 5 ms):
+  - **Chế độ chạy chéo $45^\circ$ & 7+1 cung $C^2$ (`MAZE_DIAG_SPEEDRUN = 1`, `MAZE_EDGE_DIJKSTRA = 1`, mới 09/12/2026):** Trong `Maze_StartSpeedRun()` (xe đang đứng yên), `Edge_Dijkstra_Plan()` tìm tuyến tối ưu thời gian vật lý trên `3072` trạng thái cạnh (hoặc dự phòng `Path_CompileDiagonal()`), biên dịch thành mảng `RunSeg_t run_queue[128]` và duyệt ngược vận tốc `RunQueue_FinalizeSpeeds()`. Ở `ST_RUN_DECIDE`, `Decide()` gửi 1 lệnh duy nhất `CMD_REQ_RUN_QUEUE`; sau đó `Arbiter_DispatchQueueSeg()` trong ngắt TIM9 2 ms tự nạp nối tiếp `run_queue[++idx]` (`Motion_LoadQueueStraight` ↔ `Motion_LoadQueueArc`) với **0 ms trễ luồng chính**, triệt tiêu hoàn toàn `CHAIN_REFUSED`. Trong đoạn chéo (`is_diag = 1`), xe tắt `Wall_CenterOffset`/`Wall_FrameUpdate`, giữ giữa kênh bằng phản hồi lệch ngang odometry (`straight_diag_lat_mm`) + `Diag_PillarAvoid()` và đồng bộ dọc theo đỉnh trụ góc mỗi `127,28 mm` (`DiagPost_Update`). Lượt về sau `ST_RUN_GOAL_BEEP` vẫn dùng bộ 4 hướng `MPROF_SEARCH` an toàn.
+  - **Kết quả mô phỏng `hsmsim` (09/12/2026) trên 13 mê cung chuẩn (`MODE 3 → MODE 2`, chưa chạy trên xe thật):** **13/13 mê cung đạt, 0 va chạm, 0 lỗi**; tổng thời gian chạy nhanh MODE 2 giảm từ **`156,224 s`** (chỉ 90°) xuống **`139,540 s`** (`Path_CompileDiagonal`, −10,7 %) và **`131,684 s`** (`Edge_Dijkstra_Plan`, **−15,7 %**, giảm mạnh nhất **−33,2 %** trên `chochi` và **−28,4 %** trên `50`).
 - Khi dừng hẳn ở đích đoạn có tường trước đã biết, `Straight_Send()` trừ bớt `MAZE_STOP_SHORT_MM` (**10 mm**) và `Stop_Profile()` hãm 2 bậc tới `MP_STOP_TAIL_MMS` (**200 mm/s** ở ~20 mm cuối với `1000 mm/s²`).
-- Kết quả **mô phỏng `hsmsim`** ngày 01/12/2026 trên 13 mê cung (trước các nâng cấp 03–05/12/2026; chưa chạy trọn vòng trên xe thật): đạt **39/39 lượt hoàn thành, 0 lỗi, 0 va chạm ngoài cú ép tường sau**; tổng thời gian chạy nhanh giảm **337 → 235 s (−30 %)**, quay về giảm **486 → 329 s (−32 %)**, dò map nhanh hơn ~25 %.
 
 Các mốc trên đường đi của một cua nối tiếp (ô góc = ô k, tính từ tâm ô k, cập nhật 03/12/2026):
 
@@ -208,7 +209,7 @@ Các hàm dưới đây **chặn luồng chính** (chờ xe chạy xong, hoặc 
 | `Smooth_Turn_Begin`, `Smooth_Turn_Left_90`, `Smooth_Turn_Right_90`, `Smooth_Turn_Test` | Cua bắt đầu và kết thúc đứng yên (`Smooth_Turn_Test` đã bọc `#if APP_OLD_TESTS`) | `HW_ChainCurve` → `Motion_ChainCurve` (cua nối từ đoạn đang chạy) |
 | `Wall_Align`, `Wall_Align_Begin`, `Back_Align`, `Back_Align_Begin` | Hàm test / API blocking (hoặc polling ngoài HSM khi `APP_MAZE == 0`) | `CMD_REQ_ALIGN_FRONT` / `CMD_REQ_ALIGN_BACK` (`Motion_LoadAlignFront` / `Motion_LoadAlignBack`) |
 | `Motion_Begin`, `MPU6500_ZeroGyroZ` | Chờ đo lại gyro 0,5 s | `Motion_SetOriginISR` + `Gyro_Zero_ISR_Begin` / `Gyro_Zero_ISR_Step` (không chặn trong ngắt) |
-| `PID_Test`, `Rectangle_Test`, `Straight_Test`, `Curve_Test`, `Back_Align_Test`, `Gyro_Wall_Test`, `Gyro_Spin_Calibrate`, `Motor_Char_Sequence`, `MPU6500_Test`, `Wall_Scan_4Cells_Test`, `Maze_FullExplore_Loop_Test`, `Max_Accel_Brake_Test` | Bài test riêng (`APP_MAZE == 0` hoặc `test_override_isr = 1`, một số bài cũ bọc `APP_OLD_TESTS`), có `HAL_Delay` / chờ cổng | — |
+| `PID_Test`, `Rectangle_Test`, `Straight_Test`, `Curve_Test`, `Back_Align_Test`, `Gyro_Wall_Test`, `Gyro_Spin_Calibrate`, `Motor_Char_Sequence`, `MPU6500_Test`, `Wall_Scan_4Cells_Test`, `Maze_FullExplore_Loop_Test`, `Max_Accel_Brake_Test`, `Curve7_Single_Test`, `Diag_Zigzag_Test` | Bài test riêng (`APP_MAZE == 0` hoặc `test_override_isr = 1`, một số bài cũ bọc `APP_OLD_TESTS`), có `HAL_Delay` / chờ nút IR | — |
 | `print_LED`, `print_mpu6500`, `print_collision`, `print_SpeedPID`, `Maze_PrintMap`, `Collision_LogPrint` | In qua UART 9600 baud: 60–100 ms mỗi dòng | Chỉ gọi khi xe đứng yên |
 
 Ngược lại, vài hàm chặn **được** HSM dùng nhưng chỉ ở trạng thái tĩnh khi xe đã phanh: `UART_Print` / `MM_Print` (thông báo),

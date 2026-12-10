@@ -235,7 +235,7 @@ sequenceDiagram
     end
     FS->>HAL: HAL_FLASH_Lock
     FS->>FS: Flash_FlushDataCache
-    FS->>MEM: memcmp 280 byte
+    FS->>MEM: memcmp 288 byte (FlashMapData v2)
     FS-->>MM: FLASH_OK hoặc mã lỗi
     MM->>MM: MM_Print LUU FLASH ... kết quả
 
@@ -311,4 +311,43 @@ sequenceDiagram
         HSM->>MZ: Maze_SendMap() -> UART (#MAZE_BEGIN ... #MAZE_END)
     end
     HSM->>ISR: CMD_MAIN_STEP_DONE -> ST_ERR_ALARM_BEEP (MM_Beep_Error 3 tiếng) -> ST_IDLE_READY
+```
+
+---
+
+## 9. MODE 2 chạy nhanh chéo $45^\circ$ & 7+1 cung $C^2$ qua hàng đợi `run_queue[]` (mới 09/12/2026)
+
+Khi `MAZE_DIAG_SPEEDRUN = 1` và `FEAT_SMOOTH_CURVE` bật, toàn bộ hành trình xuất phát → đích được biên dịch trước một lần lúc xe đứng yên rồi nạp nối tiếp **ngay trong ngắt TIM9 2 ms** (0 ms trễ luồng chính, không có `CHAIN_REFUSED`):
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Main as Robot_MainExecute (ST_RUN_DECIDE)
+    participant MZ as solving_maze.c
+    participant ISR as Robot_DecideNextState (TIM9 2ms)
+    participant PID as pid.c (Motion_Update)
+
+    Main->>MZ: MM_Mode_Start(MODE_2) -> Maze_StartSpeedRun()
+    MZ->>MZ: Edge_Dijkstra_Plan() (3072 trạng thái cạnh) -> run_queue[0..N-1]
+    MZ->>MZ: RunQueue_FinalizeSpeeds() (Backward Speed Pass)
+    Main->>MZ: Maze_OnEnterDecide() -> Motion_SetProfile(MPROF_RUN)
+    MZ->>ISR: Robot_SetCmd(CMD_REQ_RUN_QUEUE) (act = ACT_RUN_QUEUE)
+
+    ISR->>ISR: Arbiter_DispatchQueueSeg(0) -> HSM_Transition(ST_STRAIGHT_CRUISE)
+    ISR->>PID: Motion_LoadQueueStraight(dist0, 2000, v_end0, is_diag=0)
+
+    loop từng đoạn trong run_queue[0..N-2] (trong ngắt TIM9, không chờ Main)
+        PID->>ISR: remaining <= 0 (CRUISE) hoặc s >= cv_L (C_ARC) -> EVT_PHASE_DONE
+        ISR->>ISR: Arbiter_DispatchQueueSeg(++rq_idx)
+        alt phần tử kế là RSEG_ARC (SD45/DS45/SD135/DS135/DD90/SS90/SS180/WIDE)
+            ISR->>PID: Motion_LoadQueueArc(type, dir, v_turn) + y0 -> ST_CURVE_ARC
+        else phần tử kế là RSEG_STRAIGHT (is_diag=1 chéo 45° hoặc 0 vuông góc)
+            ISR->>PID: Motion_LoadQueueStraight(dist, 2000, v_end, is_diag) -> ST_STRAIGHT_CRUISE
+        end
+    end
+
+    Note over PID: Đoạn cuối run_queue[N-1] (stop_end=1): hãm về tâm ô đích
+    PID->>ISR: EVT_PHASE_DONE -> ST_STRAIGHT_BRAKE -> EVT_MOTION_DONE -> ST_RUN_DECIDE
+    Note over ISR: HSM_Transition() tự xóa rq_active = 0 và gọi Motion_QueueResetISR()
+    Main->>MZ: Maze_OnEnterDecide(MRES_DONE) -> CMD_REQ_GOAL_BEEP -> Maze_StartReturn() (4 hướng MPROF_SEARCH)
 ```

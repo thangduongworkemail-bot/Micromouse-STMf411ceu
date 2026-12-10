@@ -132,6 +132,10 @@ static void HSM_Transition(RobotState_t next)
     if (HSM_SUPER_OF(next) != HSM_SUPER_OF(cur)) {
         g_robot.super_entered = true;
     }
+    if ((g_robot.rq_active != 0U) && (next != ST_STRAIGHT_CRUISE) && (next != ST_CURVE_ARC)) {
+        g_robot.rq_active = 0U;
+        Motion_QueueResetISR();
+    }
     if (next == ST_IDLE_READY) {                   /* Lỗi điều kiện của lượt trước không mang sang lượt sau */
         g_robot.fault_flags &= ~(FAULT_MOTION_TIMEOUT | FAULT_MOTION_ABORT);
         g_robot.pause_faults = 0U;
@@ -258,6 +262,32 @@ static void To_Error(uint8_t err)
         g_robot.err_code = err;
     }
     HSM_Transition(ST_ERR_LOG_SAVE);
+}
+
+/* Nạp trực tiếp phần tử thứ idx của hàng đợi run_queue[] trong ngắt TIM9 (0 ms trễ luồng chính, không bao giờ CHAIN_REFUSED) */
+static void Arbiter_DispatchQueueSeg(uint16_t idx)
+{
+    const RunSeg_t *seg = Maze_GetRunSeg(idx);
+    if (seg == NULL) {
+        g_robot.rq_active = 0U;
+        Motion_QueueResetISR();
+        To_Error(ERR_NO_PATH);
+        return;
+    }
+    g_robot.rq_active = 1U;
+    g_robot.rq_idx    = idx;
+    if (seg->kind == (uint8_t)RSEG_STRAIGHT) {
+        const uint32_t to_ms = Motion_LoadQueueStraight(seg->dist_mm, seg->v_max_mms, seg->v_end_mms,
+                                                        seg->is_diag, seg->edge_off_mm, seg->stop_end);
+        HSM_Transition(ST_STRAIGHT_CRUISE);
+        g_robot.group_enter_tick   = g_robot.tick_2ms;
+        g_robot.leaf_timeout_ticks = HSM_TICKS(to_ms);
+    } else {
+        const uint32_t to_ms = Motion_LoadQueueArc((CurveType_t)seg->curve_type, seg->turn_dir, seg->v_max_mms);
+        HSM_Transition(ST_CURVE_ARC);
+        g_robot.group_enter_tick   = g_robot.tick_2ms;
+        g_robot.leaf_timeout_ticks = HSM_TICKS(to_ms);
+    }
 }
 
 /* BƯỚC 2: BỘ PHÂN XỬ. Tầng 1 (vỏ cha) -> tầng 2 (nhóm) -> tầng 3 (lá). Mỗi chu kỳ tối đa 1 lần chuyển trạng thái */
@@ -438,6 +468,15 @@ static void Robot_DecideNextState(void)
             HSM_Transition(ST_RUN_GOAL_BEEP);
         } else if ((cmd & CMD_REQ_FINISH) != 0U) {
             HSM_Transition(ST_RUN_FINISH);
+        } else if ((cmd & CMD_REQ_RUN_QUEUE) != 0U) {
+            const uint16_t qlen = Maze_GetRunQueueLen();
+            if (qlen > 0U) {
+                g_robot.rq_len = qlen;
+                Motion_QueueResetISR();
+                Arbiter_DispatchQueueSeg(0U);
+            } else {
+                To_Error(ERR_NO_PATH);
+            }
         } else {
             /* Chờ main quyết định */
         }
@@ -458,6 +497,22 @@ static void Robot_DecideNextState(void)
             Motion_LoadBrake(1U);
             HSM_Transition(ST_STRAIGHT_BRAKE);
             g_robot.leaf_timeout_ticks = HSM_BRAKE_TIMEOUT_TICKS;   /* Tầng 2: nhóm STRAIGHT quá giờ -> lỗi */
+        } else if (g_robot.rq_active != 0U) {
+            if ((evt & EVT_PHASE_DONE) != 0U) {
+                const RunSeg_t *seg = Maze_GetRunSeg(g_robot.rq_idx);
+                if ((seg == NULL) || (seg->stop_end != 0U) || ((uint16_t)(g_robot.rq_idx + 1U) >= g_robot.rq_len)) {
+                    brake_reason = MRES_DONE;
+                    Motion_LoadBrake(0U);
+                    HSM_Transition(ST_STRAIGHT_BRAKE);
+                    g_robot.leaf_timeout_ticks = HSM_BRAKE_TIMEOUT_TICKS;
+                } else {
+                    Arbiter_DispatchQueueSeg((uint16_t)(g_robot.rq_idx + 1U));
+                }
+            } else if ((evt & EVT_MOTION_DONE) != 0U) {
+                To_Decide(MRES_DONE);
+            } else {
+                /* Đang chạy theo run_queue[] */
+            }
         } else if ((cmd & CMD_REQ_CURVE) != 0U) {
             const MotionGoal_t *g = &g_robot.goal;
             const int8_t dir = (g->turn_dir < 0) ? (int8_t)1 : (int8_t)-1;
@@ -505,6 +560,16 @@ static void Robot_DecideNextState(void)
     case ST_CURVE_ENTRY:
     case ST_CURVE_ARC:
     case ST_CURVE_EXIT:
+        if (g_robot.rq_active != 0U) {
+            if ((evt & EVT_PHASE_DONE) != 0U) {
+                if ((uint16_t)(g_robot.rq_idx + 1U) < g_robot.rq_len) {
+                    Arbiter_DispatchQueueSeg((uint16_t)(g_robot.rq_idx + 1U));
+                } else {
+                    To_Decide(MRES_DONE);
+                }
+            }
+            break;
+        }
         if ((evt & EVT_CURVE_BLOCKED) != 0U) {     /* Phía rẽ có tường: hủy cua, hãm tới tâm ô góc (không lỗi) */
             brake_reason = MRES_CURVE_BLOCKED;
             Motion_LoadBrakeFromCurve(0U);
@@ -792,8 +857,8 @@ static size_t Trace_Bits(char *b, size_t len, size_t cap, const char *tag, uint3
 static void Trace_Dump(void)
 {
     static const char *const evt_n[8]  = { "PHASE", "MDONE", "FWALL", "CBLOCK", "UI_ON", "UI_OFF", "STILL3S", "GZERO" };
-    static const char *const cmd_n[14] = { "BOOT", "UIVAL", "STRAIGHT", "CURVE", "PIV90", "PIV180", "AL_F", "AL_B", "CHKPT",
-                                           "GOALB", "FINISH", "STEP", "IDLE", "ERROR" };
+    static const char *const cmd_n[15] = { "BOOT", "UIVAL", "STRAIGHT", "CURVE", "PIV90", "PIV180", "AL_F", "AL_B", "CHKPT",
+                                           "GOALB", "FINISH", "STEP", "IDLE", "ERROR", "RUNQ" };
     static const char *const flt_n[8]  = { "IMU", "MOTOR", "LIFT", "CRASH", "SLIP", "UNCAL", "TMO", "ABORT" };
     static const char *const mres_n[9] = { "-", "DONE", "FWALL", "CBLOCK", "FAIL", "SKIP", "NOWALL", "WFAIL", "ABORT" };
     static const char *const chain_n[4] = { "-", "CHO", "NHAN", "TU_CHOI" };
@@ -816,7 +881,7 @@ static void Trace_Dump(void)
         size_t len = (size_t)snprintf(hsm_msg, sizeof(hsm_msg), "%6ld %-9s<- %-9s", -(long)((now - r->tick) * 2UL),
                                       St_Short(r->st), (r->st != r->prev) ? St_Short(r->prev) : "");
         len = Trace_Bits(hsm_msg, len, sizeof(hsm_msg) - 3U, "E", r->evt, evt_n, 8U);
-        len = Trace_Bits(hsm_msg, len, sizeof(hsm_msg) - 3U, "C", r->cmd, cmd_n, 14U);
+        len = Trace_Bits(hsm_msg, len, sizeof(hsm_msg) - 3U, "C", r->cmd, cmd_n, 15U);
         len = Trace_Bits(hsm_msg, len, sizeof(hsm_msg) - 3U, "F", r->flt, flt_n, 8U);
         if (len < sizeof(hsm_msg) - 3U) {
             len += (size_t)snprintf(&hsm_msg[len], sizeof(hsm_msg) - 3U - len, " R:%s K:%s",

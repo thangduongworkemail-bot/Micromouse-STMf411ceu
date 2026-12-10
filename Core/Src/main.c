@@ -291,9 +291,25 @@ int main(void)
 	 // Maze_FullExplore_Loop_Test(0.0f);  // 0 = mặc định 800 mm/s (vào/ra cua 400 mm/s, 15 lần rẽ áp tường như MODE 1)
 	 // Wall_Scan_4Cells_Test(2000.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
 	// Max_Accel_Brake_Test();            // 5 ô tăng tốc lên 4 m/s (900 mm) + 3 ô phanh về 0 (540 mm), PID MODE 2 + MPU6500
-	   print_mpu6500();
+	  // print_mpu6500();
+	  // Test lần lượt từng cung (đổi type / dir / scale theo từng bài)
+	//  Curve7_Single_Test(CURVE_SD45,  1, 0.5f);   // Trái 45°, 50% tốc độ MPROF_BASE
+	  // Curve7_Single_Test(CURVE_SD45,  1, 0.75f);
+	  // Curve7_Single_Test(CURVE_DS45,  1, 0.5f);
+	  // Curve7_Single_Test(CURVE_DD90,  1, 0.5f);
+	  // Curve7_Single_Test(CURVE_SD135, 1, 0.5f);
+	  // Curve7_Single_Test(CURVE_DS135, 1, 0.5f);
+	  // Curve7_Single_Test(CURVE_SS180, 1, 0.5f);
+	  // 1. Test chuỗi SD45 -> DIAG(4) -> DS45 ở 500 -> 800 -> 1200 mm/s:
+	//  Diag_Zigzag_Test(4, 500.0f, 0);
+	  // Diag_Zigzag_Test(4, 800.0f, 0);
+	  // Diag_Zigzag_Test(4, 1200.0f, 0);
+
+	  // 2. Sau khi đạt 5/5 lượt sạch, bật with_dd90 = 1 (SD45 -> DIAG -> DD90 -> DIAG -> DS45):
+	  // Diag_Zigzag_Test(2, 600.0f, 1);
+	  // Diag_Zigzag_Test(2, 900.0f, 1);
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
-	//  print_LED();
+	  print_LED();
 //	   PID_Test(1);
 	  // Motor_Char_Poll();               // Máy tính gửi 1 ký tự qua USB -> in lại CSV (motor_char)
 	  // Curve_Test_Poll();               // (khi chạy bài test) máy tính gửi 1 ký tự qua USB -> in lại CSV

@@ -42,9 +42,10 @@ Single-Arbiter HSM 3 tầng (`#if APP_MAZE`, từ 30/11/2026):
 | `Robot_SetFeature(mask, on)` | [chính / cả hai] | Bật hoặc tắt bit tính năng 32-bit `FEAT_*` trong `g_robot.feature_flags` |
 | `Robot_GetStateHex()` | cả hai | Trả mã `g_robot.state` 16-bit (`HSM_STATE(sup, grp, leaf)`) |
 | `Robot_RaiseEvent(evt)` / `Robot_MotionReport(evt, mres)` | [ngắt] | Được `pid.c` gọi trong ngắt TIM9 để báo pha xong (`EVT_PHASE_DONE`), dừng/chạm tường/hủy cua (`EVT_MOTION_DONE` / `EVT_FRONT_WALL_STOP` / `EVT_CURVE_BLOCKED` kèm `MRES_*`), hoặc lệch hướng (`MRES_ABORT` → bật `FAULT_MOTION_ABORT`) |
-| `HSM_Transition(next)` / `Robot_DecideNextState()` (nội bộ) | [ngắt] | Bộ phân xử 3 tầng: tầng 1 vỏ cha (`FAULT_HARD_MASK`, lưới `FAULT_SAFETY_ALL`, `CMD_REQ_IDLE`/`ERROR`), tầng 2 timeout nhóm / lá (`HSM_PREP_TIMEOUT_TICKS` 20 s, `CURVE`/`PIVOT` 4 s, `ST_STRAIGHT_BRAKE` `HSM_BRAKE_TIMEOUT_TICKS` 2,5 s mới 01/12/2026, `ALIGN` 6 s → `MRES_FAILED`), tầng 3 lá `ST_*` |
-| `Trace_Log(st0, evt, cmd, mres)` (nội bộ) | [ngắt] TIM9 | Mới 01/12/2026: gọi cuối Bước 2 ngay sau `Robot_DecideNextState()`. Bỏ qua nếu `trace_frozen != 0`; chỉ ghi vào vòng đệm `trace_buf[128]` (`HSM_TRACE_N` = 128, 16 B/bản ghi `HsmTraceRec`) khi `(evt \| cmd) != 0`, `fault_flags != trace_last_flt` hoặc `g_robot.state != st0` |
-| `Trace_Dump()` / `St_Short(s)` / `Trace_Bits(...)` (nội bộ) | [chính, chặn] | Mới 01/12/2026: gọi ở `ST_ERR_LOG_SAVE` trước `MM_Save_Map` và `Maze_SendMap` cho mọi lỗi trừ `ERR_UI_INVALID` (khi bật `FEAT_UART_TELEMETRY`). Đặt `trace_frozen = 1`, in tối đa `HSM_TRACE_DUMP_N` (64) bản ghi gần nhất giữa `#TRACE_BEGIN` / `#TRACE_END` qua UART (ms trước lúc in, tên trạng thái ngắn `St_Short`, bit cờ `E`/`C`/`F` và `R:`/`K:`; ~4 s ở 9600 baud), rồi đặt lại `trace_frozen = 0` |
+| `HSM_Transition(next)` / `Robot_DecideNextState()` (nội bộ) | [ngắt] | Bộ phân xử 3 tầng: tầng 1 vỏ cha (`FAULT_HARD_MASK`, lưới `FAULT_SAFETY_ALL`, `CMD_REQ_IDLE`/`ERROR`), tầng 2 timeout nhóm / lá (`HSM_PREP_TIMEOUT_TICKS` 20 s, `CURVE`/`PIVOT` 4 s, `ST_STRAIGHT_BRAKE` `HSM_BRAKE_TIMEOUT_TICKS` 2,5 s, `ALIGN` 6 s → `MRES_FAILED`), tầng 3 lá `ST_*`. Khi rời cặp `ST_STRAIGHT_CRUISE` / `ST_CURVE_ARC`, `HSM_Transition()` tự xả `g_robot.rq_active = 0` và gọi `Motion_QueueResetISR()` |
+| `Arbiter_DispatchQueueSeg(idx)` (nội bộ) | [ngắt] TIM9 | Mới 09/12/2026: đọc `Maze_GetRunSeg(idx)` trong ngắt TIM9 khi chạy `CMD_REQ_RUN_QUEUE` (MODE 2); nạp trực tiếp `Motion_LoadQueueStraight()` (`ST_STRAIGHT_CRUISE`) hoặc `Motion_LoadQueueArc()` (`ST_CURVE_ARC`) với độ trễ 0 ms luồng chính, đặt lại `group_enter_tick` và `leaf_timeout_ticks` |
+| `Trace_Log(st0, evt, cmd, mres)` (nội bộ) | [ngắt] TIM9 | Gọi cuối Bước 2 ngay sau `Robot_DecideNextState()`. Bỏ qua nếu `trace_frozen != 0`; chỉ ghi vào vòng đệm `trace_buf[128]` (`HSM_TRACE_N` = 128, 16 B/bản ghi `HsmTraceRec`) khi `(evt \| cmd) != 0`, `fault_flags != trace_last_flt` hoặc `g_robot.state != st0` |
+| `Trace_Dump()` / `St_Short(s)` / `Trace_Bits(...)` (nội bộ) | [chính, chặn] | Gọi ở `ST_ERR_LOG_SAVE` trước `MM_Save_Map` và `Maze_SendMap` cho mọi lỗi trừ `ERR_UI_INVALID` (khi bật `FEAT_UART_TELEMETRY`). In tối đa `HSM_TRACE_DUMP_N` (64) bản ghi gần nhất giữa `#TRACE_BEGIN` / `#TRACE_END` qua UART (thêm nhãn `"RUNQ"` cho `CMD_REQ_RUN_QUEUE`) |
 
 ---
 
@@ -102,7 +103,12 @@ Single-Arbiter HSM 3 tầng (`#if APP_MAZE`, từ 30/11/2026):
 | :--- | :--- | :--- |
 | `Wall_Avoid(v, head_err)` (nội bộ) | [ngắt] | Mới 30/11/2026, đổi sang mm 01/12/2026: né tường bên tức thời khi `wall_avoid_enable = 1`, `wall_guard = 1`, `v ≥ AVOID_MIN_MMS` (100 mm/s). Dùng `c = IR_L_MM() / IR_R_MM()` (`<= WALL_SIDE_PRESENT_MM` 80 mm; nếu `<= IR_SIDE_NEAR_MM` 10 mm coi `c = 0`), giữ `av_rate = 0` trong `AVOID_RATE_HOLD_MS` (20 ms) đầu, dự đoán `cp = c − max(close,0)·0,12 < 15 mm` → trả tốc độ quay né `15·(15 − cp)` °/s kẹp `min(300, MP->a_lat_mms2 / v × RAD2DEG)`, đặt `avoid_active = 1`, tăng `wall_avoid_ticks` |
 | `Wall_FrameUpdate(v, front)` & `Wall_FrameSlew()` (nội bộ) | [ngắt] | Cập nhật 03/12/2026: khi `wall_frame_enable = 1`, `v ≥ 100 mm/s`, `front ≤ 1000`, `\|beta\| ≤ 10°`, bám liên tục 1 vách `<= 70 mm` trên đoạn `150 mm` (`≥ 30` mẫu): hồi quy `y_b ± d` theo quãng đường; nếu `RMS ≤ 2,0 mm` và `\|e_deg\| ≤ 4,0°`, cộng `corr = -0,5 × e_deg / yaw_scale` vào `wf_pending_deg` để `Wall_FrameSlew()` xả dần tối đa `WALL_FRAME_SLEW_DEG` (**0,12° / 2 ms**) vào `yaw_angle`, tăng `wall_frame_fixes` |
-| `PostEdge_Reset()` & `PostEdge_Update(s, v_mms, shift_s_origin)` (nội bộ) | [ngắt] | Mới 03/12/2026: đồng bộ quãng đường dọc theo cạnh mất tường cột trên lưới 180 mm (bật mặc định ở HSM: `post_edge_enable = MOTION_HSM`). Khi 1 bên có vách ổn định `>= 40 mm` trong `<= 58 mm` rồi trung vị 3 mẫu ADC thô tụt `< 50 %` nền trong `<= 50 mm` ở `v >= 80 mm/s`, tính `s_true = k×180 + 4,5 − tan(20°)×(d_base − d_ref)`; nếu `\|err\| <= 20 mm` (tối đa 1 lần/ô `k`), trả `err` để dịch `move_start_mm` (đi thẳng) hoặc `cv_start` (`CV_APPROACH`), tăng `post_edge_fixes` |
+| `PostEdge_Reset()` & `PostEdge_Update(s, v_mms, shift_s_origin)` (nội bộ) | [ngắt] | Đồng bộ quãng đường dọc theo cạnh mất tường cột trên lưới 180 mm (bật mặc định ở HSM: `post_edge_enable = MOTION_HSM`). Khi chạy đoạn thẳng vuông góc từ `run_queue[]`, truyền `traveled + straight_pe_off_mm` để căn đúng pha tâm ô sau mọi loại cung cua; dịch `move_start_mm` và `q_next_origin_mm` khi `\|err\| <= 20 mm` |
+| `DiagPost_Reset()` & `DiagPost_Update(s, v_mms)` (nội bộ) | [ngắt] | Mới 09/12/2026: khi `straight_diag_mode == 1`, bắt cực tiểu khoảng cách đỉnh trụ góc đi ngang qua mắt bên mỗi `DIAG_STEP_MM` (`127,28 mm`, `<= 28 mm` rồi thả `>= 38 mm`), đối chiếu với `(m + 0,5) × 127,28 − 82,0 mm`, trả lượng hiệu chỉnh dọc (`DIAG_POST_GAIN = 0,5`, cửa sổ `±14 mm`) để dịch `move_start_mm` & `q_next_origin_mm` |
+| `Diag_PillarAvoid()` (nội bộ) | [ngắt] | Mới 09/12/2026: trong chế độ chạy thẳng chéo $45^\circ$, chỉ bẻ nhẹ góc lái tối đa `±4°` khi 1 mắt bên đọc quá sát trụ góc (`< 12,5 mm`), phối hợp với phản hồi lệch ngang odometry `straight_diag_lat_mm` (`DIAG_LAT_RATE_INV_S = 4,5 1/s`) |
+| `Curve_GetSpec(type)` / `Curve_SpecSpeed(type, profile_idx)` / `Curve_EvalC2(...)` | cả hai / [ngắt] | Mới 09/12/2026: tra bảng 7+1 cung cua `CurveSpec_t`, tính tốc độ an toàn theo hồ sơ (`CURVE_SS90_WIDE` và `CURVE_SS90` tái sử dụng bảng `cv_vprof_wide` / `cv_vprof`), và tính góc mẫu `th_rad(s)` + độ cong `kappa(s)` theo biên dạng $C^2$ (`Sin² – Const Arc – Cos²`) |
+| `Motion_QueueResetISR()` / `Motion_LoadQueueStraight(...)` / `Motion_LoadQueueArc(...)` | [ngắt] (`MOTION_HSM`) | Mới 09/12/2026: nạp đoạn thẳng (vuông góc hoặc chéo `is_diag=1`) và cung cua $C^2$ nối tiếp từ `run_queue[]` với gốc liên tục `q_next_origin_mm - q_next_ds_corr`, truyền lệch ngang `q_next_lat_mm` / `y0` vách lưng và căn pha `straight_pe_off_mm` |
+| `Curve7_Single_Test(type, dir, speed_scale)` / `Diag_Zigzag_Test(steps, v_mms, with_dd90)` | [chính, chặn] | Mới 09–10/12/2026: bài test sàn gỗ cho từng cung $C^2$ và hành lang zíc-zắc có/không `DD90` (chạy được ở cả `APP_MAZE = 0` và `1`, kích bằng che IR trái, nối mượt không phanh `q_chain_done`, in dòng `#CURVE7,...` / `#ZIGZAG,...` kèm mã `res`/`step` qua `UART_Print`) |
 | `Back_Update(head_err)` (nội bộ) | [ngắt] | Mới 30/11/2026: máy 3 pha `BA_APPROACH` → `BA_PUSH` → `BA_SETTLE` lùi áp tường sau (có điều kiện `BACK_ARM_FRAC` 0,75 / `BACK_ARM_MS` 400 ms, chạm giả `BACK_FALSE_MM` 4 mm tối đa 3 lần, lệch lực `BACK_PUSH_EXTRA` 400 chỉ trong `BACK_PUSH_EXTRA_MS` 400 ms đầu) |
 | `Robot_Heading()` | cả hai | `yaw_scale × yaw_angle` (độ, dương = trái, không quấn) |
 | `Robot_Distance()` (nội bộ) | cả hai | Quãng tâm xe = (dist trái + dist phải) / 2 |
@@ -374,7 +380,9 @@ Từ 30/11/2026 (`#if APP_MAZE`), `solving_maze.c` không còn giữ `Maze_Step(
 | :--- | :--- |
 | `Maze_Init()` | `Map_Init`, xe (0,0) Bắc, `SEARCH_GOAL`, xóa thống kê và cờ |
 | `Maze_StartContinue(x, y, h)` | Giữ bản đồ; đặt ô / hướng (ngoài phạm vi → 0); ô đích → `SEARCH_START`, không → `SEARCH_GOAL`; xóa thống kê |
-| `Maze_StartSpeedRun()` | `Maze_HasPath()` sai → false. Đúng → xe (0,0) Bắc, `SPEED_RUN`, `run_cells` = 0, true |
+| `Maze_StartSpeedRun()` | `Maze_HasPath()` sai → false. Đúng → xe (0,0) Bắc, `SPEED_RUN`, `run_cells` = 0, gọi `Flood_Fill` (dự phòng 4 hướng) rồi `RunQueue_Build()` biên dịch hàng đợi chạy chéo `run_queue[128]` (`Edge_Dijkstra_Plan` khi `MAZE_EDGE_DIJKSTRA = 1`, dự phòng `Path_CompileDiagonal`), trả true |
+| `Maze_GetRunQueueLen()` / `Maze_GetRunSeg(idx)` | Mới 09/12/2026: trả số phần tử `rq_len` và con trỏ `const RunSeg_t *` cho `Arbiter_DispatchQueueSeg()` trong `robot_hsm.c` |
+| `Edge_Dijkstra_Plan()` / `Path_CompileDiagonal()` / `RunQueue_FinalizeSpeeds()` (nội bộ) | Mới 09/12/2026: tìm tuyến tối ưu thời gian vật lý trên `3072` trạng thái cạnh có hướng (`Ed_Step`, `Ed_BuildCostTable`) hoặc biên dịch trượt cửa sổ từ đường 4 hướng, gộp `pre_mm`/`post_mm` vào `run_queue[128]` (`RunQueue_EmitFromActs`) và duyệt ngược vận tốc thoát từng đoạn |
 | `Maze_StartReturn()` | Đặt `RETURN`, `pending_uturn = true` (sẽ quay 180° ở lần `Maze_OnEnterDecide` kế tiếp) |
 | `Maze_OnPauseRecordPose(interrupted)` | Chốt vị trí theo trạng thái HSM bị ngắt (`GRP_RUN_STRAIGHT`/`GRP_RUN_CURVE` → `Curve_SetPosition`/`Straight_FromCorner`/`Straight_SetPosition`; khác → giữ ô + hướng), đặt `maze_report = MAZE_STATE_PAUSED` |
 | `Maze_OnResume()` | Xóa `act`, `st_curving`, đặt `maze_report = MAZE_STATE_DECIDE_PATH` |
@@ -401,7 +409,7 @@ Dịch vụ hỗ trợ HSM (`#if APP_MAZE`): từ 30/11/2026, máy trạng thái
 | `MM_DirName(d)` / `MM_ModeName(mode)` | [chính] | Tên hướng (`Bac`/`Dong`/`Nam`/`Tay`) và mô tả mode |
 | `MM_UI_Debounce_ISR(tick, *evt)` | [ngắt] TIM9 | Đọc `adc_value[1]` thô: `< 2700` (`UI_IR_RELEASE_RAW`) → `EVT_UI_IR_RELEASED` & arm lại; `> 3300` (`UI_IR_PRESS_RAW`) liên tục 30 ms (`UI_DEBOUNCE_MS`) → `EVT_UI_IR_PRESSED` |
 | `MM_HandOnLeftEye()` | cả hai | Trả `1` nếu `adc_value[1] >= UI_IR_RELEASE_RAW` (**2700**) |
-| `MM_EncSlip_ISR(active)` | [ngắt] TIM9 | Kiểm tra mất tải (`PICKUP_ENC_ENABLE = 1`): bánh nhanh hơn `ref` > 120 mm/s (`ref > 50`) liên tục `PICKUP_ENC_MS` (30 ms) |
+| `MM_EncSlip_ISR(active)` | [ngắt] TIM9 | Kiểm tra mất tải (`PICKUP_ENC_ENABLE = 1`): từ 08/12/2026 chỉ xét bánh vượt tốc (`meas − ref > 120 mm/s` liên tục 30 ms) khi vận tốc đặt **không giảm** (`ref >= prev_ref − 1` tiến / `<= prev_ref + 1` lùi) và PWM đang đẩy cùng chiều — triệt tiêu báo nhầm khi phanh `4500 mm/s²` ở MODE 2 |
 | `MM_Still_Restart_ISR()` / `MM_Still_Holding_ISR()` | [ngắt] TIM9 | Chụp mốc 4 kênh IR lọc + quãng 2 bánh; trả `1` khi bánh ≤ 1 mm, rung ≤ 4 mg, `\|yaw_rate_dps\|` ≤ 2 °/s, 4 IR không đổi quá max(25, 8 %) |
 
 ---
@@ -410,12 +418,12 @@ Dịch vụ hỗ trợ HSM (`#if APP_MAZE`): từ 30/11/2026, máy trạng thái
 
 | Hàm | Mô tả |
 | :--- | :--- |
-| `Slot_Addr(i)`, `Word_At(addr)`, `Slot_Blank(i)` (nội bộ) | Địa chỉ ô = 0x08060000 + i × 280; đọc 1 word; ô trống khi cả 70 word = 0xFFFFFFFF |
+| `Slot_Addr(i)`, `Word_At(addr)`, `Slot_Blank(i)` (nội bộ) | Địa chỉ ô = 0x08060000 + i × 288 (v2); đọc 1 word; ô trống khi cả 72 word = 0xFFFFFFFF |
 | `Crc32(p, n)` (nội bộ) | CRC-32 đa thức đảo 0xEDB88320, khởi tạo 0xFFFFFFFF, đảo bit kết quả, tính từng bit (không bảng) |
-| `Rec_Valid(r)` (nội bộ) | Đúng magic, version 1, `record_size` 280 và CRC của 276 byte đầu |
-| `Scan(*latest, *seq, *next_free)` (nội bộ) | Đi tới ô đầu tiên có word đầu = 0xFFFFFFFF (`next_free`, = 468 nếu đầy); dò ngược tìm ô hợp lệ gần nhất (`latest`, `seq`) |
-| `Flash_LoadMap(out)` | `Scan`; không có ô hợp lệ → `FLASH_EMPTY`; có → chép 280 byte, `FLASH_OK` |
-| `Flash_SaveMap(rec)` | `Scan`; điền magic, version, size, `sequence = seq + 1`, CRC; bỏ qua ô còn rác; Unlock; đầy (hoặc `FLASH_ERASE_EVERY_SAVE`) → xóa sector, ô 0; ghi 70 word; Lock; xả cache dữ liệu; so sánh lại → `FLASH_OK` / `FLASH_ERR_ERASE` / `FLASH_ERR_PROGRAM` / `FLASH_ERR_VERIFY` |
+| `Rec_Valid(r)` (nội bộ) | Đúng magic, version 2 (`record_size` 288, CRC 284 byte đầu) hoặc tương thích ngược version 1 (`280` byte, CRC 276 byte đầu) |
+| `Scan(*latest, *seq, *next_free)` (nội bộ) | Đi tới ô đầu tiên có word đầu = 0xFFFFFFFF (`next_free`, = 455 nếu đầy); dò ngược tìm ô hợp lệ gần nhất (`latest`, `seq`) |
+| `Flash_LoadMap(out)` | `Scan`; không có ô hợp lệ → `FLASH_EMPTY`; có → chép 288 byte (v2 có `led_ctr_*`, hoặc đọc tương thích từ v1 280 byte), `FLASH_OK` |
+| `Flash_SaveMap(rec)` | `Scan`; điền magic, version 2, size 288, `sequence = seq + 1`, CRC; bỏ qua ô còn rác; Unlock; đầy / gặp v1 cũ / `FLASH_ERASE_EVERY_SAVE` → xóa sector, ô 0; ghi 72 word; Lock; xả cache dữ liệu; so sánh lại → `FLASH_OK` / `FLASH_ERR_ERASE` / `FLASH_ERR_PROGRAM` / `FLASH_ERR_VERIFY` |
 | `Flash_EraseMap()` | Unlock, xóa sector 7, Lock, xả cache |
 | `Flash_ResultName(r)` | "OK", "TRONG", "LOI XOA", "LOI GHI", "LOI DOC LAI" |
 
