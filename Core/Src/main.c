@@ -21,6 +21,7 @@
 #include "mode_manager.h"   // dịch vụ còi PB8 / chọn mode / Flash cho HSM
 #include "robot_hsm.h"      // HSM: 1 biến trạng thái g_robot.state, ngắt TIM9 = Robot_ISR_2ms_Update (APP_MAZE 1)
 #include "motor_char.h"     // bài đo đặc tính động cơ mới + PID vận tốc (Motor_Char_Sequence)
+#include "hw_tests.h"       // bài test phần cứng (APP_TESTS, app_config.h): MPU6500_Test, vùng đệm chung
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -288,6 +289,9 @@ int main(void)
  // Back_Align_Test(6);
   while (1)
   {
+#if APP_MAZE && !APP_TESTS
+	  Robot_MainExecute();                // Cấu hình Maze_Run (app_config.h): HSM, không chặn, KHÔNG thêm HAL_Delay
+#else
 	 // Maze_FullExplore_Loop_Test(0.0f);  // 0 = mặc định 800 mm/s (vào/ra cua 400 mm/s, 15 lần rẽ áp tường như MODE 1)
 	 // Wall_Scan_4Cells_Test(2000.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
 	// Max_Accel_Brake_Test();            // 5 ô tăng tốc lên 4 m/s (900 mm) + 3 ô phanh về 0 (540 mm), PID MODE 2 + MPU6500
@@ -340,6 +344,7 @@ int main(void)
 //	  print_LED();
 	 
 	  // 2s để bỏ tay ra, xe nằm yên trên sàn
+#endif /* APP_MAZE && !APP_TESTS */
 
 
 
@@ -926,12 +931,17 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
     {
         // Nhịp điều khiển 2ms (ngắt TIM1_BRK_TIM9). Chỉ gọi hàm không chặn, không in USB ở đây.
 #if APP_MAZE
+#if APP_TESTS
         if (test_override_isr != 0U) {
             // Bài test độc lập (Motor_Char_Sequence / Straight_Test / Curve_Test...) tạm mượn ngắt TIM9
             Motor_Speed_Tick();
+#if APP_TEST_MOTOR_CHAR
             Motor_Char_Tick();
+#endif
             MPU6500_Tick();
-        } else {
+        } else
+#endif /* APP_TESTS */
+        {
             // HSM (robot_hsm.c), đúng 4 bước: cảm biến + cờ lỗi -> bộ phân xử (người ghi duy nhất g_robot.state)
             // -> động cơ theo vỏ bọc trạng thái -> DMA đọc IMU
             Robot_ISR_2ms_Update();
@@ -939,8 +949,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
 #else
         // Bản test: 1. Đọc encoder + PID vận tốc động cơ (pid.c, API chặn cũ cho các bài test)
         Motor_Speed_Tick();
+#if APP_TEST_MOTOR_CHAR
         // 1b. Bài đo động cơ (motor_char.c): chạy chương trình đo + ghi log, không làm gì khi không đo
         Motor_Char_Tick();
+#endif
         // 2. Ra lệnh đọc IMU bằng DMA; đọc xong HAL gọi HAL_I2C_MemRxCpltCallback (mpu6500.c)
         MPU6500_Tick();
 #endif

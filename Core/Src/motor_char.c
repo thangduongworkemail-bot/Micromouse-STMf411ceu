@@ -15,6 +15,10 @@
   */
 #include "motor_char.h"
 #include "pid.h"
+
+#if APP_TEST_MOTOR_CHAR   /* app_config.h: APP_TESTS = 0 -> file rỗng, 0 byte RAM */
+
+#include "hw_tests.h"       // Vùng đệm chung (log mẫu)
 #include "mpu6500.h"
 #include "adc.h"
 #include "mode_manager.h"   // BUZZER_PORT / BUZZER_PIN / BUZZER_ON / BUZZER_OFF
@@ -34,6 +38,8 @@ typedef struct {
     uint8_t test;              /* Số bài */
 } CharSample;
 _Static_assert(sizeof(CharSample) == 16U, "CharSample phai 16 byte");
+HWT_ASSERT_FITS(CharSample, CHAR_LOG_SIZE + (uint32_t)HWT_SPIN_BYTES / 16U);
+_Static_assert(sizeof(CharSample) * CHAR_LOG_SIZE == HWT_CHAR_BASE_BYTES, "HWT_CHAR_BASE_BYTES khac ch_log cu");
 
 #define CHAR_SEG_MASK   0x3FU
 #define CHAR_F_LIFTED   0x40U  /* robot_lifted: động cơ bị khóa */
@@ -77,10 +83,10 @@ typedef struct {
 
 typedef void (*CharOut)(const char *s);
 
-static CharSample        ch_log[CHAR_LOG_SIZE];
-static CharSample       *ch_ext = NULL;           /* Bộ đệm mượn của Gyro_Spin_Calibrate */
-static uint32_t          ch_ext_n = 0U;
-static uint32_t          ch_cap = CHAR_LOG_SIZE;
+/* Log mẫu: vùng đệm chung (hw_tests.c, chủ HWT_OWNER_MOTOR_CHAR), NULL = ngắt không ghi. Dung lượng như cũ:
+   CHAR_LOG_SIZE (ch_log tĩnh trước đây) + 36000 B (bộ đệm mượn của Gyro_Spin_Calibrate) = 4650 mẫu */
+static CharSample       *ch_log = NULL;
+static uint32_t          ch_cap = 0U;
 static volatile uint32_t ch_total = 0U;           /* Số mẫu đã ghi (mọi bài) */
 static CharTest          ch_tests[CHAR_N_TESTS];
 static CharTest         *ch_cur = &ch_tests[0];   /* Bài đang chạy / đang phân tích */
@@ -107,7 +113,7 @@ static float   sug_ks_floor[2], sug_kf_floor[2];  /* PWM xác lập của bài P
 static float   sug_tau[2];                        /* s */
 static uint8_t sug_gains_applied = 0U;           /* Như CharTest.gains_sug của bài 5 */
 
-static CharSample *Rec(uint32_t i) { return (i < CHAR_LOG_SIZE) ? &ch_log[i] : &ch_ext[i - CHAR_LOG_SIZE]; }
+static CharSample *Rec(uint32_t i) { return &ch_log[i]; }
 
 /* ===== In qua USB: gom dòng thành gói ~500 byte, gửi kiểu chờ (CDC_WriteWait), không mất dòng ===== */
 static char     usb_buf[512];
@@ -267,7 +273,7 @@ void Motor_Char_Tick(void)
     // 4. Ghi mẫu
     if (++ch_decim_cnt >= t->decim) {
         ch_decim_cnt = 0U;
-        if (ch_total < ch_cap) {
+        if ((ch_log != NULL) && (ch_total < ch_cap)) {
             CharSample *s = Rec(ch_total);
             s->cnt_l = (int16_t)ch_pos_l;
             s->cnt_r = (int16_t)ch_pos_r;
@@ -289,15 +295,13 @@ void Motor_Char_Tick(void)
 }
 
 uint8_t Motor_Char_Running(void) { return ch_running; }
-void *Motor_Char_BorrowBuffer(uint32_t *bytes)
+/* Gỡ con trỏ log (tắt ngắt): ngắt không ghi nữa, số liệu vẫn nằm trong vùng đệm cho Motor_Char_Poll */
+static void Char_Detach(void)
 {
-    if (ch_running != 0U) {
-        *bytes = 0U;
-        return NULL;
-    }
-    ch_seq_done = 0U;                             /* Không in lại số cũ (đã bị ghi đè) */
-    *bytes = (uint32_t)sizeof(ch_log);
-    return ch_log;
+    __disable_irq();
+    ch_active = 0U;
+    ch_log = NULL;
+    __enable_irq();
 }
 
 /* ===== Phân tích (bài ch_cur) ===== */
@@ -1066,13 +1070,16 @@ static void Char_DumpAll(void)
 
 void Motor_Char_Sequence(uint8_t tests)
 {
-    uint32_t bytes = 0U;
-    void *p = Spin_BorrowBuffer(&bytes);
+    const uint32_t cap = CHAR_LOG_SIZE + (uint32_t)HWT_SPIN_BYTES / (uint32_t)sizeof(CharSample);
+    CharSample *buf = (CharSample *)HwTest_BufAcquire(HWT_OWNER_MOTOR_CHAR, cap * (uint32_t)sizeof(CharSample));
     const uint8_t prev_ovr = test_override_isr;
-    ch_ext   = (CharSample *)p;
-    ch_ext_n = (p != NULL) ? (uint32_t)(bytes / sizeof(CharSample)) : 0U;
-    ch_cap   = CHAR_LOG_SIZE + ch_ext_n;
+    ch_seq_done = 0U;
+    __disable_irq();                                     /* Gắn con trỏ log (ngắt chỉ ghi khi ch_active = 1) */
+    ch_active = 0U;
+    ch_log   = buf;
+    ch_cap   = (buf != NULL) ? cap : 0U;
     ch_total = 0U;
+    __enable_irq();
     memset(ch_tests, 0, sizeof(ch_tests));
     sug_sweep_ok = sug_floor_ok = sug_tau_ok = sug_tau_floor = sug_gains_applied = 0U;
 
@@ -1102,6 +1109,7 @@ void Motor_Char_Sequence(uint8_t tests)
     test_override_isr = prev_ovr;
     ch_seq_done = 1U;
     Char_DumpAll();
+    Char_Detach();
 }
 
 void Motor_Char_Poll(void)
@@ -1110,6 +1118,15 @@ void Motor_Char_Poll(void)
     if (!ch_seq_done) return;
     if (cdc_rx_count != rx_seen) {                       // Máy tính gửi ký tự bất kỳ: in lại
         rx_seen = cdc_rx_count;
+        CharSample *buf = (CharSample *)HwTest_BufPeek(HWT_OWNER_MOTOR_CHAR);
+        if (buf == NULL) {                               // Bài khác đã mượn vùng đệm: số cũ bị ghi đè
+            ch_seq_done = 0U;
+            return;
+        }
+        ch_log = buf;                                    // Chỉ đọc: ch_active = 0, ngắt không ghi
         Char_DumpAll();
+        Char_Detach();
     }
 }
+
+#endif /* APP_TEST_MOTOR_CHAR */

@@ -107,6 +107,10 @@ enum {
 #define FEAT_BUZZER              (1UL << 10)  /* 0: còi im, các trạng thái chờ còi xong ngay */
 #define FEAT_UART_TELEMETRY      (1UL << 11)  /* 0: không in UART, không nhận lệnh UART (không chặn main) */
 #define FEAT_WALL_AVOID          (1UL << 12)  /* 0: tắt né tường tức thời (Wall_Avoid, pid.c) - thêm ngoài đặc tả */
+/* 1: log chẩn đoán mê cung (11/12/2026): ghi + in flag trace lúc lỗi (cần APP_MAZE_LOG = 1 lúc dịch), tự gửi bản đồ
+ * qua HC-05 khi xong lượt / khi lỗi. Mặc định TẮT (không có trong FEAT_DEFAULT): gửi 'L' qua UART lúc ST_IDLE_READY
+ * để bật / tắt (in MAZE_LOG=ON / OFF). Máy tính xin bản đồ ('M' của maze_viewer.py) vẫn chạy khi tắt */
+#define FEAT_MAZE_LOG            (1UL << 13)
 /* Mặc định: tất cả BẬT trừ va chạm (ngưỡng COLLISION_* chưa hiệu chỉnh trên xe) và căn tường trước (người dùng 01/12/2026:
  * tắt; solving_maze.h MAZE_ALIGN_ON_FRONT_WALL 0 cũng không gửi lệnh nữa) */
 #define FEAT_DEFAULT             (FEAT_MOTOR_OUTPUT | FEAT_LIFT_DETECT | FEAT_ENC_SLIP_DETECT | FEAT_WALL_PID | \
@@ -187,7 +191,8 @@ enum {
  * thời điểm, trạng thái mới <- trạng thái trước, event_flags / cmd_flags vừa ăn, fault_flags, kết quả chuyển động
  * (MRES_*), chain_status, err_code. Vào ST_ERR_LOG_SAVE (mọi lỗi trừ chọn mode sai) luồng chính in HSM_TRACE_DUMP_N bản
  * ghi gần nhất qua UART (FEAT_UART_TELEMETRY) giữa #TRACE_BEGIN / #TRACE_END, thời gian = ms TRƯỚC lúc in, tên trạng thái
- * và tên cờ bằng chữ. 9600 baud: ~60 ms / dòng -> 64 dòng ~4 s (xe đứng phanh, ngắt vẫn chạy). Lúc in không ghi thêm */
+ * và tên cờ bằng chữ. 9600 baud: ~60 ms / dòng -> 64 dòng ~4 s (xe đứng phanh, ngắt vẫn chạy). Lúc in không ghi thêm.
+ * Từ 11/12/2026: chỉ dịch khi APP_MAZE_LOG = 1 (app_config.h), chỉ ghi / in khi FEAT_MAZE_LOG bật */
 #define HSM_TRACE_N              128U               /* Số bản ghi giữ trong RAM (16 B / bản ghi) */
 #define HSM_TRACE_DUMP_N         64U                /* In tối đa chừng này bản ghi gần nhất khi lỗi (<= HSM_TRACE_N) */
 

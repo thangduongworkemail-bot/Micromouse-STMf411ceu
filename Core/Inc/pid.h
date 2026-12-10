@@ -8,7 +8,16 @@
 #define PID_H
 
 #include "main.h"
-#include "app_config.h"     // APP_OLD_TESTS
+#include "app_config.h"     // APP_MAZE, APP_TESTS, APP_TEST_*, APP_OLD_TESTS
+
+// Bài test độc lập tạm mượn ngắt TIM9 (chạy được cả khi APP_MAZE = 1): main.c / robot_hsm.c chạy Motor_Speed_Tick thay
+// cho HSM khi cờ này bật. APP_TESTS = 0: không có cờ, TEST_OVR_ACTIVE() luôn 0 (nhánh test bị bỏ lúc dịch)
+#if APP_TESTS
+extern volatile uint8_t test_override_isr;
+#define TEST_OVR_ACTIVE()     (test_override_isr != 0U)
+#else
+#define TEST_OVR_ACTIVE()     (0)
+#endif
 
 // ===== PID VẬN TỐC ĐỘNG CƠ =====  (CONTROL_DT = 2ms nằm trong main.h)
 // Đường kính HIỆU DỤNG từng bánh (mm): bánh cao su bị nén dưới sức nặng xe nên lăn nhỏ hơn 30mm danh định.
@@ -404,7 +413,6 @@ void Motor_SetPWM(int32_t left, int32_t right);   // Duty trực tiếp (test ta
 // ===== GỌI TRONG NGẮT =====
 void Motor_Speed_Tick(void);              // Ngắt TIM9 mỗi 2ms: đọc encoder + chạy PID vận tốc
 void Motor_EncoderCounts(uint16_t *left, uint16_t *right);   // Số đếm Motor_Speed_Tick vừa đọc (thô)
-void *Spin_BorrowBuffer(uint32_t *bytes);  // Mượn bộ đệm Gyro_Spin_Calibrate (36KB) khi nó không chạy, NULL nếu đang chạy
 
 // ===== PID =====
 #define PID_KS_BLEND_MMS      20.0f           // Vùng dốc tuyến tính làm mượt bước nhảy Ks / Ks_rev quanh setpoint = 0 (mm/s)
@@ -920,7 +928,6 @@ void Straight_Test_Poll(void);            // Gọi trong while(1): máy tính g�
 #define WALL_SCAN_TEST_CELLS       4U
 #define WALL_SCAN_TEST_DIST_MM     ((float)WALL_SCAN_TEST_CELLS * CURVE_CELL_MM)   // 720.0 mm
 #define WALL_SCAN_DEFAULT_MMS      400.0f
-extern volatile uint8_t test_override_isr;
 void Wall_Scan_4Cells_Test(float speed_mms);
 
 // BÀI TEST TĂNG TỐC TỐI ĐA 5 Ô (900 mm) LÊN 4 m/s + GIẢM TỐC 3 Ô (540 mm) VỀ 0 DÙNG PID MODE 2 (MPROF_RUN):
@@ -928,7 +935,7 @@ void Wall_Scan_4Cells_Test(float speed_mms);
 // heading_kp/kd = 28/0.8, ramp = 8000 mm/s^2 có Ramp_AccelLimit chừa 200 PWM cho lái):
 //   - 5 ô đầu (900 mm): tăng tốc kín vòng theo PID MODE 2 tới đích MAX_PERF_TARGET_MMS (4000 mm/s = 4 m/s, giữ hướng MPU6500).
 //   - 3 ô tiếp theo (540 mm, tiếp tục phanh tới khi dừng hẳn): phanh kín vòng về 0 m/s theo PID MODE 2 (giữ hướng MPU6500).
-// Ghi toàn bộ dữ liệu mỗi 2 ms (500 Hz) vào RAM (Spin_BorrowBuffer) rồi gửi toàn bộ CSV + tóm tắt qua USART.
+// Ghi toàn bộ dữ liệu mỗi 2 ms (500 Hz) vào RAM (vùng đệm chung hw_tests.c) rồi gửi toàn bộ CSV + tóm tắt qua USART.
 // Lưu ý: cần sàn trống tối thiểu ~2.0–2.2 m (900 mm tăng tốc + 540 mm giảm tốc + dự phòng).
 #define MAX_PERF_ACCEL_CELLS       5U
 #define MAX_PERF_BRAKE_CELLS       3U

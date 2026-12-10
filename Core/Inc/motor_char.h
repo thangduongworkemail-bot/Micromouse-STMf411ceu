@@ -64,7 +64,8 @@
 #define CHAR_AUTO_GAINS        1        /* 1: trước bài 5 nạp hệ số đề xuất (RAM), 0: dùng hệ số trong pid.c */
 #define CHAR_USB_TIMEOUT_MS    1000U    /* In CSV: máy tính không đọc trong chừng này -> dừng in, chờ xin lại */
 
-/* Bộ nhớ log: CHAR_LOG_SIZE mẫu riêng + mượn bộ đệm Gyro_Spin_Calibrate (36 KB = 2250 mẫu), 16 byte / mẫu */
+/* Bộ nhớ log: vùng đệm chung hw_tests.c, CHAR_LOG_SIZE mẫu + 36 KB (2250 mẫu) như trước 11/12/2026, 16 byte / mẫu.
+   Dịch khi APP_TEST_MOTOR_CHAR = 1 (app_config.h) */
 #define CHAR_LOG_SIZE          2400U    /* 37.5 KB. Cả 5 bài cần tối đa ~4500 mẫu */
 #define CHAR_IMU_DIV           32       /* Gia tốc kế ghi (thô - mốc đầu bài) / 32: 7.8 mg / đơn vị, +-1 g */
 
@@ -105,8 +106,5 @@ void    Motor_Char_Sequence(uint8_t tests); /* Chặn: các bài được bật 
                                                rồi chờ máy tính mở cổng COM USB và in CSV */
 void    Motor_Char_Poll(void);              /* Gọi liên tục trong while(1): máy tính gửi 1 ký tự qua USB -> in lại */
 uint8_t Motor_Char_Running(void);           /* Bài đang chạy (1-5), 0 = không chạy */
-/* Cho bài test khác (Curve_Test, pid.c) mượn bộ đệm ch_log (CHAR_LOG_SIZE x 16 byte) khi không có bài nào đang chạy.
-   NULL nếu đang chạy. Số liệu motor_char chưa in lại sẽ bị ghi đè */
-void *Motor_Char_BorrowBuffer(uint32_t *bytes);
 
 #endif /* MOTOR_CHAR_H */

@@ -40,7 +40,9 @@ RobotContext_t g_robot = {
 /* Riêng ngắt (bộ phân xử): kết quả chuyển động pid.c vừa báo, lý do vào BRAKE, cua nối, bộ đếm */
 static uint8_t  isr_pending_mres = MRES_NONE;      /* Robot_MotionReport ghi, bộ phân xử đọc */
 
-/* Ghi vết cờ (robot_hsm.h HSM_TRACE_*): ngắt ghi vào trace_buf (vòng), luồng chính in khi lỗi */
+#if APP_MAZE_LOG
+/* Ghi vết cờ (robot_hsm.h HSM_TRACE_*): ngắt ghi vào trace_buf (vòng), luồng chính in khi lỗi.
+ * Dịch khi APP_MAZE_LOG = 1 (app_config.h), ghi / in khi FEAT_MAZE_LOG bật lúc chạy */
 typedef struct {
     uint32_t tick;                 /* g_robot.tick_2ms */
     uint16_t st, prev;             /* Trạng thái sau quyết định <- trước quyết định */
@@ -53,6 +55,7 @@ static volatile uint16_t trace_head   = 0U;       /* Chỗ ghi kế tiếp */
 static volatile uint16_t trace_count  = 0U;       /* Số bản ghi hợp lệ (<= HSM_TRACE_N) */
 static volatile uint8_t  trace_frozen = 0U;       /* Luồng chính đang in: ngắt không ghi */
 static uint32_t          trace_last_flt = 0U;
+#endif /* APP_MAZE_LOG */
 static uint8_t  brake_reason     = MRES_DONE;      /* Kết quả trả về ST_RUN_DECIDE khi BRAKE xong */
 static uint8_t  curve_chained    = 0U;             /* Cua hiện tại nối từ đoạn thẳng (ra cung -> CRUISE) */
 static uint8_t  back_ok          = 0U;             /* Lùi ép tường sau thành công (tới BACK_FWD) */
@@ -714,12 +717,14 @@ static void Motor_Reflex_ISR(void)
 }
 
 /* Ghi vết (trong ngắt, ngay sau bộ phân xử): chỉ khi có cờ sự kiện / lệnh, cờ lỗi đổi hoặc trạng thái đổi. Sự kiện /
- * lệnh lấy TRƯỚC khi bộ phân xử ăn; cờ lỗi lấy SAU (gồm FAULT_MOTION_TIMEOUT / ABORT bộ phân xử vừa chốt) */
+ * lệnh lấy TRƯỚC khi bộ phân xử ăn; cờ lỗi lấy SAU (gồm FAULT_MOTION_TIMEOUT / ABORT bộ phân xử vừa chốt).
+ * APP_MAZE_LOG = 0: rỗng. FEAT_MAZE_LOG tắt (mặc định): không ghi */
+#if APP_MAZE_LOG
 static void Trace_Log(RobotState_t st0, uint32_t evt, uint32_t cmd, uint8_t mres)
 {
     const uint32_t flt = g_robot.fault_flags;
     HsmTraceRec *r;
-    if (trace_frozen != 0U) {
+    if ((trace_frozen != 0U) || !FEAT_IS_ON(FEAT_MAZE_LOG)) {
         return;
     }
     if (((evt | cmd) == 0U) && (flt == trace_last_flt) && (g_robot.state == st0)) {
@@ -742,14 +747,25 @@ static void Trace_Log(RobotState_t st0, uint32_t evt, uint32_t cmd, uint8_t mres
         trace_count++;
     }
 }
+#else
+static inline void Trace_Log(RobotState_t st0, uint32_t evt, uint32_t cmd, uint8_t mres)
+{
+    (void)st0;
+    (void)evt;
+    (void)cmd;
+    (void)mres;
+}
+#endif /* APP_MAZE_LOG */
 
 void Robot_ISR_2ms_Update(void)
 {
+#if APP_TESTS
     if (test_override_isr != 0U) {                 /* Bài test độc lập tạm mượn ngắt TIM9 (không ghi g_robot.state) */
         Motor_Speed_Tick();
         MPU6500_Tick();
         return;
     }
+#endif
     Sensors_And_Faults_Update_ISR();               /* 1 */
     {
         const RobotState_t st0 = g_robot.state;    /* Cờ trước khi bộ phân xử ăn -> ghi vết */
@@ -800,6 +816,7 @@ static const char *Err_Name(uint8_t e)
     return (e < (uint8_t)(sizeof(names) / sizeof(names[0]))) ? names[e] : "?";
 }
 /* ----- In ghi vết cờ (robot_hsm.h HSM_TRACE_*) ----- */
+#if APP_MAZE_LOG
 static const char *St_Short(uint16_t s)
 {
     switch (s) {
@@ -864,7 +881,7 @@ static void Trace_Dump(void)
     static const char *const chain_n[4] = { "-", "CHO", "NHAN", "TU_CHOI" };
     uint16_t n, i;
     uint32_t now;
-    if (!FEAT_IS_ON(FEAT_UART_TELEMETRY)) {
+    if (!FEAT_IS_ON(FEAT_UART_TELEMETRY) || !FEAT_IS_ON(FEAT_MAZE_LOG)) {
         return;
     }
     trace_frozen = 1U;                             /* Ngắt thôi ghi: trace_head / trace_count đứng yên lúc in */
@@ -898,6 +915,11 @@ static void Trace_Dump(void)
     Main_Print("#TRACE_END\r\n");
     trace_frozen = 0U;
 }
+#else
+static inline void Trace_Dump(void)          /* APP_MAZE_LOG = 0: không có ghi vết */
+{
+}
+#endif /* APP_MAZE_LOG */
 /* Lý do ST_PREP_WAIT_SAFE chưa xong (để in) */
 static const char *Prep_WaitReason(uint32_t flt)
 {
@@ -949,8 +971,15 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
             ui_beeps_played = 0U;
             Main_Print("SAN SANG: che IR trai 1 lan = MODE 1 do tiep, 2 lan = MODE 2 chay nhanh, 3 lan = MODE 3 do moi\r\n");
         }
-        if (FEAT_IS_ON(FEAT_UART_TELEMETRY) && (UART_TryRead() >= 0)) {
-            Maze_SendMap();                        /* maze_viewer.py xin bản đồ (~1 s ở 9600 baud, xe đứng yên) */
+        if (FEAT_IS_ON(FEAT_UART_TELEMETRY)) {
+            const int rx = UART_TryRead();
+            if ((rx == (int)'L') || (rx == (int)'l')) {  /* Bật / tắt log mê cung (FEAT_MAZE_LOG) */
+                const bool on = !FEAT_IS_ON(FEAT_MAZE_LOG);
+                Robot_SetFeature(FEAT_MAZE_LOG, on);
+                Main_Print(on ? "MAZE_LOG=ON\r\n" : "MAZE_LOG=OFF\r\n");
+            } else if (rx >= 0) {
+                Maze_SendMap();                    /* maze_viewer.py xin bản đồ ('M', ~1 s ở 9600 baud, xe đứng yên) */
+            }
         }
         break;
     case ST_UI_BEEP_COUNT:
@@ -1075,7 +1104,7 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                 MM_Save_Map(FLASH_SAVE_EXPLORED);  /* Dò xong (MODE 1 / 3). MODE 2 về nhà: map không đổi, không ghi */
             }
             Main_Print("Xong luot: da ve o xuat phat\r\n");
-            if (FEAT_IS_ON(FEAT_UART_TELEMETRY)) {
+            if (FEAT_IS_ON(FEAT_UART_TELEMETRY) && FEAT_IS_ON(FEAT_MAZE_LOG)) {   /* Tự gửi: chỉ khi bật log ('L') */
                 Maze_SendMap();
             }
             run_active = false;
@@ -1140,8 +1169,8 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                 if (g_robot.run_mode != (uint8_t)MODE_2) {
                     MM_Save_Map(FLASH_SAVE_ERROR); /* MODE 2 bản đồ cố định: không ghi đè Flash khi lỗi */
                 }
-                if (FEAT_IS_ON(FEAT_UART_TELEMETRY)) {
-                    Maze_SendMap();                /* Xe đứng yên: gửi bản đồ để xem chỗ hỏng */
+                if (FEAT_IS_ON(FEAT_UART_TELEMETRY) && FEAT_IS_ON(FEAT_MAZE_LOG)) {
+                    Maze_SendMap();                /* Xe đứng yên: gửi bản đồ để xem chỗ hỏng (bật log: 'L') */
                 }
             }
             run_active = false;

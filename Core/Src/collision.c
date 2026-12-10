@@ -8,6 +8,7 @@
   ******************************************************************************
   */
 #include "collision.h"
+#include "app_config.h"     /* APP_MAZE_LOG: log dạng sóng */
 #include "main.h"           /* HAL_GetTick, UART_Print, __disable_irq */
 #include <math.h>           /* sqrtf */
 #include <stdio.h>          /* snprintf */
@@ -38,8 +39,9 @@ static float    cl_d, cl_j, cl_dv;           /* Mẫu mới nhất */
 static float    cl_pk_d, cl_pk_j, cl_pk_dv;  /* Lớn nhất kể từ lần print_collision trước */
 static CollisionEvent cl_ev;
 
+#if APP_MAZE_LOG
 /* Log dạng sóng: vòng CL_LOG_N mẫu, kích lần đầu D >= COLLISION_QUIET_G (xe đang chạy), ghi thêm COLLISION_LOG_POST
- * mẫu rồi giữ nguyên tới khi Collision_LogPrint */
+ * mẫu rồi giữ nguyên tới khi Collision_LogPrint. Chỉ dịch khi APP_MAZE_LOG = 1 (app_config.h, 11/12/2026) */
 typedef struct {
     int16_t d_mg, j_mg, dv_mms;
     uint8_t flags;                           /* bit0 armed, bit1 D >= ngưỡng, bit2 báo va chạm ở mẫu này */
@@ -49,18 +51,21 @@ static uint16_t cl_log_w;                    /* Vị trí ghi tiếp (cũ nhất
 static uint16_t cl_log_post;
 static volatile uint8_t cl_log_state;        /* 0 chờ kích, 1 đang ghi phần sau, 2 xong (chờ in) */
 static uint32_t cl_log_t0;
+#endif /* APP_MAZE_LOG */
 static char msg[96];                         /* Bộ đệm in của module này */
 
 static float CL_Median3(float a, float b, float c)
 {
     return fmaxf(fminf(a, b), fminf(fmaxf(a, b), c));
 }
+#if APP_MAZE_LOG
 static int16_t CL_Sat16(float x)
 {
     if (x > 32767.0f) return 32767;
     if (x < -32768.0f) return -32768;
     return (int16_t)x;
 }
+#endif
 
 void Collision_Init(void)
 {
@@ -80,9 +85,11 @@ void Collision_Init(void)
     cl_ep_d = cl_ep_j = 0.0f;
     cl_d = cl_j = cl_dv = 0.0f;
     cl_pk_d = cl_pk_j = cl_pk_dv = 0.0f;
+#if APP_MAZE_LOG
     cl_log_w = 0U;
     cl_log_post = 0U;
     cl_log_state = 0U;
+#endif
     collision_detected = 0U;
 }
 
@@ -168,6 +175,7 @@ uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3
     if (cl_d > cl_pk_d) cl_pk_d = cl_d;
     if (cl_j > cl_pk_j) cl_pk_j = cl_j;
     if (cl_dv > cl_pk_dv) cl_pk_dv = cl_dv;
+#if APP_MAZE_LOG
     if (cl_log_state != 2U) {
         CollisionLogRec *r = &cl_log[cl_log_w];
         r->d_mg   = CL_Sat16(cl_d * 1000.0f);
@@ -183,6 +191,7 @@ uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3
             cl_log_state = 2U;
         }
     }
+#endif /* APP_MAZE_LOG */
     return event;
 }
 
@@ -227,6 +236,7 @@ void print_collision(void)
              d, j, dv, pd, pj, pdv, (unsigned long)cnt, (unsigned)det);
     UART_Print(msg);
 }
+#if APP_MAZE_LOG
 uint8_t Collision_LogReady(void)
 {
     return (cl_log_state == 2U) ? 1U : 0U;
@@ -251,3 +261,13 @@ void Collision_LogPrint(void)
     cl_log_state = 0U;                       /* Cho ghi đoạn mới */
     __enable_irq();
 }
+#else
+/* APP_MAZE_LOG = 0: không có log dạng sóng (0 byte RAM) */
+uint8_t Collision_LogReady(void)
+{
+    return 0U;
+}
+void Collision_LogPrint(void)
+{
+}
+#endif /* APP_MAZE_LOG */

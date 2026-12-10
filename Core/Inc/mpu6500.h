@@ -9,6 +9,7 @@
 #define MPU6500_H
 
 #include "main.h"
+#include "app_config.h"     // APP_TEST_GYRO_CAL
 
 // ===== THANH GHI / ĐỊA CHỈ =====
 #define MPU6500_ADDR          (0x68 << 1) // Địa chỉ I2C 8-bit (0xD0) nếu AD0 nối GND
@@ -205,8 +206,24 @@ void MPU6500_Process_Data(float dt);      // Callback I2C DMA xong: tính góc
 // nhiệt độ, cờ đứng yên, các số của nhận biết nhấc xe (nghieng, vz, rung, nhac, lat, tt). Va chạm: print_collision().
 // Gọi lặp trong while(1), người gọi tự giãn nhịp. Tiêu đề in mỗi 50 dòng
 void print_mpu6500(void);
-// Đo nhiễu IMU khi tắt PWM / PWM băm xung / bánh quay, rồi theo dõi bias gyro theo nhiệt độ
-// trong temp_seconds giây (0 = bỏ qua). KÊ BÁNH LÊN. Xong chờ máy tính mở cổng COM rồi in báo cáo.
-void MPU6500_Test(uint16_t temp_seconds);
+// MPU6500_Test (đo nhiễu + theo dõi nhiệt độ) chuyển sang hw_tests.c / hw_tests.h từ 11/12/2026
+
+#if APP_TEST_GYRO_CAL
+// ===== THỐNG KÊ MẪU THÔ CHO MPU6500_Test (hw_tests.c) =====
+// Callback I2C cộng dồn từng mẫu thô (trong ngắt), luồng chính tính trung bình / độ nhiễu khi đo xong.
+// Dùng số nguyên 64 bit: cộng bình phương az (~32767^2) x 1000 mẫu vẫn chính xác tuyệt đối.
+#define IMU_CH_COUNT          7           // 7 kênh, đúng thứ tự 14 byte đọc từ thanh ghi 0x3B: ax ay az nhiệt gx gy gz
+typedef struct {
+    int64_t sum;
+    int64_t sumsq;
+    int16_t min, max;
+} IMU_ChStat;
+void     MPU6500_StatBegin(void);         // Xóa thống kê rồi bắt đầu cộng dồn (luồng chính)
+uint32_t MPU6500_StatCount(void);         // Số mẫu đã cộng
+// Dừng cộng dồn, chép kết quả. n_still: số mẫu lúc imu_still = 1
+void     MPU6500_StatEnd(IMU_ChStat out[IMU_CH_COUNT], uint32_t *n, uint32_t *n_still);
+uint32_t MPU6500_ErrorCount(void);        // Lỗi bus I2C + lệnh đọc DMA bị từ chối (từ lúc khởi động)
+float    MPU6500_GyroZCal(void);          // Offset Gz (số thô) lúc hiệu chỉnh khởi động
+#endif
 
 #endif /* MPU6500_H */
