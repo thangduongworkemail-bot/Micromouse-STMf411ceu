@@ -103,5 +103,11 @@ void       *HwTest_BufPeek(HwTestOwner owner);      // Đầu vùng đệm nếu
 // trong temp_seconds giây (0 = bỏ qua, tối đa MPU_TEMP_LOG_MAX). KÊ BÁNH LÊN. Xong chờ máy tính mở cổng COM rồi in báo cáo.
 // APP_TEST_GYRO_CAL
 void MPU6500_Test(uint16_t temp_seconds);
+// Đo thời gian ổn định mắt thu IR sau khi BẬT / TẮT LED phát (12/12/2026): quét độ trễ 'đổi LED -> ADC lấy mẫu' từ 0
+// tới d_max_us (bước step_us, mỗi điểm reps lần lấy trung bình; 0 = mặc định 1000 / 10 / 32, d_max tối đa 1000), in
+// CSV + tóm tắt qua USART1 (HC-05). Chờ 1 ký tự UART trước khi đo. Xe đứng yên, đặt vật cản trước các mắt, KHÔNG bão hòa
+// (mắt trước < ~3800: tường trước ~8-10 cm). Mất ~40 s (mặc định). Gọi trong while(1) để đo lại ở vị trí khác.
+// APP_TESTS, nên dùng bản test (APP_MAZE 0)
+void IR_Settle_Test(uint16_t d_max_us, uint16_t step_us, uint16_t reps);
 
 #endif /* HW_TESTS_H */

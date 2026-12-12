@@ -220,7 +220,7 @@ void Motor_Char_Tick(void)
         } else if ((g->flags & SEGF_GUARD) != 0U) {
             if (fabsf(ch_dist) > CHAR_FLOOR_MAX_MM) {
                 why = ABORT_DIST;
-            } else if ((g->a > 0) && (fmaxf(IR_FL_Filt(), IR_FR_Filt()) > CHAR_WALL_STOP_IR)) {
+            } else if ((g->a > 0) && (IR_F_MM() < CHAR_WALL_STOP_MM)) {
                 why = ABORT_WALL;
             }
         }

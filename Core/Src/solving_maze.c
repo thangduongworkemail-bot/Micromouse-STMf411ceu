@@ -109,7 +109,9 @@ typedef enum
     ACT_ALIGN_FRONT,    /* Căn tường trước, xong thì quay (al_deg) */
     ACT_ALIGN_BACK,     /* Lùi ép tường sau sau khi quay đầu */
     ACT_CHECKPOINT,     /* Chạm đích lúc dò: chờ lưu Flash */
-    ACT_STOP            /* Xong lượt / chờ còi đích / lỗi */
+    ACT_STOP,           /* Xong lượt / chờ còi đích / lỗi */
+    ACT_BACK_TO_CENTER  /* 11/12/2026: đang áp tường sau mà bước kế không phải đi thẳng: tiến BACK_FWD_MM ra tâm ô rồi
+                           quyết định lại ở tâm (quay tại chỗ ở -54 mm thì góc đuôi quệt tường sau) */
 } MazeAct;
 static MazeAct act = ACT_NONE;
 static uint8_t pv_new_h = DIR_N;    /* Hướng sau khi quay */
@@ -119,6 +121,11 @@ static uint8_t al_new_h = DIR_N;
 static bool    pending_uturn = false;   /* Maze_StartReturn: quay 180 độ trước */
 static bool    pv_align = false;        /* Quay đầu này để lùi ép tường định kỳ (MAZE_ALIGN_EVERY_TURNS) */
 static uint8_t turns_since_align = 0U;  /* Số lần rẽ 90 độ từ lần lùi ép tường gần nhất */
+/* 11/12/2026: xe đang áp đuôi vào tường sau (lùi ép tường xong, bộ phân xử KHÔNG tiến ra tâm ô): trục ở -BACK_FWD_MM so với
+ * tâm ô, mắt bên nhìn giữa lòng vách ô (+37.5 mm) -> đọc được vách bên. Đứng ở tâm ô thì mắt bên nhìn đúng cột ở +91.5 mm
+ * nên Decide KHÔNG ghi vách bên (tin số đọc lúc chạy ở điểm đọc). Đi thẳng luôn từ đây với start_off_mm = BACK_FWD_MM */
+static bool    at_back_wall = false;
+static float   st_start_off = 0.0f;     /* Lệnh đi thẳng sắp gửi: trục ở trước tâm ô bắt đầu chừng này (gửi 1 lần) */
 /* Ô ghi gần nhất (gỡ lỗi MODE 1): MAZE_RECOVER_CELLS ô KHÁC NHAU, chỉ số x*16+y, [0] = ô ghi gần nhất */
 static uint8_t rec_cells[MAZE_RECOVER_CELLS];
 static uint8_t rec_n = 0U;              /* Số ô đang giữ */
@@ -137,6 +144,10 @@ static float    st_slow_mm = 0.0f;  /* Điểm hãm (Straight_SetSlow), gửi c�
 static float    st_slow_v = 0.0f;
 /* Cua cong nối tiếp đang chạy: xe không dừng, ra cung là 1 đoạn thẳng mới */
 static bool     st_curving = false;   /* Đang cua (tiếp cận / cung), chưa sang đoạn thẳng sau cua */
+static bool     save_pending = false;   /* 12/12/2026: dò map đi xuyên ô đích, chưa lưu Flash (MAZE_EXPLORE_NO_STOP_TURN) */
+static uint16_t pivot90_fallback = 0U;  /* 12/12/2026: số lần dò map vẫn phải quay 90 độ tại chỗ (dừng ngoài kế hoạch) */
+static bool     st_after_curve = false; /* 12/12/2026: đoạn thẳng hiện tại bắt đầu ngay ở điểm ra cung của cua nối (ô 1 của
+                                          đoạn: rẽ được bằng cua khẩn cấp, pid.h CURVE_EMG_*) */
 static uint8_t  ch_k = 0U;            /* Ô góc = ô thứ ch_k của đoạn thẳng đang chạy */
 static uint8_t  ch_h = DIR_N;         /* Hướng sau cua */
 static uint8_t  ch_cells = 0U;        /* Đích đoạn thẳng sau cua: số ô tính từ ô góc */
@@ -173,7 +184,8 @@ static uint8_t Cell_StepY(uint8_t y0, uint8_t h, uint8_t k)
 }
 static bool Cell_IsGoal(uint8_t x, uint8_t y)
 {
-    return (x >= MAZE_GOAL_LO) && (x <= MAZE_GOAL_HI) && (y >= MAZE_GOAL_LO) && (y <= MAZE_GOAL_HI);
+    /* 11/12/2026: x, y tách riêng để đích được là 1 ô bất kỳ (MAZE_SMALL_TEST, solving_maze.h) */
+    return (x >= MAZE_GOAL_X_LO) && (x <= MAZE_GOAL_X_HI) && (y >= MAZE_GOAL_Y_LO) && (y <= MAZE_GOAL_Y_HI);
 }
 /* Ô đích của giai đoạn: về xuất phát (khám phá về / quay về) -> (0,0), còn lại -> 4 ô tâm */
 static bool Cell_IsTarget(uint8_t x, uint8_t y, MazePhase ph)
@@ -188,6 +200,13 @@ static bool Cell_IsTarget(uint8_t x, uint8_t y, MazePhase ph)
         t = Cell_IsGoal(x, y);
     }
     return t;
+}
+
+/* Mode được gỡ lỗi kiểu xóa 5 ô ghi gần nhất + dò tiếp: MODE 1 và MODE 3 (dò map). 12/12/2026 người dùng: "chức năng
+ * cơ bản mode 3 và mode 1 phải đồng bộ giống nhau" (trước chỉ MODE 1, MODE 3 gặp lỗi là dừng ERROR) */
+static bool Mode_CanRecover(void)
+{
+    return (g_robot.run_mode == (uint8_t)MODE_1) || (g_robot.run_mode == (uint8_t)MODE_3);
 }
 
 static bool Phase_ReadOnlyMap(MazePhase ph)
@@ -781,12 +800,19 @@ static uint16_t Plan_PathLength(bool optimistic)
  * 3. LỚP PHẦN CỨNG - chỉ ở đây đọc cảm biến (adc.c / pid.c) và GỬI LỆNH cho bộ phân xử HSM (robot_hsm.c): điền
  *    g_robot.goal rồi bật CMD_REQ_* (Robot_SubmitMotionCmd / Robot_SetCmd). Không gọi chuyển động, không đổi trạng thái
  * =================================================================================================== */
-static float    HW_FrontIR(void)        { return 0.5f * (IR_FL_Filt() + IR_FR_Filt()); }   /* TB 2 mắt trước */
+/* 12/12/2026: mũi xe - tường (mm) theo IR TRUNG BÌNH 2 mắt trước (thang IRFR, solving_maze.h MAZE_FRONT_*_MM) */
+static float    HW_FrontMM(void)        { return IR_F_RawToMM(0.5f * (IR_FL_Filt() + IR_FR_Filt())); }
 /* Có vách bên: mép thân - vách theo mắt bên (đã lọc, bảng mm) <= MAZE_SIDE_WALL_MM */
 static float    HW_LeftMM(void)         { return IR_L_MM(); }   /* Mép thân - vách trái (mm, mắt bên đã lọc) */
 static float    HW_RightMM(void)        { return IR_R_MM(); }
 static bool     HW_LeftWall(void)       { return IR_L_MM() <= MAZE_SIDE_WALL_MM; }
 static bool     HW_RightWall(void)      { return IR_R_MM() <= MAZE_SIDE_WALL_MM; }
+/* 11/12/2026: vách ô k lúc chạy thẳng theo bộ theo dõi vách trong ngắt (pid.c SideWallHold). false: không đủ dữ liệu */
+static bool     HW_SideWallHold(uint8_t k, bool *left, bool *right) { return Motion_GetSideWallConfirmed(k, left, right); }
+static bool     HW_LateralMM(float *lat_mm) { return Motion_GetLateralMM(lat_mm); }
+/* Dự phòng khi bộ theo dõi không đủ dữ liệu: đọc trực tiếp trung vị 3 mẫu (ít trễ hơn IR_*_MM) */
+static bool     HW_LeftWallMed(void)    { return IR_L_MedMM() <= MAZE_SIDE_WALL_MM; }
+static bool     HW_RightWallMed(void)   { return IR_R_MedMM() <= MAZE_SIDE_WALL_MM; }
 static float    HW_Traveled(void)       { return Move_Straight_Traveled(); }   /* Quãng đã đi từ gốc đoạn thẳng / cua */
 static uint8_t  HW_CurveExits(void)     { return Motion_CurveExits(); }        /* Đổi = cua nối đã ra cung (đoạn mới) */
 static float    HW_Speed(void)          { return 0.5f * (ref_speed_left + ref_speed_right); }  /* Vận tốc đặt (sau ramp) */
@@ -797,6 +823,7 @@ static float    HW_WideTurnSpeed(float v_max)
     return (vt < v_max) ? vt : v_max;
 }
 static float    HW_WideD(void)          { return Curve_WideD(); }
+static float    HW_CurveD(void)         { return Curve_NormalD(); }   /* Cung thường: đầu cung cách tâm ô góc (mm) */
 /* Tốc độ vào cua (đầu cung): tự tính theo hình học cua (pid.c), không quá tốc độ của giai đoạn */
 static float    HW_TurnSpeed(float v_max)
 {
@@ -810,21 +837,25 @@ static void     HW_Print(const char *s) { if (FEAT_IS_ON(FEAT_UART_TELEMETRY)) {
 /* Gỡ lỗi MODE 1: góc cần quay về hướng lưới (0: đã đặt thẳng hướng đích, không cần quay) */
 static float    HW_RecoverHeading(void) { return Motion_RecoverHeading(MAZE_RECOVER_TURN_MIN_DEG); }
 /* ST_RUN_DECIDE: bắt đầu đoạn thẳng; đang ST_STRAIGHT_CRUISE: đổi đích + điểm hãm (cùng lệnh, bộ phân xử phân biệt) */
-static void     HW_Straight(float dist_mm, float speed_mms, float slow_mm, float slow_v)
+/* start_off_mm: trục đang ở trước tâm ô bắt đầu chừng này (chỉ có tác dụng ở lệnh bắt đầu từ ST_RUN_DECIDE) */
+static void     HW_Straight(float dist_mm, float speed_mms, float slow_mm, float slow_v, float start_off_mm)
 {
     MotionGoal_t g = { 0 };
     g.target_dist_mm = dist_mm;
     g.max_speed_mms  = speed_mms;
     g.slow_dist_mm   = slow_mm;
     g.exit_speed_mms = slow_v;
+    g.start_off_mm   = start_off_mm;
     Robot_SubmitMotionCmd(CMD_REQ_STRAIGHT, &g);
 }
 /* Đang chạy thẳng: nối cua cong (dir +1 trái, -1 phải), tâm ô góc cách gốc đoạn corner_mm, ra cua đi thẳng tiếp exit_mm
  * (từ tâm ô góc). Bộ phân xử trả chain_status ACCEPTED (-> ST_CURVE_ENTRY) / REFUSED (đoạn thẳng dừng ở tâm ô góc) */
-static void     HW_ChainCurve(int8_t dir, float corner_mm, float exit_mm, bool wide)
+static void     HW_ChainCurve(int8_t dir, float corner_mm, float exit_mm, bool wide, bool emg, bool force)
 {
     MotionGoal_t g = { 0 };
     g.wide_arc       = wide ? 1U : 0U;
+    g.emg_arc        = emg ? 1U : 0U;
+    g.force_arc      = force ? 1U : 0U;
     g.target_dist_mm = corner_mm;
     g.exit_dist_mm   = exit_mm;
     g.turn_dir       = (dir > 0) ? (int8_t)-1 : (int8_t)1;     /* Đặc tả HSM: -1 trái, +1 phải */
@@ -1657,9 +1688,19 @@ static void Straight_SenseCell(uint8_t k)
 {
     const uint8_t x = Cell_StepX(st_x0, st_h, k);
     const uint8_t y = Cell_StepY(st_y0, st_h, k);
-    Map_SetEdge(x, y, Dir_Left(st_h), HW_LeftWall(), false);
-    Map_SetEdge(x, y, Dir_Right(st_h), HW_RightWall(), false);
-    Map_SetEdge(x, y, st_h, HW_FrontIR() > MAZE_FRONT_FAR_IR, false);
+    bool          wl;
+    bool          wr;
+    /* 11/12/2026: vách bên theo bộ theo dõi theo quãng đường (phân biệt cột đơn lẻ / vách thật, chốt trước điểm đọc).
+     * Không đủ dữ liệu (ô 1 ngay sau cua nối: xe ra cung đã qua cửa sổ của ô này, tia đang ở giữa vách cách 2 cột > 70 mm)
+     * -> đọc trực tiếp trung vị 3 mẫu, giữ nguyên cửa sổ nối cua */
+    if (!HW_SideWallHold(k, &wl, &wr))
+    {
+        wl = HW_LeftWallMed();
+        wr = HW_RightWallMed();
+    }
+    Map_SetEdge(x, y, Dir_Left(st_h), wl, false);
+    Map_SetEdge(x, y, Dir_Right(st_h), wr, false);
+    Map_SetEdge(x, y, st_h, HW_FrontMM() < MAZE_FRONT_FAR_MM, false);
     Rec_Cell(x, y);
 }
 /* Đủ MAZE_ALIGN_EVERY_TURNS lần rẽ từ lần lùi ép tường gần nhất (không tính lúc chạy nhanh tới đích, xem solving_maze.h) */
@@ -1702,11 +1743,25 @@ static bool Cell_Undecided(uint8_t x, uint8_t y, uint8_t h)
  * Ô đó gần hơn MAZE_FAST_MIN_CELLS ô mà xe không nhanh hơn tốc độ vào cua: giữ đều tốc độ vào cua (tăng tốc rồi hãm
  * lại trong 1 ô chỉ làm xe khựng theo từng ô, gần như không nhanh hơn) */
 static bool Turn_Wide(uint8_t k, uint8_t d);
+/* 12/12/2026: dò map tới ô đích (x, y) mà không dừng (MAZE_EXPLORE_NO_STOP_TURN) */
+static bool Explore_PassGoal(uint8_t x, uint8_t y)
+{
+#if (MAZE_EXPLORE_NO_STOP_TURN != 0)
+    return (maze_phase == MAZE_PHASE_SEARCH_GOAL) && Cell_IsTarget(x, y, maze_phase);
+#else
+    (void)x;
+    (void)y;
+    return false;
+#endif
+}
 static void Straight_SetSlow(uint8_t k, uint8_t want)
 {
     const bool  opt = Phase_Optimistic(maze_phase);
     float       vt = HW_TurnSpeed(st_speed);
-    float       slow_before = MAZE_SENSE_BEFORE_MM;   /* Điểm hãm: điểm đọc ô rẽ (cung thường) / đầu cung rộng */
+    /* Điểm hãm: đầu cung (cung thường D ~81.8 mm / cung rộng). 12/12/2026: trước là điểm đọc MAZE_SENSE_BEFORE_MM; điểm
+     * đọc dời ra 130 mm nên từ điểm đọc còn 48 mm để hãm về tốc độ vào cua sau khi quyết định rẽ (Motion_ChainCurve kiểm
+     * đúng đường hãm này) */
+    float       slow_before = HW_CurveD();
     uint8_t     j = (uint8_t)(k + 1U);
     bool        found = false;
     while ((!found) && (j <= want))
@@ -1732,7 +1787,7 @@ static void Straight_SetSlow(uint8_t k, uint8_t want)
 #else
             td = Plan_CornerTurnDir(x, y, st_h, maze_phase, opt);
 #endif
-            found = (td != DIR_NONE);
+            found = (td != DIR_NONE) || Explore_PassGoal(x, y);   /* Đích khi dò: có thể rẽ ngay ở đó */
             if (found && Turn_Wide(j, td))
             {
                 vt = HW_WideTurnSpeed(st_speed);       /* Rẽ bằng cung rộng: tới đầu cung đúng tốc độ vào cung rộng */
@@ -1779,7 +1834,8 @@ static void Straight_Send(void)
     {
         dist -= MAZE_STOP_SHORT_MM;
     }
-    HW_Straight(dist, st_speed, st_slow_mm, st_slow_v);
+    HW_Straight(dist, st_speed, st_slow_mm, st_slow_v, st_start_off);
+    st_start_off = 0.0f;                /* Chỉ lệnh bắt đầu đoạn mang start_off (các lệnh cập nhật sau bộ phân xử bỏ qua) */
 }
 
 /* Bắt đầu đoạn thẳng n ô từ tâm ô hiện tại (sau Flood_Fill). Rẽ 90 độ ở cuối đoạn không phải dừng: tới điểm đọc của ô
@@ -1795,6 +1851,7 @@ static void Straight_Start(uint8_t n)
     st_end_dir = w_end_dir[st_x0][st_y0][st_h];
 #endif
     st_curving = false;
+    st_after_curve = false;
     wide_block_k = -1;
     st_speed = Phase_Speed(maze_phase);
     act = ACT_STRAIGHT;
@@ -1826,7 +1883,9 @@ static bool Turn_Wide(uint8_t k, uint8_t d)
 
 /* Đang chạy, vừa đọc ô k và kế hoạch rẽ sang hướng d ở ô k: gửi lệnh nối cua cong (xe không dừng). Đoạn sau cua đi tiếp
  * theo kế hoạch hiện tại từ ô góc (tới điểm đọc của ô đầu tiên sau cua sẽ tính lại). false: sau cua không có ô nào.
- * wide: cung rộng (gửi từ điểm đọc của ô TRƯỚC ô góc) */
+ * wide: cung rộng (gửi từ điểm đọc của ô TRƯỚC ô góc).
+ * 12/12/2026: ô góc là ô 1 của đoạn bắt đầu từ điểm ra cung của cua nối (xe đã qua điểm đọc, không còn quãng chuẩn bị)
+ * -> cua khẩn cấp (đầu cung = điểm ra cung trước, pid.h CURVE_EMG_*) */
 static bool Straight_ChainTurn(uint8_t k, uint8_t d, bool wide)
 {
     const uint8_t cx = Cell_StepX(st_x0, st_h, k);
@@ -1843,7 +1902,9 @@ static bool Straight_ChainTurn(uint8_t k, uint8_t d, bool wide)
         ch_cells = m;
         ch_counted = false;
         ch_wide = wide;
-        HW_ChainCurve(dir, (float)k * MAZE_CELL_MM, (float)m * MAZE_CELL_MM, wide);
+        HW_ChainCurve(dir, (float)k * MAZE_CELL_MM, (float)m * MAZE_CELL_MM, wide,
+                      (!wide) && (k == 1U) && st_after_curve,
+                      (MAZE_EXPLORE_FORCE_CURVE != 0) && Phase_Optimistic(maze_phase));   /* Dò map: không từ chối vì tốc độ */
         ok = true;
     }
     return ok;
@@ -1857,6 +1918,13 @@ static void Straight_Replan(uint8_t k)
 {
     const uint8_t x = Cell_StepX(st_x0, st_h, k);
     const uint8_t y = Cell_StepY(st_y0, st_h, k);
+    if (Explore_PassGoal(x, y))
+    {
+        /* 12/12/2026: dò map đọc tới ô đích - đổi giai đoạn ngay (về xuất phát), tính tiếp không dừng; lưu Flash hoãn */
+        Phase_Advance();
+        save_pending = true;
+        plan_dirty = true;
+    }
     const bool    opt = Phase_Optimistic(maze_phase);
     uint8_t       want = k;
 #if (MAZE_WEIGHTED_PATH != 0)
@@ -2038,6 +2106,7 @@ static void Straight_FromCorner(bool send)
     st_cells = ch_cells;
     st_sensed = 0U;
     st_curving = false;
+    st_after_curve = send;              /* Đang chạy tiếp sau cua (send = false: xe đã dừng) */
     maze_stats.straights++;
     Plan_EnsureDist(maze_phase, Phase_Optimistic(maze_phase));
 #if (MAZE_WEIGHTED_PATH != 0)
@@ -2154,6 +2223,18 @@ static void Pivot_Start(float deg, uint8_t new_h)
         maze_stats.turns90++;
         turns_since_align++;
         maze_report = (deg > 0.0f) ? MAZE_STATE_TURN_LEFT : MAZE_STATE_TURN_RIGHT;
+#if (MAZE_EXPLORE_NO_STOP_TURN != 0)
+        if (Phase_Optimistic(maze_phase))
+        {
+            /* 12/12/2026: dò map không còn dừng để rẽ theo kế hoạch; tới đây là dừng ngoài kế hoạch (xe đang đứng) */
+            char     line[48];
+            uint16_t p;
+            pivot90_fallback++;
+            p = Str_Put(line, 0U, "QUAY 90 DU PHONG lan ");
+            p = Str_PutU16(line, p, pivot90_fallback);
+            Str_SendLine(line, p);
+        }
+#endif
     }
     HW_Pivot(deg);
 }
@@ -2176,6 +2257,11 @@ static void Pivot_Fix(float deg)
 static float Uturn_Deg(void)
 {
 #if (MAZE_UTURN_PICK_SIDE != 0)
+    float lat = 0.0f;
+    if (HW_LateralMM(&lat) && (fabsf(lat) >= MAZE_UTURN_LAT_MIN_MM))
+    {
+        return (lat > 0.0f) ? -180.0f : 180.0f;   /* 12/12/2026: lệch trái -> bên phải rộng -> quay phải */
+    }
     return (HW_LeftMM() >= HW_RightMM()) ? 180.0f : -180.0f;
 #else
     return 180.0f;
@@ -2208,7 +2294,7 @@ static void Turn_Toward(uint8_t d)
 #if (MAZE_ALIGN_ON_FRONT_WALL != 0)
     /* Chỉ căn chỉnh lại IMU khi xe đi vào ngõ cụt (U-turn) và trước mặt có tường. FEAT_FRONT_WALL_ALIGN tắt: bộ phân xử
      * trả ngay MRES_SKIPPED, Maze_OnEnterDecide quay luôn */
-    if ((rel == REL_BACK) && (Map_HasWall(rob_x, rob_y, rob_h) || (HW_FrontIR() > MAZE_FRONT_NEAR_IR)) &&
+    if ((rel == REL_BACK) && (Map_HasWall(rob_x, rob_y, rob_h) || (HW_FrontMM() < MAZE_FRONT_NEAR_MM)) &&
         ((!align_done) || ((HW_Millis() - align_t) >= MAZE_ALIGN_MIN_INTERVAL_MS)))
     {
         align_t = HW_Millis();
@@ -2224,7 +2310,25 @@ static void Turn_Toward(uint8_t d)
     Pivot_Start(deg, new_h);
 }
 
-/* QUYẾT ĐỊNH: xe đứng ở tâm ô (rob_x, rob_y) nhìn rob_h */
+/* 11/12/2026: đang áp tường sau - bước kế tiếp của Decide có phải ĐI THẲNG (4a) không. Cùng điều kiện, cùng thứ tự với
+ * Decide (2 đích, 3a xong lượt, 3a' lùi ép định kỳ, 3b hàng đợi MODE 2, 4a hướng tốt nhất = hướng đang nhìn); không đổi
+ * trạng thái nào ngoài bảng khoảng cách (Plan_EnsureDist, Decide cũng tính) */
+static bool BackWall_CanGoStraight(void)
+{
+    bool ok = false;
+    const bool run_queue = (maze_phase == MAZE_PHASE_SPEED_RUN) && rq_ready && (rob_x == 0U) && (rob_y == 0U) &&
+                           (rob_h == DIR_N) && HW_SmoothCurveOn();
+    if ((!Cell_IsTarget(rob_x, rob_y, maze_phase)) && (maze_phase != MAZE_PHASE_DONE) &&
+        (!(Align_Due() && Map_HasWall(rob_x, rob_y, rob_h))) && (!run_queue))
+    {
+        const bool opt = Phase_Optimistic(maze_phase);
+        Plan_EnsureDist(maze_phase, opt);
+        ok = (Plan_BestDir(rob_x, rob_y, rob_h, opt) == rob_h);
+    }
+    return ok;
+}
+
+/* QUYẾT ĐỊNH: xe đứng ở tâm ô (rob_x, rob_y) nhìn rob_h (hoặc áp đuôi tường sau của ô đó: at_back_wall) */
 static void Decide(void)
 {
     bool    opt;
@@ -2233,10 +2337,38 @@ static void Decide(void)
      *    MODE 2 (SPEED_RUN / RETURN) bản đồ cố định: không ghi thêm tường mới, không sửa map, không ghi rec_cells */
     if (!Phase_ReadOnlyMap(maze_phase))
     {
-        Map_SetEdge(rob_x, rob_y, rob_h, HW_FrontIR() > MAZE_FRONT_NEAR_IR, true);
-        Map_SetEdge(rob_x, rob_y, Dir_Left(rob_h), HW_LeftWall(), false);
-        Map_SetEdge(rob_x, rob_y, Dir_Right(rob_h), HW_RightWall(), false);
+        Map_SetEdge(rob_x, rob_y, rob_h, HW_FrontMM() < MAZE_FRONT_NEAR_MM, true);
+        /* 11/12/2026: vách bên CHỈ ghi khi đang áp tường sau (mắt bên nhìn giữa lòng vách ô). Đứng ở tâm ô (0 / -10 mm)
+         * mắt bên nhìn đúng cột góc ô (+91.5 / +81.5 mm) -> có thể nhận cột là vách: tin số đọc lúc chạy (Straight_SenseCell) */
+        if (at_back_wall)
+        {
+            Map_SetEdge(rob_x, rob_y, Dir_Left(rob_h), HW_LeftWall(), false);
+            Map_SetEdge(rob_x, rob_y, Dir_Right(rob_h), HW_RightWall(), false);
+        }
         Rec_Cell(rob_x, rob_y);
+    }
+    /* 1a. 12/12/2026: đã đi xuyên ô đích lúc dò map (MAZE_EXPLORE_NO_STOP_TURN) -> lưu Flash ở lần dừng này */
+    if (save_pending)
+    {
+        save_pending = false;
+        if (!Phase_ReadOnlyMap(maze_phase))
+        {
+            act = ACT_CHECKPOINT;
+            maze_report = MAZE_STATE_CHECKPOINT;
+            Robot_SetCmd(CMD_REQ_CHECKPOINT);
+            return;
+        }
+    }
+    /* 1b. Đang áp tường sau (ngõ cụt): đi thẳng được thì đi luôn từ tường (4a, start_off_mm); mọi bước khác (quay, đích,
+     *     xong lượt, hàng đợi MODE 2, hết đường) -> tiến ra tâm ô trước rồi quyết định lại ở tâm. Xét TRƯỚC bước 2 để
+     *     Phase_Advance chỉ chạy 1 lần (ở lần quyết định tại tâm) */
+    if (at_back_wall && (!BackWall_CanGoStraight()))
+    {
+        at_back_wall = false;
+        act = ACT_BACK_TO_CENTER;
+        maze_report = MAZE_STATE_MOVE_STRAIGHT;
+        HW_Straight(BACK_FWD_MM, BACK_FWD_MMS, 0.0f, 0.0f, 0.0f);
+        return;
     }
     /* 2. Tới ô đích của giai đoạn -> sang giai đoạn sau */
     if (Cell_IsTarget(rob_x, rob_y, maze_phase))
@@ -2290,14 +2422,15 @@ static void Decide(void)
         opt = Phase_Optimistic(maze_phase);
         Plan_EnsureDist(maze_phase, opt);
         d = Plan_BestDir(rob_x, rob_y, rob_h, opt);
-        if ((d == DIR_NONE) && (!Phase_ReadOnlyMap(maze_phase)) && (g_robot.run_mode == (uint8_t)MODE_1) &&
+        if ((d == DIR_NONE) && (!Phase_ReadOnlyMap(maze_phase)) && Mode_CanRecover() &&
             (g_robot.recover_count < MAZE_RECOVER_MAX))
         {
-            /* MODE 1 không còn đường: xóa tường 5 ô ghi gần nhất, đọc lại quanh xe, tính lại (solving_maze.h) */
+            /* MODE 1 / 3 không còn đường: xóa tường 5 ô ghi gần nhất, đọc lại quanh xe, tính lại (solving_maze.h) */
             char     line[128];
             uint16_t p;
             g_robot.recover_count++;
-            p = Str_Put(line, 0U, "MODE 1 LOI: khong con duong -> xoa tuong o");
+            p = Str_Put(line, 0U, (g_robot.run_mode == (uint8_t)MODE_3) ? "MODE 3 LOI: khong con duong -> xoa tuong o"
+                                                                         : "MODE 1 LOI: khong con duong -> xoa tuong o");
             p = Map_ForgetRecent(line, p);
             p = Str_Put(line, p, ", do tiep (lan ");
             p = Str_PutU16(line, p, (uint16_t)g_robot.recover_count);
@@ -2305,9 +2438,12 @@ static void Decide(void)
             p = Str_PutU16(line, p, (uint16_t)MAZE_RECOVER_MAX);
             p = Str_Put(line, p, ")");
             Str_SendLine(line, p);
-            Map_SetEdge(rob_x, rob_y, rob_h, HW_FrontIR() > MAZE_FRONT_NEAR_IR, true);
-            Map_SetEdge(rob_x, rob_y, Dir_Left(rob_h), HW_LeftWall(), false);
-            Map_SetEdge(rob_x, rob_y, Dir_Right(rob_h), HW_RightWall(), false);
+            Map_SetEdge(rob_x, rob_y, rob_h, HW_FrontMM() < MAZE_FRONT_NEAR_MM, true);
+            if (at_back_wall)                                /* Như bước 1: ở tâm ô không ghi vách bên */
+            {
+                Map_SetEdge(rob_x, rob_y, Dir_Left(rob_h), HW_LeftWall(), false);
+                Map_SetEdge(rob_x, rob_y, Dir_Right(rob_h), HW_RightWall(), false);
+            }
             Rec_Cell(rob_x, rob_y);
             Flood_Fill(maze_phase, opt);
             d = Plan_BestDir(rob_x, rob_y, rob_h, opt);
@@ -2322,6 +2458,8 @@ static void Decide(void)
         {
             /* 4a. Đi thẳng: gộp mọi ô thẳng phía trước thành 1 đoạn. Rẽ ở ô cuối = cua cong nối tiếp lúc tới điểm đọc
              *     của ô đó (Straight_Replan), xe không dừng */
+            st_start_off = at_back_wall ? BACK_FWD_MM : 0.0f;   /* Từ tường sau: quãng đoạn bắt đầu ở -BACK_FWD_MM */
+            at_back_wall = false;
             Straight_Start(Plan_StraightCells(rob_x, rob_y, rob_h, maze_phase, opt));
         }
         else
@@ -2340,9 +2478,9 @@ void Maze_OnEnterDecide(uint8_t res)
     Motion_SetProfile((maze_phase == MAZE_PHASE_SPEED_RUN) ? MPROF_RUN : MPROF_SEARCH);
     if (res == MRES_RECOVER)
     {
-        /* Tách riêng biệt MODE 1 và MODE 2: chỉ MODE 1 mới tự xóa 5 ô ghi gần nhất và dò tiếp.
-         * MODE 2 bản đồ cố định: không bao giờ xóa map, gặp lỗi thì dừng và báo lỗi luôn */
-        if (Phase_ReadOnlyMap(maze_phase) || (g_robot.run_mode != (uint8_t)MODE_1))
+        /* Tách riêng biệt dò map và MODE 2: chỉ MODE 1 / 3 (dò map, 12/12/2026 đồng bộ) mới tự xóa 5 ô ghi gần nhất và
+         * dò tiếp. MODE 2 bản đồ cố định: không bao giờ xóa map, gặp lỗi thì dừng và báo lỗi luôn */
+        if (Phase_ReadOnlyMap(maze_phase) || (!Mode_CanRecover()))
         {
             act = ACT_STOP;
             st_curving = false;
@@ -2350,7 +2488,7 @@ void Maze_OnEnterDecide(uint8_t res)
             Robot_RequestError(ERR_MOTION_ABORT);
             return;
         }
-        /* MODE 1 lỗi chuyển động (bộ phân xử đã gỡ, xe đã đứng): chốt ô theo quãng đã đi, xóa tường 5 ô ghi gần nhất,
+        /* MODE 1 / 3 lỗi chuyển động (bộ phân xử đã gỡ, xe đã đứng): chốt ô theo quãng đã đi, xóa tường 5 ô ghi gần nhất,
          * quay về đúng hướng lưới nếu lệch, rồi quyết định lại */
         char     line[128];
         uint16_t p;
@@ -2371,6 +2509,7 @@ void Maze_OnEnterDecide(uint8_t res)
         st_curving = false;
         pv_align = false;
         pending_uturn = false;
+        at_back_wall = false;                       /* Không chắc còn áp tường: quyết định như đứng ở tâm ô */
         act = ACT_NONE;
         maze_report = MAZE_STATE_DECIDE_PATH;
         p = Str_Put(line, 0U, "  xe o (");
@@ -2448,6 +2587,13 @@ void Maze_OnEnterDecide(uint8_t res)
         break;
     case ACT_ALIGN_BACK:
         turns_since_align = 0U;                     /* Đã lùi ép tường (ngõ cụt / định kỳ): đếm lại số lần rẽ */
+        /* 11/12/2026: ép thành công -> bộ phân xử KHÔNG tiến ra tâm ô, xe áp đuôi ở -BACK_FWD_MM: Decide đọc tường ở đây
+         * rồi đi thẳng luôn từ tường. Hỏng / không có tường / bỏ qua: bộ phân xử đã đưa xe về tâm ô (hoặc chỗ cũ) */
+        at_back_wall = (res == MRES_DONE);
+        break;
+    case ACT_BACK_TO_CENTER:
+        at_back_wall = false;                       /* Đã ra tâm ô (MRES_FRONT_WALL: dừng sớm trước tường, vẫn coi như tâm
+                                                       ô; Decide đọc lại tường trước) -> quyết định lại ở tâm */
         break;
     case ACT_ALIGN_FRONT:
         Pivot_Start(al_deg, al_new_h);              /* Căn xong / không căn được / bỏ qua: quay như đã chọn */
@@ -2559,6 +2705,8 @@ void Maze_OnPauseRecordPose(RobotState_t interrupted)
     /* Quay / căn tường / chưa kịp chạy: giữ ô + hướng cũ (người dùng đặt lại xe đúng ô, đúng hướng in ra) */
     act = ACT_NONE;
     st_curving = false;
+    at_back_wall = false;                           /* Người dùng đặt lại xe ở TÂM ô */
+    st_start_off = 0.0f;
     maze_report = MAZE_STATE_PAUSED;
 }
 
@@ -2566,6 +2714,8 @@ void Maze_OnResume(void)
 {
     act = ACT_NONE;
     st_curving = false;
+    at_back_wall = false;
+    st_start_off = 0.0f;
     maze_report = MAZE_STATE_DECIDE_PATH;           /* Đọc lại tường trước, tính lại đường từ ô đã chốt */
 }
 
@@ -2582,6 +2732,9 @@ static void Maze_ResetRun(void)
     rq_ready = false;
     pending_uturn = false;
     pv_align = false;
+    save_pending = false;
+    at_back_wall = false;               /* 11/12/2026: lượt mới, xe đặt ở tâm ô */
+    st_start_off = 0.0f;
     turns_since_align = 0U;
     rec_n = 0U;
     done_from = maze_phase;
@@ -2625,6 +2778,8 @@ void Maze_StartReturn(void)
 {
     maze_phase = MAZE_PHASE_RETURN;
     act = ACT_NONE;
+    at_back_wall = false;               /* 11/12/2026: quay đầu ở tâm ô đích trước khi về */
+    st_start_off = 0.0f;
     pending_uturn = true;               /* Lần quyết định tới: quay 180 độ trước, rồi đường ngắn nhất về (0,0) */
     Flood_Fill(MAZE_PHASE_RETURN, false);           /* Tính 1 lần duy nhất cho cả pha quay về */
 }

@@ -71,7 +71,8 @@
 
 /* An toàn khi chạy trên sàn (bài 4, 5) - chỉnh gọn cho khoảng trống 1 m (05/12/2026) */
 #define CHAR_FLOOR_MAX_MM      850.0f   /* Tổng quãng đường (tâm xe) vượt mức này -> phanh, hủy bài (an toàn trong 1 m) */
-#define CHAR_WALL_STOP_IR      1000.0f  /* Đang chạy tới mà mắt trước (thang IRFR) vượt mức này -> phanh, hủy bài.
+#define CHAR_WALL_STOP_MM      70.0f    /* Đang chạy tới mà mắt trước gần hơn (mm mũi - tường) dưới mức này -> phanh,
+                                           hủy bài. 12/12/2026: IR 1000 (thang IRFR) -> 70 mm.
                                            Chỉ là chặn cuối: ở >1 m/s không kịp dừng trước tường, phải chừa đường trống */
 /* Bài 1 ENCODER */
 #define CHAR_ENC_TIME_MS       15000U   /* Thời gian quay tay */

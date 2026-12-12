@@ -22,17 +22,19 @@ Tạo lại báo cáo từ file gốc: `python tools/motor_char_report.py docs/m
 | `2026-12-05_lan9_san_pid-moi` | 05/12/2026 01:15 | 4–5 (`CHAR_RUN_FLOOR`) | **Trên sàn 1 m**, full áp `PWM_MAX = 3000`, bộ PID theo `tau = 274 ms` (`Ka 0,137/0,128`, `Kp 3,53/3,28`, `Ki 12,88/11,84`) | **Xấu hơn Lần 8 rõ rệt (RMS tăng `18 → 45–48 mm/s`, vọt lố tăng `28 %`, `Bam_max 127 mm/s`):** chứng minh `tau` quán tính thật trên sàn vẫn ~550–700 ms (bước 1 bài 4 chỉ là vùng ma sát thấp); giảm `Ka` 1 nửa + tăng `Ki` gấp đôi làm hụt tốc lúc tăng/giảm và tích phân bắn vọt lố → **quay về nền bộ Lần 8** |
 | `2026-12-05_lan10_san` | 05/12/2026 10:42 | 5 *(Bài 4 mất header đầu qua USB)* | **Trên sàn 1 m**, full áp `PWM_MAX = 3000`, bộ PID Lần 8 (`Ks 350/270`, `Ks_rev 425/0`, `Kf 0,509/0,505`, `Ka 0,292/0,223`, `Kp 5,09/5,05`, `Ki 6,21/8,02`) | **Lặp lại ổn định cao:** **14/14 bước** đều vào ngưỡng ổn định (`96–190 ms`), **RMS `19,3 / 21,1 mm/s`**, `|dPWM| = 21,8 / 19,3`, vọt lố lùi chỉ `3,3 / 2,5 %`, dừng về `0` sai số `0,0 mm/s`; khớp sàn **`357 + 0,5482·v`** (trái) / **`278 + 0,5447·v`** (phải) khớp rất sát `Ks 350 / 270` đang dùng |
 | [`2026-12-05_max_perf_4x2_report.md`](2026-12-05_max_perf_4x2_report.md) | 05/12/2026 | `Max_Accel_Brake_Test` (4 ô `+3000` + 2 ô `-3000`) | **Trên sàn 1,6 m**, full áp `PWM_MAX = 3000`, `TI12` (`ENCODER_CPR = 140`) | **Đo hiệu năng đỉnh & độ bám phanh lốp:** tốc độ đỉnh `~2,20 m/s` trong `556 ms` (trượt bánh lúc xuất phát `7–8 %`), độ bám phanh tối đa **`4430–4560 mm/s²` (`0,45–0,46 g`)**, khóa bánh dưới `-3000` PWM sau `44 ms` gây văng đuôi `10–22°`; **xác nhận `MP_RUN_DECEL_MMS2 = 3500 mm/s²` là an toàn** |
+| `2026-12-11_lan11_ke-banh_full-8v3` ([báo cáo](2026-12-11_lan11_ke-banh_report.md)) | 11/12/2026 | 1–3 (`CHAR_RUN_STAND`) | Kê bánh, pin 2S đầy, full áp `PWM_MAX = 3000`, `TI12` (`ENCODER_CPR = 140`), sau tách `hw_tests` | **Động cơ khỏe hơn và bánh trái cân 2 chiều:** đỉnh không tải **5780 / 5980 mm/s** (tiến) và **−5690 / −6005 mm/s** (lùi), `tau = 65 / 66 ms`, `Kf ≈ 0,498 / 0,481`. **Bánh trái lùi `94 + 0,4962·v` gần trùng tới `89 + 0,5007·v`** (chênh chỉ +5 PWM so với +92 ở Lần 7) → thử hạ `pid_speed_left.Ks_rev = 0,0` (chờ kiểm trên sàn). **Quan sát mới:** gyro Z dao động `±17 °/s` (~62 Hz, trùng tần số quay bánh) và gia tốc ngang đạt đỉnh `±1 g` quanh 5 m/s |
 
-## Hệ số PID hiện tại trong `pid.c` (05/12/2026, Lần 8/10, `TI12` 140 đếm/vòng, full 8,3 V `PWM_MAX = 3000`)
+## Hệ số PID hiện tại trong `pid.c` (cập nhật 11/12/2026, `TI12` 140 đếm/vòng, full 8,3 V `PWM_MAX = 3000`)
 
-Đã xác nhận trực tiếp trên sàn 1 m qua Lần 8 (`2026-12-05_lan8_san_full-8v3`) và kiểm lặp lại ở Lần 10 (`2026-12-05_lan10_san`):
+Nền hệ số xác nhận trên sàn 1 m qua Lần 8 (`2026-12-05_lan8_san_full-8v3`) và Lần 10 (`2026-12-05_lan10_san`), cộng cập nhật `pid_speed_left.Ks_rev = 0,0` ngày 11/12/2026 sau Lần 11 kê bánh (chưa kiểm lại trên sàn bằng `CHAR_RUN_FLOOR`):
 
 | Bánh | `Ks` | `Ks_rev` | `Kf` | `Ka` | `Kp` | `Ki` | `Kd` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Trái (`pid_speed_left`) | **350,0** | **425,0** | **0,509** | **0,292** | **5,09** | **6,21** | 0,0 |
+| Trái (`pid_speed_left`) | **350,0** | **0,0** (= `Ks`, đổi từ `425,0` ngày 11/12/2026) | **0,509** | **0,292** | **5,09** | **6,21** | 0,0 |
 | Phải (`pid_speed_right`) | **270,0** | **0,0** (= `Ks`) | **0,505** | **0,223** | **5,05** | **8,02** | 0,0 |
 
-- Kết quả đo thực tế trên sàn 1 m: **14/14 bước** ổn định (`96–190 ms`), RMS **`18,6 / 18,0 mm/s`** (Lần 8) và **`19,3 / 21,1 mm/s`** (Lần 10), `|dPWM|` trung bình `21,8 / 19,3`, lùi `-300 mm/s` sai số `-1,7 / +4,2 mm/s`, dừng về `0` không vọt lố (`0 %`). Thử hạ `Ka` theo `tau = 274 ms` ở Lần 9 làm RMS tăng lên `45–48 mm/s` và vọt lố `28 %` nên giữ bộ nền Lần 8.
+- Kết quả đo thực tế trên sàn 1 m (với bộ nền Lần 8/10): **14/14 bước** ổn định (`96–190 ms`), RMS **`18,6 / 18,0 mm/s`** (Lần 8) và **`19,3 / 21,1 mm/s`** (Lần 10), `|dPWM|` trung bình `21,8 / 19,3`, lùi `-300 mm/s` sai số `-1,7 / +4,2 mm/s`, dừng về `0` không vọt lố (`0 %`). Thử hạ `Ka` theo `tau = 274 ms` ở Lần 9 làm RMS tăng lên `45–48 mm/s` và vọt lố `28 %` nên giữ bộ nền Lần 8.
+- **Lưu ý sau Lần 11 (`11/12/2026`):** `pid_speed_left.Ks_rev` đã đặt về `0,0` vì bánh trái chiều lùi trên giá kê không còn nặng hơn chiều tới (`94` vs `89 PWM`); **cần chạy lại `CHAR_RUN_FLOOR`** để xác nhận chiều lùi `-300 mm/s` trên sàn thật (nếu vẫn hụt tốc thì tăng lại `Ks_rev`). Chi tiết: [`2026-12-11_lan11_ke-banh_report.md`](2026-12-11_lan11_ke-banh_report.md).
 
 ## Lần 8: trên sàn 1 m — Bài 4 & Bài 5 full áp 8,3 V (`PWM_MAX = 3000`, 05/12/2026 01:00)
 

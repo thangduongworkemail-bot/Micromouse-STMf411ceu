@@ -1703,7 +1703,10 @@ static void MaxPerf_Step_ISR(void)
         target_speed_left  = v_tgt - dv;
         target_speed_right = v_tgt + dv;
 
-        // 2. Ramp tách thành phần chung / lái theo MP->ramp_mms2 + Ramp_AccelLimit chừa STRAIGHT_PWM_HEADROOM cho lái
+        // 2. Ramp tách thành phần chung / lái giống Motor_Speed_Control: tăng tốc theo MP->ramp_mms2 + Ramp_AccelLimit chừa
+        //    STRAIGHT_PWM_HEADROOM cho lái, phần lái theo MP->diff_ramp_mms2. Pha 2 hạ vận tốc tâm theo MP->decel_mms2
+        //    (4500) như đường hãm MODE 2 thật (11/12/2026: trước hạ theo ramp 8000 > độ bám ~5000 -> bánh bó cứng / nhả
+        //    liên tục, encoder báo dừng khi thân xe còn trượt ~0.8 m/s)
         {
             const float c_ref = 0.5f * (ref_speed_left + ref_speed_right);
             const float d_ref = 0.5f * (ref_speed_right - ref_speed_left);
@@ -1714,8 +1717,9 @@ static void MaxPerf_Step_ISR(void)
             const float a_up  = fminf(Ramp_AccelLimit(&pid_speed_left,  ref_speed_left,  pwm_left,  a_prev_l, a_lim),
                                       Ramp_AccelLimit(&pid_speed_right, ref_speed_right, pwm_right, a_prev_r, a_lim));
             uint8_t up;
-            const float c = Ramp_Wheel(c_ref, c_tgt, a_up, a_lim, &up);
-            const float d = Ramp(d_ref, d_tgt, a_lim * CONTROL_DT);
+            const float a_dn  = (mp_phase == 2U) ? MP->decel_mms2 : a_lim;
+            const float c = Ramp_Wheel(c_ref, c_tgt, a_up, a_dn, &up);
+            const float d = Ramp(d_ref, d_tgt, MP->diff_ramp_mms2 * CONTROL_DT);
             if ((c == c_tgt) && (d == d_tgt)) {
                 ref_speed_left  = target_speed_left;
                 ref_speed_right = target_speed_right;
@@ -1958,9 +1962,9 @@ static uint8_t MaxPerf_Hook_ISR(void)
 #define FE_ORIGIN           16U
 #define FE_CELLS            (FE_GRID * FE_GRID)
 #define FE_DIST_INF         0xFFFFU
-#define FE_SENSE_BEFORE_MM  105.0f    // Đọc tường sớm 105 mm trước tâm ô (đồng bộ với MAZE_SENSE_BEFORE_MM & cung L=130)
-#define FE_FRONT_FAR_IR     400.0f    // TB 2 mắt trước ở điểm đọc 105 mm: > 400 = có tường trước
-#define FE_FRONT_NEAR_IR    700.0f    // TB 2 mắt trước khi đứng ở tâm ô: > 700 = có tường trước
+#define FE_SENSE_BEFORE_MM  130.0f    // Đọc tường sớm 130 mm trước tâm ô (đồng bộ MAZE_SENSE_BEFORE_MM, 105 -> 130 ngày 12/12/2026)
+#define FE_FRONT_FAR_MM     200.0f    // Ở điểm đọc 130 mm: mũi - tường (TB 2 mắt) < 200 mm = có tường trước (có 144 / không 324)
+#define FE_FRONT_NEAR_MM    94.0f     // Đứng ở tâm ô: < 94 mm = có tường trước (IR cũ 700). 12/12/2026: IR -> mm
 #define FE_STOP_SHORT_MM    10.0f     // Dừng sớm 10 mm trước tâm ô có tường trước để quay tại chỗ không quệt mũi
 
 typedef struct {
@@ -2133,7 +2137,8 @@ static void FE_CalcSlowPoint(const FullExploreCtx *ctx, uint8_t x0, uint8_t y0, 
 }
 
 // ===== HỖ TRỢ DÒ MAP ĐỒNG NHẤT 100% VỚI MODE 3 & MODE 1 (solving_maze.h + mode_manager.c) =====
-#define FE_ALIGN_EVERY_TURNS      15U       // = MAZE_ALIGN_EVERY_TURNS: quay 15 lần rẽ 90 độ liên tiếp chưa áp tường mới áp tường 1 lần
+#define FE_ALIGN_EVERY_TURNS      0U        // = MAZE_ALIGN_EVERY_TURNS. 11/12/2026 (người dùng): 15 -> 0 = TẮT áp tường định kỳ,
+                                            // chỉ lùi ép tường sau khi quay đầu ở ngõ cụt
 #define FE_RECOVER_CELLS          5U        // = MAZE_RECOVER_CELLS: lỗi chuyển động -> quên 5 ô gần nhất + sửa hướng lưới, dò tiếp
 #define FE_RECOVER_TURN_MIN_DEG   5.0f      // = MAZE_RECOVER_TURN_MIN_DEG
 
@@ -2323,10 +2328,10 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
 
             // 1. Đứng tại tâm ô (rx, ry): đọc tường 3 phía & đánh dấu đã thăm (giống Decide của solving_maze.c)
             {
-                const float front_ir = 0.5f * (IR_FL_Filt() + IR_FR_Filt());
+                const float front_mm = IR_F_RawToMM(0.5f * (IR_FL_Filt() + IR_FR_Filt()));   // TB 2 mắt -> mm
                 FE_SetEdge(ctx, rx, ry, fe_left(rh),  (uint8_t)(IR_L_MM() <= WALL_SIDE_PRESENT_MM));
                 FE_SetEdge(ctx, rx, ry, fe_right(rh), (uint8_t)(IR_R_MM() <= WALL_SIDE_PRESENT_MM));
-                FE_SetEdge(ctx, rx, ry, rh,           (uint8_t)(front_ir > FE_FRONT_NEAR_IR));
+                FE_SetEdge(ctx, rx, ry, rh,           (uint8_t)(front_mm < FE_FRONT_NEAR_MM));
                 FE_RecCell(rec_cells, &rec_n, rx, ry);
                 if (ctx->visited[rx][ry] == 0U) {
                     ctx->visited[rx][ry] = 1U;
@@ -2370,7 +2375,8 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
             }
 
             // 3b. Lùi ép tường sau định kỳ sau mỗi 15 lần rẽ 90 độ liên tiếp chưa áp tường nếu trước mặt có tường (MAZE_ALIGN_EVERY_TURNS = 15)
-            if ((turns_since_align >= FE_ALIGN_EVERY_TURNS) && ((ctx->walls[rx][ry] & fe_wbit(rh)) != 0U)) {
+            if ((FE_ALIGN_EVERY_TURNS > 0U) && (turns_since_align >= FE_ALIGN_EVERY_TURNS) &&
+                ((ctx->walls[rx][ry] & fe_wbit(rh)) != 0U)) {
                 const float u_deg = (IR_L_MM() >= IR_R_MM()) ? 180.0f : -180.0f;
                 if (Turn_Angle(u_deg) != 0U) {
                     rh = fe_back(rh);
@@ -2498,7 +2504,7 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
 
                         FE_SetEdge(ctx, cx, cy, fe_left(st_h),  (uint8_t)(IR_L_MM() <= WALL_SIDE_PRESENT_MM));
                         FE_SetEdge(ctx, cx, cy, fe_right(st_h), (uint8_t)(IR_R_MM() <= WALL_SIDE_PRESENT_MM));
-                        FE_SetEdge(ctx, cx, cy, st_h,           (uint8_t)(0.5f * (IR_FL_Filt() + IR_FR_Filt()) > FE_FRONT_FAR_IR));
+                        FE_SetEdge(ctx, cx, cy, st_h,           (uint8_t)(IR_F_RawToMM(0.5f * (IR_FL_Filt() + IR_FR_Filt())) < FE_FRONT_FAR_MM));
                         FE_RecCell(rec_cells, &rec_n, cx, cy);
                         if (ctx->visited[cx][cy] == 0U) {
                             ctx->visited[cx][cy] = 1U;
@@ -2506,7 +2512,8 @@ void Maze_FullExplore_Loop_Test(float speed_mms)
                         }
 
                         FE_FloodFill(ctx);
-                        if ((turns_since_align >= FE_ALIGN_EVERY_TURNS) && ((ctx->walls[cx][cy] & fe_wbit(st_h)) != 0U)) {
+                        if ((FE_ALIGN_EVERY_TURNS > 0U) && (turns_since_align >= FE_ALIGN_EVERY_TURNS) &&
+                            ((ctx->walls[cx][cy] & fe_wbit(st_h)) != 0U)) {
                             // Đủ 15 lần rẽ liên tiếp chưa áp tường và ô k có tường trước: dừng ở tâm ô k để lùi ép tường căn lại như MODE 1
                             want = k;
                         } else if (ctx->dist[cx][cy] != FE_DIST_INF) {
@@ -3061,16 +3068,7 @@ static uint8_t QTest_RunArcSeg(CurveType_t type, int8_t dir, float vt_mms)
     cv_s_end            = l_arc;
     cv_v_turn           = vt;
     cv_v_entry = cv_v_exit = cv_v_max = cv_v_cap = vt;
-    if ((type == CURVE_SS90_WIDE) && (mp_sel == MPROF_RUN)) {
-        cv_tab    = cv_vprof_wide;
-        cv_prof_k = (cv_vprof_wide[0] > 1.0f) ? fminf(vt / cv_vprof_wide[0], 1.0f) : 1.0f;
-    } else if (type == CURVE_SS90) {
-        cv_tab    = cv_vprof;
-        cv_prof_k = (cv_vprof[0] > 1.0f) ? fminf(vt / cv_vprof[0], 1.0f) : 1.0f;
-    } else {
-        cv_tab    = cv_vprof;
-        cv_prof_k = 1.0f;
-    }
+    Curve_QueueSelectTab(type, vt);       // Chung với Motion_LoadQueueArc (RUN: bảng riêng từng loại cua, 11/12/2026)
     cv_phase            = CV_ARC;
     cv_s_prev           = Robot_Distance() - cv_start;
     cv_x = cv_xr = cv_yr = 0.0f;
@@ -3424,7 +3422,7 @@ void Smooth_Turn_Test(int8_t dir, uint8_t cells, float v_max_mms, uint8_t print_
         UART_Print("\r\n================ TEST CUA CONG 90 ================\r\n");
         snprintf(msg, sizeof(msg), "Cua %s: %s | %lu ms | cung L %.0f mm, bat dau %.1f mm truoc tam o goc, R min %.1f mm\r\n",
                  (dir > 0) ? "TRAI" : "PHAI",
-                 (result == MOTION_WALL) ? "DUNG TRUOC TUONG (IR >= WALL_TARGET_IR, khong can)" : motion_result_str[result],
+                 (result == MOTION_WALL) ? "DUNG TRUOC TUONG (<= WALL_TARGET_MM, khong can)" : motion_result_str[result],
                  (unsigned long)ms, cv_L, cv_D, cv_L / CV_PI);
         UART_Print(msg);
         snprintf(msg, sizeof(msg), "Van toc: vao/ra cung %.0f, giua cung %.0f mm/s (tu tinh), tiep can / ra toi da %.0f | banh nhanh nhat %.0f mm/s\r\n",

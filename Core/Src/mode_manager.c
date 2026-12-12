@@ -22,8 +22,8 @@
 
 #define COUNT_OF(a)         (sizeof(a) / sizeof((a)[0]))
 
-static char         mm_msg[128];                   /* Bộ đệm in UART của module này */
-static FlashMapData mm_rec;                        /* Bản ghi Flash (static: 288 byte, không để trên stack) */
+static char         mm_msg[176];                   /* Bộ đệm in UART của module này */
+static FlashMapData mm_rec;                        /* Bản ghi Flash (static: 296 byte, không để trên stack) */
 /* Mốc LED giữa ô đang dùng (pid.h LEDCAL_*): MODE 3 đo, mọi lần MM_Save_Map ghi kèm, MODE 1 / 2 / bật nguồn nạp lại */
 static struct {
     uint8_t  valid;
@@ -174,6 +174,12 @@ void MM_Save_Map(uint8_t reason)
     mm_rec.led_ctr_r_x10 = (mm_ledcal.valid != 0U) ? mm_ledcal.r_x10 : 0;
     mm_rec.led_raw_l     = (mm_ledcal.valid != 0U) ? mm_ledcal.raw_l : 0U;
     mm_rec.led_raw_r     = (mm_ledcal.valid != 0U) ? mm_ledcal.raw_r : 0U;
+    /* v4: 12/12/2026 bỏ quay đo đầu MODE 3 (người dùng: "bỏ lấy ngưỡng trung bình ở mode 3, chỉ giữ lấy mốc trái và
+     * phải") -> 4 trường này luôn ghi 0 (không cờ), giữ bố cục v4 để bản ghi đã lưu vẫn đọc được */
+    mm_rec.led_open_l    = 0U;
+    mm_rec.led_open_r    = 0U;
+    mm_rec.front_ctr_fl  = 0U;
+    mm_rec.front_ctr_fr  = 0U;
     r = Flash_SaveMap(&mm_rec);
     snprintf(mm_msg, sizeof(mm_msg), "LUU FLASH (%s) lan #%lu: o (%u,%u) huong %s, %s%s -> %s\r\n",
              (reason < 5U) ? why[reason] : "?", (unsigned long)mm_rec.sequence, (unsigned)x, (unsigned)y, MM_DirName(h),
@@ -281,7 +287,7 @@ void MM_PrintBootInfo(void)
         snprintf(mm_msg, sizeof(mm_msg), "Flash: co map (lan luu #%lu, %s%s%s)\r\n", (unsigned long)mm_rec.sequence,
                  ((mm_rec.flags & FLASH_MAP_HAS_PATH) != 0U) ? "co duong toi dich" : "chua co duong",
                  ((mm_rec.flags & FLASH_MAP_EXPLORED) != 0U) ? ", do xong" : "",
-                 (mm_rec.version < 2U) ? ", ban ghi cu v1: lan luu sau se chuyen sang v2" : "");
+                 (mm_rec.version < FLASH_MAP_VERSION) ? ", ban ghi cu: lan luu sau se chuyen sang ban moi" : "");
         MM_Print(mm_msg);
         MM_LedCal_FromRecord();                    /* Mốc LED giữa ô có sẵn ngay khi bật nguồn */
     } else {

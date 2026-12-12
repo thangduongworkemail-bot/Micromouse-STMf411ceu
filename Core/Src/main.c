@@ -264,7 +264,7 @@ int main(void)
   // kết thúc, chỉ ghi RAM. Xong thì dừng động cơ, chờ máy tính mở cổng COM USB rồi in CSV (tools/motor_char_report.py).
   // Chọn bài: CHAR_RUN_STAND (bài 1-3, xe trên GIÁ KÊ), CHAR_RUN_FLOOR (bài 4-5, TRÊN SÀN), CHAR_RUN_ALL (1-5: bật
   // nguồn trên giá kê, bê xuống sàn trong lúc chờ trước bài 4), hoặc ghép từng bài: CHAR_RUN_SWEEP | CHAR_RUN_PID ...
-  // Motor_Char_Sequence(CHAR_RUN_FLOOR );   // (đổi lại: bỏ 2 dòng Straight_Test, bật dòng này + Motor_Char_Poll)
+  // Motor_Char_Sequence(CHAR_RUN_FLOOR);   // (đổi lại: bỏ 2 dòng Straight_Test, bật dòng này + Motor_Char_Poll)
   // TEST ĐI THẲNG TỐC ĐỘ CAO (pid.h): 3 lần 2 m, trần 800 / 1200 / 1600 mm/s, TRÊN SÀN TRỐNG dài >= 2.5 m. Mỗi lần
   // chờ 5s (đặt xe ở vạch), còi 0.3s, chạy, còi, tự lùi về vạch. Xong chờ máy tính mở cổng COM USB rồi in CSV
   // (python tools/motor_char_report.py)
@@ -287,13 +287,15 @@ int main(void)
   // Xong chờ máy tính mở cổng COM USB (python tools/motor_char_report.py). Dùng trong code: Back_Align() (chặn) hoặc
   // Back_Align_Begin() + Back_Align_Poll() (không chặn); mê cung: MAZE_BACK_ALIGN_ON_UTURN (solving_maze.h)
  // Back_Align_Test(6);
+
   while (1)
   {
 #if APP_MAZE && !APP_TESTS
 	  Robot_MainExecute();                // Cấu hình Maze_Run (app_config.h): HSM, không chặn, KHÔNG thêm HAL_Delay
 #else
-	 // Maze_FullExplore_Loop_Test(0.0f);  // 0 = mặc định 800 mm/s (vào/ra cua 400 mm/s, 15 lần rẽ áp tường như MODE 1)
-	 // Wall_Scan_4Cells_Test(2000.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
+	 // IR_Settle_Test(0, 0, 0);    // mặc định: quét 0..300 us, bước 5 us, 32 lần/điểm, mất ~15 s
+	//  Maze_FullExplore_Loop_Test(0.0f);  // 0 = mặc định 800 mm/s (vào/ra cua 400 mm/s, 15 lần rẽ áp tường như MODE 1)
+	  //Wall_Scan_4Cells_Test(300.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
 	// Max_Accel_Brake_Test();            // 5 ô tăng tốc lên 4 m/s (900 mm) + 3 ô phanh về 0 (540 mm), PID MODE 2 + MPU6500
 	  // print_mpu6500();
 	  // Test lần lượt từng cung (đổi type / dir / scale theo từng bài)
@@ -313,14 +315,12 @@ int main(void)
 	  // Diag_Zigzag_Test(2, 600.0f, 1);
 	  // Diag_Zigzag_Test(2, 900.0f, 1);
 	  // Straight_Test(2000.0f, 800.0f, 400.0f, 3);   // (để ở đây: xe chạy thẳng 2 m lặp lại ngay sau bài cua!)
-	  print_LED();
+	//  print_LED();
 //	   PID_Test(1);
 	  // Motor_Char_Poll();               // Máy tính gửi 1 ký tự qua USB -> in lại CSV (motor_char)
 	  // Curve_Test_Poll();               // (khi chạy bài test) máy tính gửi 1 ký tự qua USB -> in lại CSV
 	 // print_SpeedPID();
-//#if APP_MAZE
-//	  Robot_MainExecute();                // HSM: không chặn, gọi liên tục, KHÔNG thêm HAL_Delay vào vòng lặp này
-//#endif
+
 
 		  // ===== THU CUA CONG: 1 vong hinh vuong moi lan nhan phim (HC-05) =====
 //		  UART_WaitStart("Dat xe o tam o giua canh, nhan phim de chay vong vuong\r\n");

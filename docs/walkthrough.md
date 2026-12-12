@@ -58,8 +58,11 @@ Biên dịch bằng `arm-none-eabi-gcc 13.3.1` (`-Wall -Wextra -Wno-unused-param
 
 | Cấu hình | `text` (B) | `data` (B) | `bss` (B) | Tổng SRAM tĩnh | RAM trống (trên 128 KB) | Cảnh báo / Lỗi |
 |---|---:|---:|---:|---:|---:|---|
-| `APP_MAZE = 0` (`Debug/version1.elf`) | 129 484 | 976 | 90 480 | 91 456 B (69,8%) | **39 616 B (38,7 KB)** | 0 / 0 |
-| `APP_MAZE = 1` (`version1_maze1.elf`) | 139 564 | 1 076 | 95 792 | 96 868 B (73,9%) | **34 204 B (33,4 KB)** | 0 / 0 |
+| `APP_MAZE = 0` *(trước tách `hw_tests`, 09/12)* | 129 484 | 976 | 90 480 | 91 456 B (69,8%) | 39 616 B (38,7 KB) | 0 / 0 |
+| `APP_MAZE = 1` *(trước tách `hw_tests`, 09/12)* | 139 564 | 1 076 | 95 792 | 96 868 B (73,9%) | 34 204 B (33,4 KB) | 0 / 0 |
+| `Maze_Run` (`APP_MAZE=1, APP_TESTS=0, APP_MAZE_LOG=0`, **11/12 `63c237b`**) | — | — | **47 052** | ~48 KB (37%) | **~81 KB** | 0 / 0 |
+| `Maze_Run` (`APP_MAZE=1, APP_TESTS=0, APP_MAZE_LOG=1`, **11/12 `63c237b`**) | — | — | **50 332** | ~51 KB (39%) | **~78 KB** | 0 / 0 |
+| `Debug` (`APP_MAZE=0, APP_TESTS=1`, **11/12 `63c237b`**) | 126 304 | 972 | **14 808** | 15 780 B *(chưa tính `hwt_buf` nếu tắt test)* | — | 0 / 0 |
 
 ---
 

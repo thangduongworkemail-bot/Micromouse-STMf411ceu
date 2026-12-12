@@ -133,7 +133,7 @@ enum {
 /* ===== 3. SỰ KIỆN (event_flags: ngắt bật -> bộ phân xử ăn và xóa ở chu kỳ đó) ===== */
 #define EVT_PHASE_DONE           (1UL << 0)   /* Hết pha con: CRUISE tới đích, ENTRY -> cung, ARC -> ra cung, BACK_PUSH */
 #define EVT_MOTION_DONE          (1UL << 1)   /* Chuyển động xong, xe đứng yên */
-#define EVT_FRONT_WALL_STOP      (1UL << 2)   /* IR trước chặn (WALL_TARGET_IR) */
+#define EVT_FRONT_WALL_STOP      (1UL << 2)   /* Mắt trước chặn (<= WALL_TARGET_MM) */
 #define EVT_CURVE_BLOCKED        (1UL << 3)   /* Mắt phía rẽ thấy tường lúc kiểm (pha ENTRY) */
 #define EVT_UI_IR_PRESSED        (1UL << 4)   /* Che mắt IR trái (đã chống dội) */
 #define EVT_UI_IR_RELEASED       (1UL << 5)   /* Bỏ tay khỏi mắt IR trái */
@@ -167,7 +167,7 @@ enum {
 #define MRES_NO_WALL             6U           /* Lùi không chạm tường sau (pid.c -> bộ phân xử) */
 #define MRES_WALL_FAIL           7U           /* Chạm tường sau nhưng không áp phẳng được (pid.c -> bộ phân xử) */
 #define MRES_ABORT               8U           /* Lệch hướng quá MOTION_ABORT_DEG (pid.c -> FAULT_MOTION_ABORT) */
-#define MRES_RECOVER             9U           /* MODE 1: lỗi chuyển động được gỡ (không báo lỗi): chốt ô, xóa tường 5 ô ghi
+#define MRES_RECOVER             9U           /* MODE 1 / 3: lỗi chuyển động được gỡ (không báo lỗi): chốt ô, xóa tường 5 ô ghi
                                                  gần nhất, dò tiếp (solving_maze.h MAZE_RECOVER_*) */
 
 /* ===== MÃ LỖI (err_code, in ở ST_ERR_LOG_SAVE) ===== */
@@ -223,8 +223,15 @@ typedef struct {
     uint8_t chain_straight;    /* 1: sau cua nối thẳng luôn (cua nối từ đoạn thẳng đang chạy) */
     uint8_t wide_arc;          /* Cua nối: 1 = cung rộng (chỉ chạy nhanh, pid.h CURVE_WIDE_LEN_MM). Không nhận thì đoạn thẳng
                                   chạy tiếp như cũ (bộ giải thử cung thường ở điểm đọc ô góc) */
+    uint8_t emg_arc;           /* Cua nối: 1 = cua khẩn cấp ngay sau cua (12/12/2026, pid.h CURVE_EMG_*): đầu cung = điểm ra
+                                  cung trước. Không nhận thì đoạn thẳng dừng ở tâm ô góc như cua thường */
+    uint8_t force_arc;         /* Cua nối: 1 = không từ chối vì xe quá nhanh (12/12/2026, dò map MODE 1 / 3,
+                                  solving_maze.h MAZE_EXPLORE_FORCE_CURVE). Lệnh trễ vẫn từ chối */
     uint8_t curve_type;        /* CurveType_t (CURVE_SS90..CURVE_SS90_WIDE, pid.h) */
     uint8_t is_diag;           /* 1: đoạn thẳng chéo 45 độ, 0: đoạn thẳng vuông góc */
+    float   start_off_mm;      /* Đi thẳng từ ST_RUN_DECIDE (11/12/2026): trục bánh đang ở TRƯỚC tâm ô bắt đầu chừng này
+                                  (vd BACK_FWD_MM khi vừa áp đuôi vào tường sau). Quãng đường đoạn bắt đầu ở -start_off_mm,
+                                  bằng 0 đúng lúc trục qua tâm ô; target_dist_mm vẫn tính từ tâm ô. 0 = xuất phát ở tâm ô */
 } MotionGoal_t;
 
 typedef struct {
@@ -255,7 +262,7 @@ typedef struct {
     volatile uint32_t     pause_faults;        /* Lỗi an toàn đã đẩy xe sang PAUSED */
     volatile uint32_t     leaf_timeout_ticks;  /* Giới hạn thời gian của trạng thái con hiện tại (0 = không) */
     volatile uint32_t     transitions;         /* Đếm số lần chuyển trạng thái */
-    volatile uint8_t      recover_count;       /* Số lần đã gỡ lỗi trong lượt này (MODE 1, MAZE_RECOVER_MAX). Bộ phân xử tăng
+    volatile uint8_t      recover_count;       /* Số lần đã gỡ lỗi trong lượt này (MODE 1 / 3, MAZE_RECOVER_MAX). Bộ phân xử tăng
                                                   (lỗi chuyển động), bộ giải tăng (không còn đường, lúc xe đứng); main xóa
                                                   lúc bắt đầu lượt */
     volatile uint8_t      rq_active;           /* 1: đang phát chuỗi run_queue[] trực tiếp trong ngắt TIM9 (MODE 2 SPEED_RUN) */

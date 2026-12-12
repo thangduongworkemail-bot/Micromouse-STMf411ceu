@@ -20,7 +20,8 @@
 extern volatile uint16_t adc_value[ADC_IR_CHANNELS];
 
 void ADC_IR_Start(void);                  // Bật DMA trước rồi mới bật TIM4 kích chuyển đổi
-void ADC_IR_EmittersOn(void);             // Bật LED phát hồng ngoại
+void ADC_IR_EmittersOn(void);
+void ADC_IR_EmittersOFF(void);// Tắt LED phát hồng ngoại
 
 // ===== 2 MẮT TRƯỚC (03/12/2026: bảng trực tiếp IRFL -> mm và IRFR -> mm, bỏ bảng quy đổi IRFL->IRFR riêng) =====
 // Mỗi mắt 1 bảng riêng 1.0 .. 14.0 cm bước 0.5 cm (27 điểm, adc.c). IR_FL_ToRef() quy đổi IRFL -> mm -> thang IRFR
@@ -62,6 +63,12 @@ float IR_FL_Filt(void);
 float IR_FR_Filt(void);
 float IR_L_Filt(void);
 float IR_R_Filt(void);
+// 11/12/2026: mắt bên SAU tầng trung vị 3 mẫu, CHƯA qua lọc IIR IR_FILT_K (ít trễ hơn ~4 ms) - cho bộ theo dõi vách theo
+// quãng đường (pid.c SideWallHold) và đọc vách dự phòng của bộ giải. Không đổi hành vi IR_*_Filt / IR_*_MM
+uint16_t IR_L_MedRaw(void);               // IRL thô (thang IRL, chưa quy đổi), trung vị 3 mẫu gần nhất
+uint16_t IR_R_MedRaw(void);               // IRR thô, trung vị 3 mẫu gần nhất
+float    IR_L_MedMM(void);                // IR_L_RawToMM(IR_L_MedRaw())
+float    IR_R_MedMM(void);                // IR_R_RawToMM(IR_R_MedRaw())
 
 void print_LED(void);                     // Debug: in 4 giá trị ADC (+ FLq, Lq, r, dL / dR mm)
 

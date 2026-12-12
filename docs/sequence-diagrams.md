@@ -17,7 +17,7 @@ sequenceDiagram
     participant MM as mode_manager.c
     participant HW as TIM1 TIM5 I2C1 DMA1
 
-    T9->>CB: ngắt update, mỗi 2 ms (APP_MAZE=1 và test_override_isr=0)
+    T9->>CB: ngắt update, mỗi 2 ms (APP_MAZE=1 và !TEST_OVR_ACTIVE())
     CB->>HSM: Robot_ISR_2ms_Update()
     Note over HSM,MM: Bước 1: cảm biến, lỗi, nút IR, zero gyro ISR
     HSM->>PID: Motor_Sensors_Tick() -> encoder TIM3/TIM2, tốc độ, odometry
@@ -28,7 +28,7 @@ sequenceDiagram
     opt nối cua xong cung (ST_CURVE_ARC + EVT_PHASE_DONE)
         HSM->>PID: Motion_LoadChainExit() -> ST_STRAIGHT_CRUISE
     end
-    HSM->>HSM: Trace_Log(st0, evt0, cmd0, mres0) ghi vòng đệm 128 bản ghi khi có cờ / đổi trạng thái / đổi lỗi
+    HSM->>HSM: Trace_Log(st0, evt0, cmd0, mres0) ghi vòng đệm 128 bản ghi (khi APP_MAZE_LOG=1 & FEAT_MAZE_LOG bật)
     Note over HSM,HW: Bước 3: Motor_Reflex_ISR()
     alt motor_output_enable = 0 (FEAT_MOTOR_OUTPUT tắt)
         HSM->>HW: Motor_SetPWM(0, 0) - thả trôi

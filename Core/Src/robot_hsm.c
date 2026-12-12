@@ -242,13 +242,15 @@ static void To_Decide(uint8_t mres)
     g_robot.last_motion_result = mres;
     HSM_Transition(ST_RUN_DECIDE);
 }
-/* MODE 1: lỗi chuyển động không về ERROR mà về ST_RUN_DECIDE (MRES_RECOVER): bộ giải chốt ô, xóa tường 5 ô ghi gần nhất,
- * dò tiếp (solving_maze.h MAZE_RECOVER_*). Hết lượt gỡ / mode khác: false -> báo lỗi như cũ */
+/* MODE 1 / 3 (dò map; 12/12/2026 người dùng: "chức năng cơ bản mode 3 và mode 1 phải đồng bộ giống nhau" -> MODE 3 gỡ
+ * lỗi y hệt MODE 1): lỗi chuyển động không về ERROR mà về ST_RUN_DECIDE (MRES_RECOVER): bộ giải chốt ô, xóa tường 5 ô ghi
+ * gần nhất, dò tiếp (solving_maze.h MAZE_RECOVER_*). Hết lượt gỡ / MODE 2: false -> báo lỗi như cũ */
 static volatile uint8_t recover_err = 0U;          /* Lỗi vừa gỡ (main in ra) */
 static bool Try_Recover(uint8_t err)
 {
     bool ok = false;
-    if ((g_robot.run_mode == (uint8_t)MODE_1) && (g_robot.recover_count < MAZE_RECOVER_MAX)) {
+    if (((g_robot.run_mode == (uint8_t)MODE_1) || (g_robot.run_mode == (uint8_t)MODE_3)) &&
+        (g_robot.recover_count < MAZE_RECOVER_MAX)) {
         g_robot.recover_count++;
         recover_err = err;
         g_robot.fault_flags &= ~(FAULT_MOTION_TIMEOUT | FAULT_MOTION_ABORT);
@@ -433,7 +435,8 @@ static void Robot_DecideNextState(void)
     case ST_RUN_DECIDE:
         if ((cmd & CMD_REQ_STRAIGHT) != 0U) {
             const MotionGoal_t *g = &g_robot.goal;
-            const uint32_t to_ms = Motion_LoadStraight(g->target_dist_mm, g->max_speed_mms, g->slow_dist_mm, g->exit_speed_mms);
+            const uint32_t to_ms = Motion_LoadStraight(g->target_dist_mm, g->max_speed_mms, g->slow_dist_mm, g->exit_speed_mms,
+                                                       g->start_off_mm);   /* to_ms đã tính cả quãng start_off_mm */
             HSM_Transition(ST_STRAIGHT_CRUISE);
             g_robot.leaf_timeout_ticks = HSM_TICKS(to_ms);
         } else if ((cmd & CMD_REQ_CURVE) != 0U) {
@@ -520,7 +523,7 @@ static void Robot_DecideNextState(void)
             const MotionGoal_t *g = &g_robot.goal;
             const int8_t dir = (g->turn_dir < 0) ? (int8_t)1 : (int8_t)-1;
             if (FEAT_IS_ON(FEAT_SMOOTH_CURVE) &&
-                (Motion_ChainCurve(dir, g->target_dist_mm, g->exit_dist_mm, g->wide_arc) != 0U)) {
+                (Motion_ChainCurve(dir, g->target_dist_mm, g->exit_dist_mm, g->wide_arc, g->emg_arc, g->force_arc) != 0U)) {
                 g_robot.chain_status = CHAIN_ACCEPTED;
                 curve_chained = 1U;
                 HSM_Transition(ST_CURVE_ENTRY);
@@ -626,8 +629,9 @@ static void Robot_DecideNextState(void)
                     Gyro_Zero_ISR_Begin(g_robot.tick_2ms);
                     HSM_Transition(ST_ALIGN_BACK_ZERO);
                 } else {
-                    Motion_LoadAlignBackFwd(BACK_FWD_MM);
-                    HSM_Transition(ST_ALIGN_BACK_FWD);
+                    /* 11/12/2026: KHÔNG tiến BACK_FWD_MM ra tâm ô nữa. Xe đứng ở -BACK_FWD_MM (áp đuôi), bộ giải đọc tường
+                     * tại đây (mắt bên nhìn giữa lòng vách ô) rồi đi thẳng luôn từ tường (MotionGoal_t.start_off_mm) */
+                    To_Decide(MRES_DONE);
                 }
             } else if (mres == MRES_NO_WALL) {     /* Không có tường sau: chạy về chỗ cũ */
                 Motion_LoadAlignBackFwd(Motion_BackReturnDist());
@@ -645,8 +649,9 @@ static void Robot_DecideNextState(void)
     case ST_ALIGN_BACK_ZERO:
         if ((evt & EVT_GYRO_ZERO_DONE) != 0U) {
             Motion_AlignBackZeroDone((uint8_t)(g_robot.gyro_zero_result == (uint8_t)HAL_OK));
-            Motion_LoadAlignBackFwd(BACK_FWD_MM);
-            HSM_Transition(ST_ALIGN_BACK_FWD);
+            /* 11/12/2026: áp tường thành công -> quyết định ngay tại -BACK_FWD_MM (không qua ST_ALIGN_BACK_FWD). Các nhánh
+             * hỏng (MRES_NO_WALL / không áp phẳng) vẫn qua ST_ALIGN_BACK_FWD như cũ */
+            To_Decide(MRES_DONE);
         }
         break;
     case ST_ALIGN_BACK_FWD:
@@ -1053,9 +1058,10 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
             } else if (prev == ST_PAUSE_RESUMING) {
                 Maze_OnResume();
             } else if (g_robot.last_motion_result == MRES_RECOVER) {
-                /* MODE 1 lỗi chuyển động: xe đang phanh, chờ đứng yên rồi bộ giải chốt ô / xóa 5 ô / dò tiếp */
-                snprintf(hsm_msg, sizeof(hsm_msg), "MODE 1 LOI: %s -> khong dung, xoa 5 o ghi gan nhat, do tiep (lan %u/%u)\r\n",
-                         Err_Name(recover_err), (unsigned)g_robot.recover_count, (unsigned)MAZE_RECOVER_MAX);
+                /* MODE 1 / 3 lỗi chuyển động: xe đang phanh, chờ đứng yên rồi bộ giải chốt ô / xóa 5 ô / dò tiếp */
+                snprintf(hsm_msg, sizeof(hsm_msg), "MODE %u LOI: %s -> khong dung, xoa 5 o ghi gan nhat, do tiep (lan %u/%u)\r\n",
+                         (unsigned)g_robot.run_mode, Err_Name(recover_err), (unsigned)g_robot.recover_count,
+                         (unsigned)MAZE_RECOVER_MAX);
                 Main_Print(hsm_msg);
                 recover_wait = true;
                 recover_t0 = now;

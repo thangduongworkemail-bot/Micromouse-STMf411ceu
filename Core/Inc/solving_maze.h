@@ -34,9 +34,39 @@
 #define MAZE_SIZE                 16U        /* Số ô mỗi cạnh */
 #define MAZE_CELLS                (MAZE_SIZE * MAZE_SIZE)
 #define MAZE_CELL_MM              180.0f     /* Khoảng cách tâm 2 ô kề nhau */
-#define MAZE_GOAL_LO              7U         /* Đích = 4 ô tâm: x, y trong [MAZE_GOAL_LO, MAZE_GOAL_HI] */
+#define MAZE_GOAL_LO              7U         /* Đích khi thi = 4 ô tâm: x, y trong [MAZE_GOAL_LO, MAZE_GOAL_HI] */
 #define MAZE_GOAL_HI              8U
 #define MAZE_START_EAST_WALL      1          /* 1: luật thi - ô xuất phát (0,0) có tường phía Đông (3 phía kín) */
+
+/* 11/12/2026 (người dùng): CHẠY THỬ MODE 1/2/3 THẬT TRONG MÊ CUNG NHỎ 5 x 4 Ô (sàn nhà), đích = 1 ô đánh dấu X.
+ * Bản đồ vẫn 16 x 16: mê cung nhỏ nằm ở góc (0,0), vách bao của nó xe tự dò ra (ngoài vách là ô không tới được).
+ * Đặt xe: ô góc DƯỚI-PHẢI (nhìn như ảnh chụp), mũi chỉ sang TRÁI = (0,0) hướng Bắc của bộ giải; ô này kín 3 phía
+ * (sau, trái, phải) như luật thi -> MAZE_START_EAST_WALL giữ 1. Trục bộ giải: Bắc (y+) = sang trái ảnh, Đông (x+) = lên trên ảnh
+ * -> ô X (cột 3, hàng 2 tính từ góc dưới-trái ảnh) = (x 2, y 1). Viewer Python vẫn tô đích 4 ô tâm (chỉ hiển thị).
+ * Bản đồ mê cung nhỏ ghi đè bản đồ trong Flash (sector 7) như MODE 3 bình thường.
+ * !!! ĐẶT MAZE_SMALL_TEST = 0 KHI THI (đích 4 ô tâm) !!! */
+#ifndef MAZE_SMALL_TEST
+#define MAZE_SMALL_TEST           1
+#endif
+#if (MAZE_SMALL_TEST != 0)
+#ifndef MAZE_GOAL_X_LO
+#define MAZE_GOAL_X_LO            2U         /* Ô X: x = 2 (hàng 2 trong ảnh) */
+#endif
+#ifndef MAZE_GOAL_X_HI
+#define MAZE_GOAL_X_HI            2U
+#endif
+#ifndef MAZE_GOAL_Y_LO
+#define MAZE_GOAL_Y_LO            1U         /* Ô X: y = 1 (cột thứ 2 tính từ phải trong ảnh) */
+#endif
+#ifndef MAZE_GOAL_Y_HI
+#define MAZE_GOAL_Y_HI            1U
+#endif
+#else
+#define MAZE_GOAL_X_LO            MAZE_GOAL_LO
+#define MAZE_GOAL_X_HI            MAZE_GOAL_HI
+#define MAZE_GOAL_Y_LO            MAZE_GOAL_LO
+#define MAZE_GOAL_Y_HI            MAZE_GOAL_HI
+#endif
 
 /* ===== TỐC ĐỘ / VÒNG KHÁM PHÁ ===== */
 #ifndef MAZE_SEARCH_SPEED_MMS
@@ -64,16 +94,30 @@
                                                 tường sau đưa xe về đúng tâm ô; sau quay 90 lệch 10 mm về phía trống, cân
                                                 giữa ô theo tường bên sửa dần. Ô làm tròn theo quãng đã đi nên không đổi */
 #endif
+#ifndef MAZE_EXPLORE_NO_STOP_TURN
+#define MAZE_EXPLORE_NO_STOP_TURN 1          /* 12/12/2026 (người dùng: tắt quay 90 độ tại chỗ khi dò map, "không bao giờ dừng
+                                                để rẽ"): dò map (MODE 1/3) chạm ô đích KHÔNG dừng - đổi giai đoạn ngay lúc đọc
+                                                ô đích rồi tính tiếp (đi thẳng / nối cua / dừng quay đầu); ô đích là điểm
+                                                hãm về tốc độ vào cua. Lưu Flash (checkpoint) hoãn tới lần dừng kế tiếp. Quay
+                                                90 độ tại chỗ chỉ còn dự phòng khi dừng ngoài kế hoạch (tường trước bất ngờ,
+                                                cua bị chặn...), mỗi lần in "QUAY 90 DU PHONG". 0: dừng ở đích như cũ */
+#endif
 #ifndef MAZE_UTURN_PICK_SIDE
 #define MAZE_UTURN_PICK_SIDE      1          /* 1: quay đầu về phía mép thân - vách RỘNG hơn (mắt bên, mm). Quay trái thì góc mũi
                                                 xe chỉ quét vách trước + trái, quay phải chỉ quét trước + phải -> lệch ngang
                                                 thành chỗ hở thêm thay vì bớt (xe giữa ô chỉ hở ~3.4 mm). 0: luôn quay trái */
 #endif
+#ifndef MAZE_UTURN_LAT_MIN_MM
+#define MAZE_UTURN_LAT_MIN_MM     1.0f       /* 12/12/2026: chọn chiều quay đầu theo lệch ngang ước lượng lúc chạy (pid.h
+                                                Motion_GetLateralMM) khi |lệch| >= mức này; không có / nhỏ hơn thì so số đọc
+                                                mắt bên như cũ. Sim chùm tia rộng: đứng ở ngõ cụt 2 mắt bên đều trúng tường
+                                                trước (đọc 33 / 34 mm) -> chọn sai phía 5/7 lần, kẹt khi quay */
+#endif
 #ifndef MAZE_TURN_TIMEOUT_MS
 #define MAZE_TURN_TIMEOUT_MS      4000U      /* Mỗi lần quay tại chỗ / cua cong tối đa (kẹt bánh -> lỗi) */
 #endif
 /* RẼ 90 ĐỘ = CUA CONG NỐI TIẾP, XE KHÔNG DỪNG (Move_Straight_ChainTurn, pid.c): quyết định rẽ ở điểm đọc của ô góc
- * (MAZE_SENSE_BEFORE_MM trước tâm ô, ngay trước đầu cung ~82mm). Vì vậy tới điểm đọc của ô CÓ THỂ phải rẽ (ô còn cạnh
+ * (MAZE_SENSE_BEFORE_MM trước tâm ô, trước đầu cung ~82mm). Vì vậy tới điểm đọc của ô CÓ THỂ phải rẽ (ô còn cạnh
  * chưa biết khi khám phá, hoặc ô kế hoạch rẽ) xe phải đã ở tốc độ VÀO cua (Smooth_Turn_Speed = vận tốc đầu cung, ~334
  * mm/s; trong cung xe tự hãm về ~243 ở giữa cung rồi tăng lại): khám phá vùng chưa biết chạy đều ở tốc độ vào cua, chỉ
  * nhanh hơn (tới MAZE_*_SPEED_MMS) trên các ô đã biết đi thẳng.
@@ -88,33 +132,56 @@
 #endif
 
 /* ===== ĐỌC TƯỜNG BẰNG IR (giá trị IR_*_Filt, thang đã quy đổi; IR lớn = gần tường) =====
- * Đọc tường của ô k khi TRỤC BÁNH còn cách tâm ô k đúng MAZE_SENSE_BEFORE_MM (105 mm, đo thực nghiệm từ 3 log 400/800/2000 mm/s:
+ * Đọc tường của ô k khi TRỤC BÁNH còn cách tâm ô k đúng MAZE_SENSE_BEFORE_MM (từ 12/12/2026: 130 mm, xem dưới; cũ 105 mm, đo thực nghiệm từ 3 log 400/800/2000 mm/s:
  * vùng phẳng vách bên nằm ở 149..29 mm trước tâm ô, mắt trước đạt ~550-650 > 400 khi có tường trước):
  *   - Với cung tối ưu L = 130 mm (D = 76.0 mm) và bắt mềm -6 mm, cửa sổ nối cua rộng 105 - 76 + 6 = 35.0 mm (thay vì 7.7 mm cũ)
  *   - Biết ô k phải dừng (ngõ cụt / đích) thì còn 105 mm để hãm (dư chỗ tới ~790 mm/s với MP_SEARCH_DECEL 3000) */
+/* 12/12/2026 (người dùng 12/12/2026: "thay đổi thông số này thành 130 điều chỉnh các quỹ đạo hàm cua tương ứng"): 105 -> 130.
+ *   - Tia mắt bên (91.5 mm trước trục) chạm vách ô k ở 38.5 mm trước tâm ô k (vẫn trong lòng vách ô k)
+ *   - Cung L140 (D 81.8 mm): từ điểm đọc tới đầu cung còn 48.2 mm (trước 23.2), cửa sổ nối cua 48.2 + 6 = 54.2 mm
+ *   - Cửa sổ chốt vách bên đóng ở đây (pid.h WALL_HOLD_WIN_END_MM / OPEN_HOLD_WIN_END_MM = 130): có tường 140 -> 130
+ *   - Điểm hãm về tốc độ vào cua dời từ điểm đọc tới ĐẦU CUNG (solving_maze.c Straight_SetSlow): tới điểm đọc xe còn
+ *     nhanh hơn tốc độ vào cua, sau khi quyết định rẽ hãm trong 48 mm (hồ sơ dò map: tới ~700 mm/s ở điểm đọc)
+ *   - Ô phải dừng (ngõ cụt / đích) còn 130 mm để hãm */
 #ifndef MAZE_SENSE_BEFORE_MM
-#define MAZE_SENSE_BEFORE_MM      105.0f     /* 105.0 mm trước tâm ô (mở rộng cửa sổ nối cua từ 7.7 mm lên 35.0 mm) */
+#define MAZE_SENSE_BEFORE_MM      130.0f     /* 130 mm trước tâm ô (105 -> 130 ngày 12/12/2026) */
 #endif
+/* 12/12/2026 (người dùng 12/12/2026: "thay đổi thông số này thành 130 điều chỉnh các quỹ đạo hàm cua tương ứng", chọn "chỉ trường hợp A"): MODE 1 / 3 dò map KHÔNG từ chối nối cua vì xe quá nhanh: vẫn
+ * nhận cua, đoạn tiếp cận hãm hết mức (MP->decel_mms2), không kịp thì vào cung nhanh hơn bảng (có thể trượt / lệch,
+ * pid.c curve_force_fast_n đếm số lần). Lệnh tới quá trễ (đã qua đầu cung) vẫn từ chối -> dừng ở tâm ô góc, quay tại chỗ.
+ * 0: như cũ (quá nhanh -> từ chối, dừng, "QUAY 90 DU PHONG") */
+#ifndef MAZE_EXPLORE_FORCE_CURVE
+#define MAZE_EXPLORE_FORCE_CURVE  1
+#endif
+/* Vách bên: mép thân - vách (mm, IR_L_MM / IR_R_MM) <= mức này = có vách. 12/12/2026: 80 -> 100 -> 80 mm
+ * (SIDE_WALL_DETECT_MM); ngưỡng từng mắt đo ở MODE 3 (FCAL_*) đã bỏ cùng ngày -> lại dùng 1 ngưỡng chung */
 #ifndef MAZE_SIDE_WALL_MM
-#define MAZE_SIDE_WALL_MM         WALL_SIDE_PRESENT_MM   /* Mép thân - vách bên (mm, IR_L_MM / IR_R_MM) <= mức này = có
-                                                            vách, xa hơn = không (80, pid.h - chung với cân giữa ô) */
+#define MAZE_SIDE_WALL_MM         SIDE_WALL_DETECT_MM   /* 80 mm, pid.h - chung với PostEdge / cửa sổ vách ô k */
 #endif
-/* 2 ngưỡng tường trước theo bảng IRFR - mũi xe của người dùng (01/12/2026, xem pid.h WALL_STOP_IR; sai số 5-10 %):
+/* 12/12/2026 (người dùng: "đổi các mốc ir trước thành khoảng cách mm"): 2 ngưỡng dưới tính bằng mm mũi xe - tường của
+ * IR TRUNG BÌNH 2 mắt trước (HW_FrontMM: (IRFL quy đổi + IRFR) / 2 -> mm theo bảng IRFR). Trung bình IR rồi mới đổi mm
+ * (không trung bình mm): 1 mắt lọt khe thì mm của nó bị kẹp xa (IR_FRONT_FAR_MM 400) và kéo lệch trung bình mm.
+ * Quy đổi: FAR IR 400 -> 150 mm; NEAR IR 1500 (người dùng đổi 700 -> 1500 cùng ngày) -> 51 mm. Lập luận cũ (theo IR):
+ * 2 ngưỡng tường trước theo bảng IRFR - mũi xe của người dùng (01/12/2026, xem pid.h WALL_STOP_MM; sai số 5-10 %):
  *   ĐANG CHẠY, điểm đọc ô k (trục 91.5 mm trước tâm ô): tường trước ô k cách mũi 105.5 mm -> IR ~670 (-10 %: ~600);
  *   không có -> tường gần nhất là của ô k+1, 285.5 mm -> ~165 (+10 %: ~180). Ngưỡng 400 (~15 cm): dư 1.5 / 2.2 lần
  *   ĐỨNG ở ô (lệch tâm tới 40 mm): có tường mũi 14-54 mm -> IR >= ~1500; không có -> mũi >= 194 mm, IR <= ~310.
  *   Ngưỡng 700 (~10 cm): dư ~2 lần mỗi phía. (Người dùng đặt 500 / 600 trước khi có bảng; LED cũ 120 / 400) */
-#ifndef MAZE_FRONT_FAR_IR
-#define MAZE_FRONT_FAR_IR         400.0f     /* TB 2 mắt trước ở điểm đọc: trên mức này = ô k có tường trước */
+#ifndef MAZE_FRONT_FAR_MM
+#define MAZE_FRONT_FAR_MM         200.0f     /* Ở điểm đọc: mũi - tường (mm, TB 2 mắt) dưới mức này = ô k có tường trước.
+                                                12/12/2026 điểm đọc 130 mm: tường ô k cách mũi 130 - 70 + 84 = 144 mm,
+                                                không có -> tường ô k+1 ~324 mm (150 -> 200: giữa 2 mức, IR ~430 / ~150) */
 #endif
-#ifndef MAZE_FRONT_NEAR_IR
-#define MAZE_FRONT_NEAR_IR        700.0f     /* TB 2 mắt trước lúc đứng ở tâm ô: trên mức này = có tường trước */
+#ifndef MAZE_FRONT_NEAR_MM
+#define MAZE_FRONT_NEAR_MM        51.0f      /* Đứng ở tâm ô: mũi - tường dưới mức này = có tường trước (có: 14-54 mm,
+                                                không: >= 194 mm). IR 1500 (người dùng 12/12/2026, trước 700 ~94 mm) */
 #endif
-/* GỠ LỖI Ở MODE 1 (01/12/2026, người dùng: "khi lỗi ... xóa dữ liệu 5 ô đã ghi gần nhất, quên tường 5 ô đó, dò tiếp").
- * Lỗi lệch hướng > 30 độ / quá giờ chuyển động / không còn đường trong MODE 1 không về ERROR nữa: xe phanh, chốt ô theo
+/* GỠ LỖI Ở MODE 1 / 3 (01/12/2026, người dùng: "khi lỗi ... xóa dữ liệu 5 ô đã ghi gần nhất, quên tường 5 ô đó, dò tiếp";
+ * 12/12/2026: MODE 3 đồng bộ y hệt MODE 1 - "chức năng cơ bản mode 3 và mode 1 phải đồng bộ giống nhau").
+ * Lỗi lệch hướng > 30 độ / quá giờ chuyển động / không còn đường trong MODE 1 / 3 không về ERROR nữa: xe phanh, chốt ô theo
  * quãng đã đi (như tạm dừng), xóa mọi tường đã ghi của MAZE_RECOVER_CELLS ô ghi gần nhất (trừ biên ngoài và tường Đông ô
  * xuất phát), quay lại đúng hướng lưới nếu lệch, rồi quyết định lại. Tối đa MAZE_RECOVER_MAX lần mỗi lượt, quá thì báo lỗi
- * như cũ. MODE 2 / 3 không đổi */
+ * như cũ. MODE 2 (bản đồ cố định) không đổi: lỗi là dừng ERROR */
 /* CUNG RỘNG KHI CHẠY NHANH (01/12/2026, pid.h CURVE_WIDE_LEN_MM): 1 = rẽ bằng cung rộng (vào ~710 mm/s) ở ô góc là ô thứ
  * >= 2 của đoạn thẳng và sau góc còn >= 2 ô thẳng; còn lại cung thường. Chỉ MAZE_PHASE_SPEED_RUN */
 #ifndef MAZE_WIDE_TURN
@@ -169,7 +236,7 @@ typedef struct
 #define MAZE_RECOVER_MAX          3U
 #endif
 #ifndef MAZE_RECOVER_CELLS
-#define MAZE_RECOVER_CELLS        5U         /* Số ô ghi gần nhất bị xóa (ô ghi = ô vừa đọc tường lúc chạy / đứng) */
+#define MAZE_RECOVER_CELLS        2U         /* Số ô ghi gần nhất bị xóa (ô ghi = ô vừa đọc tường lúc chạy / đứng) */
 #endif
 #ifndef MAZE_RECOVER_TURN_MIN_DEG
 #define MAZE_RECOVER_TURN_MIN_DEG 5.0f       /* Sau lỗi lệch hướng hơn mức này so với hướng lưới thì quay tại chỗ lại trước */
@@ -180,14 +247,16 @@ typedef struct
  * hướng gyro + vị trí dọc trong ô), rồi quyết định tiếp. Ô không có tường trước: đi tiếp, chờ ô có tường. Mọi lần lùi ép
  * (kể cả ở ngõ cụt) đếm lại từ 0. 0 = tắt */
 #ifndef MAZE_ALIGN_EVERY_TURNS
-#define MAZE_ALIGN_EVERY_TURNS    15U        /* 07/12/2026: đổi từ 3 -> 15 lần rẽ 90 độ liên tiếp chưa áp tường mới áp tường 1 lần */
+#define MAZE_ALIGN_EVERY_TURNS    0U         /* 07/12/2026: đổi từ 3 -> 15 lần rẽ 90 độ liên tiếp chưa áp tường mới áp tường 1 lần.
+                                                11/12/2026 (người dùng): 15 -> 0 = TẮT lùi ép tường định kỳ; chỉ lùi ép tường sau khi
+                                                quay đầu ở ngõ cụt (MAZE_BACK_ALIGN_ON_UTURN) */
 #endif
 #ifndef MAZE_ALIGN_TURNS_IN_SPEED_RUN
 #define MAZE_ALIGN_TURNS_IN_SPEED_RUN 0     /* 0: không dừng căn khi chạy nhanh tới đích (MODE 2, 2 m/s); về nhà vẫn căn */
 #endif
 #ifndef MAZE_ALIGN_ON_FRONT_WALL
 #define MAZE_ALIGN_ON_FRONT_WALL  0          /* 1: khi xe vào ngõ cụt (U-turn) có tường trước thì Wall_Align (sửa hướng gyro + khoảng
-                                                cách tới tường); đặt WALL_TARGET_IR = IR ở tâm ô. 0 (người dùng 01/12/2026:
+                                                cách tới tường); đặt WALL_TARGET_MM = mm ở tâm ô. 0 (người dùng 01/12/2026:
                                                 TẮT căn tường trước; ngưỡng IR tường trước của LED mới chưa đo). Lùi chạm
                                                 tường sau (MAZE_BACK_ALIGN_ON_UTURN) vẫn sửa hướng + tâm ô sau quay đầu */
 #endif

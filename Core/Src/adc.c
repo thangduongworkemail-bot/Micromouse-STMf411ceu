@@ -37,7 +37,10 @@ void ADC_IR_EmittersOn(void)
 {
     HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10, GPIO_PIN_SET);
 }
-
+void ADC_IR_EmittersOFF(void)
+{
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10, GPIO_PIN_RESET);
+}
 // ===== 2 MẮT TRƯỚC -> KHOẢNG CÁCH MŨI XE - TƯỜNG (03/12/2026) =====
 // Bỏ bảng quy đổi IRFL -> IRFR riêng; mỗi mắt trước dùng bảng trực tiếp IR -> mm (1.0 .. 14.0 cm bước 0.5 cm, 27 điểm).
 // IR tăng dần, mm giảm dần; cùng chỉ số i: ir_front_fl[i] / ir_front_fr[i] đo ở khoảng cách ir_front_mm[i] (mm).
@@ -65,9 +68,9 @@ static const uint16_t ir_side_l[]    = {  530,  576,  625,  675,  747,  810,  88
 static const uint16_t ir_side_l_mm[] = {  100,   95,   90,   85,   80,   75,   70,   65,   60,   55,
                                            50,   45,   40,   35,   30,   25,   20,   15,   10 };
 // MẮT PHẢI (IRR, cập nhật 03/12/2026 theo ảnh đo mới): 1.0 .. 12.0 cm bước 0.5 cm, 23 điểm (1 cm: 3742; giữa ô 44 mm ~1910)
-static const uint16_t ir_side_r[]    = {  730,  770,  800,  840,  880,  940,
-                                         1000, 1060, 1130, 1200, 1300, 1380, 1480, 1600, 1743, 1880,
-                                         2030, 2222, 2420, 2666, 2970, 3333, 3742 };
+static const uint16_t ir_side_r[]    = {  170,200,  250,  300,  330,  350,  400,
+                                         450, 465, 520, 640, 750, 870, 1000, 1271, 1460, 1580,
+                                         1960, 2150, 2666, 2970, 3333, 3742 };
 static const uint16_t ir_side_r_mm[] = {  120,  115,  110,  105,  100,   95,
                                            90,   85,   80,   75,   70,   65,   60,   55,   50,   45,
                                            40,   35,   30,   25,   20,   15,   10 };
@@ -123,6 +126,9 @@ float IR_FL_Filt(void) { return IR_FL_ToRef((uint16_t)ir_filt[0]); }
 float IR_FR_Filt(void) { return ir_filt[3]; }
 float IR_L_Filt(void)  { return IR_L_ToRef((uint16_t)ir_filt[1]); }
 float IR_R_Filt(void)  { return ir_filt[2]; }
+// Trung vị 3 mẫu gần nhất (IR_Tick đã ghi mẫu của chu kỳ này), không qua IIR. Kênh 1 = IRL, 2 = IRR
+uint16_t IR_L_MedRaw(void) { return Median3(ir_hist[1][0], ir_hist[1][1], ir_hist[1][2]); }
+uint16_t IR_R_MedRaw(void) { return Median3(ir_hist[2][0], ir_hist[2][1], ir_hist[2][2]); }
 
 // ===== ĐỔI ADC MẮT BÊN -> KHOẢNG CÁCH MÉP THÂN - TƯỜNG (mm) =====
 // Nội suy ngược trong bảng đo (IR tăng dần). Gần hơn điểm gần nhất (10 mm): trả IR_SIDE_NEAR_MM. Xa hơn điểm xa nhất
@@ -162,6 +168,8 @@ float IR_L_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_l, ir_side_l_mm, IR_
 float IR_R_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, raw); }
 float IR_L_MM(void) { return IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, (uint16_t)ir_filt[1]); }
 float IR_R_MM(void) { return IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, (uint16_t)ir_filt[2]); }
+float IR_L_MedMM(void) { return IR_L_RawToMM(IR_L_MedRaw()); }
+float IR_R_MedMM(void) { return IR_R_RawToMM(IR_R_MedRaw()); }
 // Mắt trước -> mm mũi xe - tường (bảng ir_front_fl / ir_front_fr / ir_front_mm đầu file, 03/12/2026). Nội suy tuyến tính
 static float IR_FrontMM(const uint16_t *ir, const uint16_t *mm, uint32_t n, float v)
 {
@@ -207,7 +215,7 @@ void print_LED(){
 	      // Sử dụng hàm CDC_Print của bạn để tránh mất gói tin khi USB Busy
 	      // FLq: IRFL đã quy đổi về thang IRFR (cùng khoảng cách thì FLq ~ IRFR), "BH" = IRFL bão hòa
 	      // Lq : IRL đã quy đổi về thang IRR (cùng khoảng cách thì Lq ~ IRR)
-	      // r  : lệch 2 mắt trước (FL - FR) / (FL + FR) đã lọc - đặt xe vuông góc THẬT với tường ở ~WALL_TARGET_IR,
+	      // r  : lệch 2 mắt trước (FL - FR) / (FL + FR) đã lọc - đặt xe vuông góc THẬT với tường ở ~WALL_TARGET_MM,
 	      //      giá trị này chính là WALL_R_OFFSET (pid.h)
 	      // dL / dR: khoảng cách mép thân trái / phải - tường (mm, theo bảng mắt bên; > 100 = ngoài bảng, xa)
 	      // dF: khoảng cách MŨI XE - tường trước (mm, mắt gần tường hơn theo bảng IRFL / IRFR; > 140 = ngoài bảng, xa)

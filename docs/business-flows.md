@@ -42,8 +42,8 @@ Giải thích các nhánh:
   luôn bị ghi 0. Trong cấu hình HSM, bất kỳ lỗi cứng nào (`FAULT_HARD_MASK`) ở `ST_BOOT_FLASH_LOAD` đều chuyển qua
   `ST_ERR_LOG_SAVE` (`ERR_HW`, 3 bíp lỗi) rồi mới về `ST_IDLE_READY` (ở đó mọi lần chọn chế độ sau đều bị từ chối nếu lỗi
   phần cứng chưa hết).
-- Lưu ý cấu hình test: khi đặt `APP_MAZE = 0` trong `app_config.h`, `main.c` gọi thẳng `MPU6500_Setup()` trước `while(1)`
-  và ngắt TIM9 chạy `Motor_Speed_Tick()` + `Motor_Char_Tick()` + `MPU6500_Tick()`.
+- Lưu ý cấu hình test: khi đặt `APP_MAZE = 0` (`APP_TESTS = 1`) trong `app_config.h`, `main.c` gọi thẳng `MPU6500_Setup()` trước `while(1)`
+  và ngắt TIM9 chạy `Motor_Speed_Tick()` + `Motor_Char_Tick()` (nếu `APP_TEST_MOTOR_CHAR = 1`) + `MPU6500_Tick()`. Chi tiết: [hw-tests-guide.md](hw-tests-guide.md).
 
 ## 2. Máy trạng thái Single-Arbiter HSM (`robot_hsm.c`, từ 30/11/2026)
 
@@ -125,16 +125,16 @@ Quy trình tầng Vỏ cha (kiểm tra trước khi vào switch lá ở `Robot_D
 | Nhóm / Trạng thái chính | Việc làm ở luồng chính & ngắt | Chuyển sang |
 | :--- | :--- | :--- |
 | `SUPER_BOOT` (`ST_BOOT_*`) | Kiểm tra phần cứng, gọi `MPU6500_Setup()`, in boot info (`MM_PrintBootInfo`), khóa động cơ tuyệt đối | `ST_IDLE_READY` / `ST_ERR_LOG_SAVE` |
-| `ST_IDLE_READY` | Phanh giữ (`Motion_BrakeHold`), nhận lệnh `M` qua `UART_TryRead` → `Maze_SendMap()`. Có `EVT_UI_IR_PRESSED` → | `ST_UI_BEEP_COUNT` (`ui_count=1`) |
+| `ST_IDLE_READY` | Phanh giữ (`Motion_BrakeHold`), nhận lệnh qua `UART_TryRead`: `'L'` bật/tắt `FEAT_MAZE_LOG` (in `MAZE_LOG=ON/OFF`), ký tự khác (`'M'`) → `Maze_SendMap()`. Có `EVT_UI_IR_PRESSED` → | `ST_UI_BEEP_COUNT` (`ui_count=1`) |
 | `ST_UI_BEEP_COUNT` / `WAIT_WINDOW` | Kêu đủ `ui_count` tiếng (`MM_Beep_Press`); che thêm lại quay về `BEEP_COUNT`; hết 3 s không che (`HSM_UI_WINDOW_TICKS`) → | `ST_UI_VALIDATE` |
 | `ST_UI_VALIDATE` | `MM_Mode_Validate(ui_count)` kiểm tra phần cứng + Flash; hợp lệ thì đặt `run_mode`, MODE 3 kêu dài `MM_Beep_Confirm()`, chờ còi im → | `ST_PREP_WAIT_SAFE` / `ST_ERR_LOG_SAVE` |
 | `ST_PREP_WAIT_SAFE` / `ZERO_GYRO` | Chờ bỏ tay (`MM_HandOnLeftEye() == 0`), hết `FAULT_LIFTED | FAULT_IMU_UNCALIB`, xe đứng yên liên tục 500 ms (`HSM_PREP_SAFE_TICKS`), báo `"CHO CHAY"` mỗi 3 s (`START_WAIT_REPORT_MS`); đạt → `Gyro_Zero_ISR_Begin` → xong thì `Motion_SetOriginISR()` | `ST_RUN_DECIDE` (`MRES_NONE`) |
 | `ST_RUN_DECIDE` | Lượt mới: gọi `MM_Mode_Start(run_mode)`; sau tạm dừng: `Maze_OnResume()`; sau đó `Maze_OnEnterDecide(last_motion_result)` tính flood fill & gửi `CMD_REQ_*` | Các nhóm chuyển động / `CHECKPOINT` / `GOAL_BEEP` / `FINISH` |
 | `ST_STRAIGHT_*` / `ST_CURVE_*` | Ngắt chạy `Motion_PID_Step_2ms` (kèm `Wall_FrameSlew`, `PostEdge_Update` có pha tâm ô, `Wall_CenterOffset` có vùng chết; riêng đoạn chéo `is_diag=1` dùng `straight_diag_lat_mm` + `Diag_PillarAvoid` + `DiagPost_Update`). Khi `rq_active=1` (MODE 2 `run_queue[]`), `Arbiter_DispatchQueueSeg()` tự chuyển `ST_STRAIGHT_CRUISE ↔ ST_CURVE_ARC` ngay trong ngắt TIM9 (0 ms trễ); khi `rq_active=0`, luồng chính gọi `Maze_SenseWalls_OnStraight()` | `ST_CURVE_*` / `ST_STRAIGHT_BRAKE` / `ST_RUN_DECIDE` |
 | `ST_PIVOT_*` / `ST_ALIGN_*` | Quay tại chỗ 90°/180°, căn tường trước (`Motion_LoadAlignFront`), hoặc áp lưng tường sau (`BACK_PUSH` → `BACK_ZERO` → `BACK_FWD`), timeout nhóm `ALIGN` = 6 s | `ST_RUN_DECIDE` |
-| `ST_RUN_CHECKPOINT` / `GOAL_BEEP` / `FINISH` | `CHECKPOINT` lưu Flash `FLASH_SAVE_GOAL`; `GOAL_BEEP` kêu `MM_Beep_Goal()` rồi `Maze_StartReturn()`; `FINISH` lưu `EXPLORED` (MODE 1/3), gửi map → | `ST_RUN_DECIDE` / `ST_IDLE_READY` |
-| `ST_PAUSE_*` | `Maze_OnPauseRecordPose`, in tọa độ + số liệu va chạm, lưu Flash `FLASH_SAVE_LIFTED`, chờ đặt phẳng & đứng yên 3 s (`MM_Still_Holding_ISR`), `Motion_SetOriginISR()` | `ST_RUN_DECIDE` |
-| `ST_ERR_*` | In `"LOI: ..."`, gọi `Trace_Dump()` in 64 bản ghi `#TRACE_BEGIN..END` (mọi lỗi trừ `ERR_UI_INVALID`, 01/12/2026), lưu Flash `ERROR` & gửi map nếu đang chạy lượt, kêu 3 bíp lỗi `MM_Beep_Error()` | `ST_IDLE_READY` |
+| `ST_RUN_CHECKPOINT` / `GOAL_BEEP` / `FINISH` | `CHECKPOINT` lưu Flash `FLASH_SAVE_GOAL`; `GOAL_BEEP` kêu `MM_Beep_Goal()` rồi `Maze_StartReturn()`; `FINISH` lưu `EXPLORED` (MODE 1/3), tự gửi map khi `FEAT_MAZE_LOG` bật → | `ST_RUN_DECIDE` / `ST_IDLE_READY` |
+| `ST_PAUSE_*` | `Maze_OnPauseRecordPose`, in tọa độ + số liệu va chạm, lưu Flash `FLASH_SAVE_LIFTED` (bỏ qua ở MODE 2), chờ đặt phẳng & đứng yên 3 s (`MM_Still_Holding_ISR`), `Motion_SetOriginISR()` | `ST_RUN_DECIDE` |
+| `ST_ERR_*` | In `"LOI: ..."`, gọi `Trace_Dump()` in 64 bản ghi `#TRACE_BEGIN..END` (chỉ khi `APP_MAZE_LOG = 1` & `FEAT_MAZE_LOG` bật, mọi lỗi trừ `ERR_UI_INVALID`), lưu Flash `ERROR` (bỏ qua ở MODE 2) & tự gửi map nếu `FEAT_MAZE_LOG` bật, kêu 3 bíp lỗi `MM_Beep_Error()` | `ST_IDLE_READY` |
 
 Thời gian trong ngắt dùng `g_robot.tick_2ms` (1 tick = 2 ms, không gọi `HAL_GetTick` trong ISR); luồng chính dùng `HAL_GetTick()` so
 hiệu không dấu 32 bit; không có `HAL_Delay` trong HSM hay Mode Manager.

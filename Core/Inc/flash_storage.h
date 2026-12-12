@@ -32,11 +32,15 @@
 #endif
 #define FLASH_MAP_BYTES           (128UL * 1024UL)
 #define FLASH_MAP_MAGIC           0xA5A5B6B6UL  /* Có bản đồ hợp lệ (Flash trống đọc ra 0xFFFFFFFF) */
-#define FLASH_MAP_VERSION         2U            /* Đổi cấu trúc FlashMapData thì tăng. 2 (01/12/2026): thêm mốc LED giữa ô.
-                                                   Bản ghi v1 (280 byte) vẫn ĐỌC được (Flash_LoadMap, không có mốc LED); lần
-                                                   GHI đầu tiên lên sector còn dữ liệu v1 thì xóa sector rồi ghi v2 (bản đồ
-                                                   hiện tại nằm trong bản ghi mới, chỉ mất lịch sử v1) */
+#define FLASH_MAP_VERSION         4U            /* Đổi cấu trúc FlashMapData thì tăng. 2 (01/12/2026): thêm mốc LED giữa ô.
+                                                   4 (12/12/2026): thêm mốc không tường mắt bên + mốc 2 mắt trước ở tâm ô
+                                                   (pid.h FCAL_*). Bỏ qua số 3: 1 bản v3 296 byte cũ (mốc mắt trước, đã
+                                                   mất, khác bố cục) có thể còn trong Flash -> không đọc nhầm.
+                                                   Bản ghi v2 (288 byte) / v1 (280 byte) vẫn ĐỌC được (Flash_LoadMap, thiếu
+                                                   phần mới); lần GHI đầu tiên lên sector còn dữ liệu cũ thì xóa sector rồi
+                                                   ghi bản mới (bản đồ hiện tại nằm trong bản ghi mới, chỉ mất lịch sử cũ) */
 #define FLASH_MAP_V1_BYTES        280U          /* Kích thước bản ghi v1 (đến hết 'reserved' + checksum) */
+#define FLASH_MAP_V2_BYTES        288U          /* Kích thước bản ghi v2 (đến hết led_raw_r + checksum) */
 #ifndef FLASH_ERASE_EVERY_SAVE
 #define FLASH_ERASE_EVERY_SAVE    0             /* 1: xóa sector trước mỗi lần ghi (chậm, mòn Flash nhanh hơn) */
 #endif
@@ -52,6 +56,9 @@
 #define FLASH_MAP_HAS_PATH        0x01U         /* Đã có đường xuất phát -> đích chỉ qua cạnh đã biết (chạy MODE 2 được) */
 #define FLASH_MAP_EXPLORED        0x02U         /* Đường đó đã chắc chắn ngắn nhất (dò xong) */
 #define FLASH_MAP_LEDCAL          0x04U         /* led_ctr_* hợp lệ: mốc LED giữa ô đo lúc bắt đầu MODE 3 (01/12/2026) */
+#define FLASH_MAP_OPEN_L          0x08U         /* v4: led_open_l hợp lệ (không còn dùng từ 12/12/2026) */
+#define FLASH_MAP_OPEN_R          0x10U         /* v4: led_open_r hợp lệ */
+#define FLASH_MAP_FRONTCAL        0x20U         /* v4: front_ctr_fl / front_ctr_fr hợp lệ (2 mắt trước ở tâm ô nhìn vách) */
 
 /* Bản ghi lưu trong Flash. Kích thước bội số 4 (ghi theo word 32 bit) */
 typedef struct
@@ -75,6 +82,12 @@ typedef struct
     int16_t  led_ctr_r_x10;                     /* Mép thân phải - vách (mm x 10) */
     uint16_t led_raw_l;                         /* IR trái / phải thô trung bình lúc đo (để đối chiếu print_LED) */
     uint16_t led_raw_r;
+    /* v4 (12/12/2026): đo lúc bắt đầu MODE 3 bằng cách quay tại chỗ ở ô xuất phát. Cùng ngày BỎ quay đo -> firmware
+     * hiện luôn ghi 0 (không cờ OPEN_* / FRONTCAL) và không đọc; giữ chỗ để bố cục v4 không đổi */
+    uint16_t led_open_l;                        /* IR trái thô TB khi bên trái KHÔNG có vách (FLASH_MAP_OPEN_L) */
+    uint16_t led_open_r;                        /* IR phải thô TB khi bên phải không có vách (FLASH_MAP_OPEN_R) */
+    uint16_t front_ctr_fl;                      /* Mắt trước trái (thang IRFR, IR_FL_Filt) ở tâm ô nhìn vách (FLASH_MAP_FRONTCAL) */
+    uint16_t front_ctr_fr;                      /* Mắt trước phải (IR_FR_Filt) ở tâm ô nhìn vách */
     uint32_t checksum;                          /* CRC32 của mọi byte phía trước (phát hiện ghi dở / hỏng) */
 } FlashMapData;
 

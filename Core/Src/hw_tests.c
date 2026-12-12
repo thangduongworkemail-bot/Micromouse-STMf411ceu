@@ -14,6 +14,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "main.h"            // UART_Print, UART_WaitStart, thanh ghi TIM4 / ADC1 / GPIOA / DWT
+#include "adc.h"             // adc_value[], ADC_IR_CHANNELS
 
 /* ===== VÙNG ĐỆM CHUNG ===== */
 #if HWT_HAS_BUF
@@ -296,5 +298,279 @@ void MPU6500_Test(uint16_t temp_seconds)
     HwTest_BufRelease(HWT_OWNER_MPU_TEST);   // Không có hàm in lại: trả vùng đệm
 }
 #endif /* APP_TEST_GYRO_CAL */
+
+/* ===== ĐO THỜI GIAN ỔN ĐỊNH MẮT THU IR SAU KHI BẬT / TẮT LED PHÁT (IR_Settle_Test, 12/12/2026) =====
+   Mục đích: biết phải chờ bao lâu sau khi bật (tắt) LED thì giá trị ADC của mắt thu mới đứng yên, để làm cách đo
+   "LED bật - LED tắt" (trừ ánh sáng nền / nắng) mà không lấy mẫu lúc mắt thu còn đang lên / xuống.
+   Cách đo (không cần dao động ký): ADC1 được TIM4 kích mỗi 200us ở đúng lúc TIM4->CNT = CCR4 (sự kiện CC4). TIM4 và lõi
+   cùng đếm 60 MHz nên từ TIM4->CNT tính được chính xác chu kỳ DWT của lần kích tới. Mỗi mẫu:
+     1. Đặt LED ở trạng thái đầu (tắt khi quét BẬT, bật khi quét TẮT), giữ IRS_HOLD_US để mắt thu về hẳn trạng thái đó.
+     2. Tắt ngắt, tính lần kích ADC tới, chờ tới (lần kích - d us) thì đổi LED, chờ tới (lần kích + IRS_READ_AFTER_US)
+        thì đọc adc_value[0..3] (DMA đã chép xong cả 4 kênh), bật ngắt lại. Tắt ngắt <= d + 240 us.
+   Kênh k (0 FL, 1 L, 2 R, 3 FR) bắt đầu lấy mẫu chậm hơn kênh 0 k x 5.2us ((144 + 12) chu kỳ / 30 MHz), cửa sổ lấy mẫu
+   4.8us -> độ trễ thật của kênh k = d + k x 5.2us. Báo cáo in cả 2.
+   Đổi cả 3 chân PA8 / PA9 / PA10 cùng lúc (như ADC_IR_EmittersOn), không đụng động cơ. Xong trả LED về trạng thái cũ.
+   Nên chạy ở bản test (APP_MAZE 0, APP_TESTS 1): ở bản HSM ngắt TIM9 vẫn đọc IR (giao diện che mắt chọn mode) trong
+   lúc LED nhấp nháy.
+   Sửa 12/12/2026 sau lần đo đầu trên xe (tường gần, trong nhà, DARK ~2):
+   - Mắt bên chậm (R: t50 ~160us, còn sót 17% sau 300us) -> mặc định quét tới 1000us, bước 10us.
+   - Giá trị chuẩn lấy KIỂU XUNG (LED tắt 3ms -> bật 3ms -> lấy mẫu, và ngược lại) thay cho LED sáng liên tục: sáng liên
+     tục thấp hơn 2-3% (LED nóng), đường quét BẬT leo vượt qua mức đó -> lần trước báo sai "L ổn định 270us". Vẫn in mức
+     sáng liên tục (#LIT) + độ sụt (#HEAT) để biết LED nóng làm số đọc trôi bao nhiêu.
+   - Mắt trước bão hòa ở trần mạch ~3867 (không phải 4095) -> ngưỡng cảnh báo bão hòa 3800; kênh bão hòa không tính vào
+     gợi ý thời gian (thời gian đo được ngắn hơn thật). */
+#define IRS_D_MAX_DEF       1000U     // us, quét độ trễ 0 .. 1000us (mặc định khi tham số = 0)
+#define IRS_D_MAX_LIMIT     1000U     // us, trần: tắt ngắt <= ~1.25ms < chu kỳ TIM9 2ms (không mất nhịp nào)
+#define IRS_STEP_DEF        10U       // us, bước quét mặc định
+#define IRS_REPS_DEF        32U       // Số lần lặp lấy trung bình mỗi điểm (mặc định)
+#define IRS_REPS_MAX        255U
+#define IRS_HOLD_US         3000U     // Giữ trạng thái đầu trước mỗi mẫu (ngắt vẫn bật trong lúc giữ)
+#define IRS_READ_AFTER_US   30U       // Đọc sau lần kích: 4 kênh x 5.2us = 21us đã xong
+#define IRS_LEAD_MIN_US     10U       // Từ lúc tính xong tới lúc đổi LED tối thiểu (đủ cho vài lệnh)
+#define IRS_CH_OFFSET_US    5.2f      // Kênh k lấy mẫu chậm hơn kênh 0 k x 5.2us
+#define IRS_TOL_FRAC        0.02f     // "Đã ổn định" = cách giá trị cuối <= 2% biên độ (và >= 3 sai số trung bình, >= 2)
+#define IRS_MIN_SPAN        40.0f     // Biên độ bật - tắt nhỏ hơn: không đủ tín hiệu để đo kênh đó
+#define IRS_SAT_LEVEL       3800.0f   // Giá trị bật >= mức này: mắt thu bão hòa (trần mạch đo 12/12: ~3867), thời gian đo được ngắn hơn thật
+#define IRS_EMIT_PINS       (GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10)
+
+static char     irs_msg[200];        // Bộ đệm in UART của bài này
+static uint32_t irs_cyc_us;          // Chu kỳ DWT / us (= HCLK / 1e6)
+static uint32_t irs_period;          // TIM4 ARR + 1 (nhịp TIM4 = chu kỳ DWT)
+static uint32_t irs_cc;              // TIM4 CCR4: lúc kích ADC
+
+// Kết quả 1 điểm đo cho 4 kênh
+typedef struct {
+    float mean[ADC_IR_CHANNELS];
+    float sd[ADC_IR_CHANNELS];
+} IrsPoint;
+// Theo dõi 1 lần quét (BẬT hoặc TẮT) để tính thời gian ổn định không cần lưu cả đường cong
+typedef struct {
+    float    tol[ADC_IR_CHANNELS];     // Sai lệch cho phép quanh giá trị cuối
+    float    half[ADC_IR_CHANNELS];    // Mức 50% giữa giá trị đầu và cuối
+    int32_t  last_bad[ADC_IR_CHANNELS];// d (us) cuối cùng còn lệch > tol; -1 = chưa có
+    int32_t  t50[ADC_IR_CHANNELS];     // d (us) đầu tiên qua mức 50%; -1 = chưa qua
+} IrsTrack;
+
+static void Irs_WaitUntil(uint32_t t)
+{
+    while ((int32_t)(DWT->CYCCNT - t) < 0) { }
+}
+// 1 mẫu: LED ở 'before' (giữ IRS_HOLD_US), đổi sang 'after' d_us trước lần kích ADC, đọc 4 kênh sau lần kích đó.
+// before == after: mẫu ở trạng thái đứng yên (đo giá trị cuối + nhiễu)
+static void Irs_Sample(uint8_t before, uint8_t after, uint32_t d_us, uint16_t out[ADC_IR_CHANNELS])
+{
+    GPIOA->BSRR = (before != 0U) ? IRS_EMIT_PINS : ((uint32_t)IRS_EMIT_PINS << 16);
+    Irs_WaitUntil(DWT->CYCCNT + IRS_HOLD_US * irs_cyc_us);
+    __disable_irq();
+    uint32_t cnt = TIM4->CNT;
+    uint32_t t0  = DWT->CYCCNT;
+    uint32_t d_cyc = d_us * irs_cyc_us;
+    uint32_t n = (irs_cc + irs_period - cnt) % irs_period;            // Số nhịp tới lần kích kế tiếp
+    while (n < d_cyc + IRS_LEAD_MIN_US * irs_cyc_us) n += irs_period;  // Lần kích đủ xa để kịp đổi LED trước d_us
+    uint32_t t_trig = t0 + n;
+    Irs_WaitUntil(t_trig - d_cyc);
+    GPIOA->BSRR = (after != 0U) ? IRS_EMIT_PINS : ((uint32_t)IRS_EMIT_PINS << 16);
+    Irs_WaitUntil(t_trig + IRS_READ_AFTER_US * irs_cyc_us);
+    for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) out[k] = adc_value[k];
+    __enable_irq();
+}
+// reps mẫu cùng điều kiện -> trung bình + độ lệch chuẩn từng kênh.
+// ref = 1: mẫu chuẩn kiểu xung: LED 'before' IRS_HOLD_US rồi 'after' IRS_HOLD_US (ngắt bật trong lúc giữ), lấy mẫu ở lần
+// kích kế tiếp (d_us bỏ qua). Khác Irs_Point(x, x, ..., 0): LED giữ nguyên suốt reps lần (sáng liên tục -> LED nóng hơn)
+static void Irs_Point(uint8_t before, uint8_t after, uint32_t d_us, uint16_t reps, uint8_t ref, IrsPoint *p)
+{
+    uint32_t sum[ADC_IR_CHANNELS] = { 0 };
+    uint64_t sq[ADC_IR_CHANNELS]  = { 0 };
+    uint16_t v[ADC_IR_CHANNELS];
+    for (uint16_t r = 0; r < reps; r++) {
+        if (ref != 0U) {
+            GPIOA->BSRR = (before != 0U) ? IRS_EMIT_PINS : ((uint32_t)IRS_EMIT_PINS << 16);
+            Irs_WaitUntil(DWT->CYCCNT + IRS_HOLD_US * irs_cyc_us);
+            Irs_Sample(after, after, 0U, v);                // Giữ 'after' IRS_HOLD_US rồi lấy mẫu, không đổi LED
+        } else {
+            Irs_Sample(before, after, d_us, v);
+        }
+        for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) {
+            sum[k] += v[k];
+            sq[k]  += (uint64_t)v[k] * v[k];
+        }
+    }
+    for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) {
+        float m   = (float)sum[k] / (float)reps;
+        float var = (float)((double)sq[k] / (double)reps - (double)m * (double)m);
+        p->mean[k] = m;
+        p->sd[k]   = (var > 0.0f) ? sqrtf(var) : 0.0f;
+    }
+}
+// Chuẩn bị theo dõi 1 lần quét từ giá trị đầu v0 tới giá trị cuối v1 (độ lệch chuẩn ở trạng thái cuối sd1)
+static void Irs_TrackInit(IrsTrack *t, const IrsPoint *v0, const IrsPoint *v1, uint16_t reps)
+{
+    for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) {
+        float span = fabsf(v1->mean[k] - v0->mean[k]);
+        float tol  = IRS_TOL_FRAC * span;
+        float sem3 = 3.0f * v1->sd[k] / sqrtf((float)reps);
+        if (tol < sem3) tol = sem3;
+        if (tol < 2.0f) tol = 2.0f;
+        t->tol[k]      = tol;
+        t->half[k]     = 0.5f * (v0->mean[k] + v1->mean[k]);
+        t->last_bad[k] = -1;
+        t->t50[k]      = -1;
+    }
+}
+static void Irs_TrackPoint(IrsTrack *t, const IrsPoint *v0, const IrsPoint *v1, const IrsPoint *p, uint32_t d_us)
+{
+    for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) {
+        if (fabsf(p->mean[k] - v1->mean[k]) > t->tol[k]) t->last_bad[k] = (int32_t)d_us;
+        if (t->t50[k] < 0) {
+            uint8_t rising = (v1->mean[k] >= v0->mean[k]) ? 1U : 0U;
+            if ((rising != 0U) ? (p->mean[k] >= t->half[k]) : (p->mean[k] <= t->half[k])) t->t50[k] = (int32_t)d_us;
+        }
+    }
+}
+// In thời gian ổn định 1 kênh vào s; trả thời gian thật (đã cộng độ lệch kênh), < 0 = không xác định được
+static float Irs_FmtSettle(char *s, size_t n, const IrsTrack *t, uint32_t k, uint32_t step, uint32_t d_max)
+{
+    float off = (float)k * IRS_CH_OFFSET_US;
+    if (t->last_bad[k] < 0) {
+        snprintf(s, n, "<=%.1f", off);
+        return off;
+    }
+    if ((uint32_t)t->last_bad[k] + step > d_max) {
+        snprintf(s, n, ">%.1f", (float)d_max + off);
+        return -1.0f;
+    }
+    float v = (float)((uint32_t)t->last_bad[k] + step) + off;
+    snprintf(s, n, "%.1f", v);
+    return v;
+}
+
+void IR_Settle_Test(uint16_t d_max_us, uint16_t step_us, uint16_t reps)
+{
+    static const char *const ch_name[ADC_IR_CHANNELS] = { "FL", "L", "R", "FR" };
+    uint32_t d_max = (d_max_us == 0U) ? IRS_D_MAX_DEF : d_max_us;
+    uint32_t step  = (step_us == 0U) ? IRS_STEP_DEF : step_us;
+    if (d_max > IRS_D_MAX_LIMIT) d_max = IRS_D_MAX_LIMIT;
+    if (reps == 0U) reps = IRS_REPS_DEF;
+    if (reps > IRS_REPS_MAX) reps = IRS_REPS_MAX;
+
+    UART_WaitStart("IR_Settle_Test: dat xe (vat can truoc cac mat), gui 1 ky tu de bat dau\r\n");
+
+    // Kiểm điều kiện: TIM4 đang chạy, ADC đang bật, nhịp TIM4 = nhịp lõi (để quy đổi CNT -> chu kỳ DWT)
+    uint32_t hclk  = HAL_RCC_GetHCLKFreq();
+    uint32_t tclk  = HAL_RCC_GetPCLK1Freq();
+    if ((RCC->CFGR & RCC_CFGR_PPRE1_2) != 0U) tclk *= 2U;          // APB1 chia > 1: đồng hồ timer = 2 x PCLK1
+    tclk /= (TIM4->PSC + 1U);
+    if (((TIM4->CR1 & TIM_CR1_CEN) == 0U) || ((ADC1->CR2 & ADC_CR2_ADON) == 0U) || (tclk != hclk)) {
+        snprintf(irs_msg, sizeof(irs_msg), "LOI: TIM4 %s, ADC %s, nhip TIM4 %lu Hz / loi %lu Hz (phai bang nhau). Bo qua\r\n",
+                 ((TIM4->CR1 & TIM_CR1_CEN) != 0U) ? "chay" : "DUNG", ((ADC1->CR2 & ADC_CR2_ADON) != 0U) ? "bat" : "TAT",
+                 (unsigned long)tclk, (unsigned long)hclk);
+        UART_Print(irs_msg);
+        return;
+    }
+    irs_cyc_us = hclk / 1000000U;
+    irs_period = TIM4->ARR + 1U;
+    irs_cc     = TIM4->CCR4;
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;                 // Bật bộ đếm chu kỳ DWT
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    uint32_t led_was = GPIOA->ODR & IRS_EMIT_PINS;                  // Trả lại trạng thái LED lúc xong
+    ADC1->SR &= ~ADC_SR_OVR;
+
+    uint32_t npts = d_max / step + 1U;
+    snprintf(irs_msg, sizeof(irs_msg), "#IRS_BEGIN d 0..%lu us buoc %lu, %u lan/diem, giu %u us. ADC kich moi %lu us. ~%lu s\r\n",
+             (unsigned long)d_max, (unsigned long)step, reps, IRS_HOLD_US, (unsigned long)(irs_period / irs_cyc_us),
+             (unsigned long)(((2U * npts + 2U) * reps * (IRS_HOLD_US + d_max / 2U + 150U)
+                              + 2U * reps * (2U * IRS_HOLD_US + 150U)) / 1000000U + 2U * npts * 26U / 1000U + 1U));
+    UART_Print(irs_msg);
+
+    // Giá trị đứng yên: LED tắt liên tục (nền / nắng), sáng liên tục, và chuẩn kiểu xung (dùng làm đích của 2 lần quét)
+    IrsPoint v_off, v_on, ref_on, ref_off, p;
+    Irs_Point(0U, 0U, 0U, reps, 0U, &v_off);
+    Irs_Point(1U, 1U, 0U, reps, 0U, &v_on);
+    Irs_Point(0U, 1U, 0U, reps, 1U, &ref_on);    // Tắt 3ms -> bật 3ms
+    Irs_Point(1U, 0U, 0U, reps, 1U, &ref_off);   // Bật 3ms -> tắt 3ms
+    snprintf(irs_msg, sizeof(irs_msg), "#DARK,%.1f,%.1f,%.1f,%.1f,sd,%.1f,%.1f,%.1f,%.1f\r\n",
+             v_off.mean[0], v_off.mean[1], v_off.mean[2], v_off.mean[3], v_off.sd[0], v_off.sd[1], v_off.sd[2], v_off.sd[3]);
+    UART_Print(irs_msg);
+    snprintf(irs_msg, sizeof(irs_msg), "#LIT,%.1f,%.1f,%.1f,%.1f,sd,%.1f,%.1f,%.1f,%.1f\r\n",
+             v_on.mean[0], v_on.mean[1], v_on.mean[2], v_on.mean[3], v_on.sd[0], v_on.sd[1], v_on.sd[2], v_on.sd[3]);
+    UART_Print(irs_msg);
+    snprintf(irs_msg, sizeof(irs_msg), "#PULSE_ON,%.1f,%.1f,%.1f,%.1f,sd,%.1f,%.1f,%.1f,%.1f\r\n", ref_on.mean[0],
+             ref_on.mean[1], ref_on.mean[2], ref_on.mean[3], ref_on.sd[0], ref_on.sd[1], ref_on.sd[2], ref_on.sd[3]);
+    UART_Print(irs_msg);
+    snprintf(irs_msg, sizeof(irs_msg), "#PULSE_OFF,%.1f,%.1f,%.1f,%.1f,sd,%.1f,%.1f,%.1f,%.1f\r\n", ref_off.mean[0],
+             ref_off.mean[1], ref_off.mean[2], ref_off.mean[3], ref_off.sd[0], ref_off.sd[1], ref_off.sd[2], ref_off.sd[3]);
+    UART_Print(irs_msg);
+    // Độ sụt khi LED sáng liên tục so với sáng 3ms (% biên độ xung): dương = LED nóng làm yếu đi
+    float heat[ADC_IR_CHANNELS];
+    for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) {
+        float span_p = ref_on.mean[k] - v_off.mean[k];
+        heat[k] = (span_p > 1.0f) ? 100.0f * (ref_on.mean[k] - v_on.mean[k]) / span_p : 0.0f;
+    }
+    snprintf(irs_msg, sizeof(irs_msg), "#HEAT_PCT,%.1f,%.1f,%.1f,%.1f\r\n", heat[0], heat[1], heat[2], heat[3]);
+    UART_Print(irs_msg);
+
+    // Quét BẬT (tắt -> bật) rồi quét TẮT (bật -> tắt). Mỗi dòng: loại, d (us), trung bình FL, L, R, FR
+    IrsTrack tr_on, tr_off;
+    Irs_TrackInit(&tr_on, &ref_off, &ref_on, reps);
+    Irs_TrackInit(&tr_off, &ref_on, &ref_off, reps);
+    UART_Print("#COLS,loai,d_us,FL,L,R,FR\r\n");
+    for (uint32_t sweep = 0; sweep < 2U; sweep++) {
+        uint8_t  after = (sweep == 0U) ? 1U : 0U;
+        IrsTrack *tr   = (sweep == 0U) ? &tr_on : &tr_off;
+        const IrsPoint *v0 = (sweep == 0U) ? &ref_off : &ref_on;
+        const IrsPoint *v1 = (sweep == 0U) ? &ref_on : &ref_off;
+        for (uint32_t d = 0; d <= d_max; d += step) {
+            Irs_Point((uint8_t)(1U - after), after, d, reps, 0U, &p);
+            Irs_TrackPoint(tr, v0, v1, &p, d);
+            snprintf(irs_msg, sizeof(irs_msg), "%s,%lu,%.0f,%.0f,%.0f,%.0f\r\n", (sweep == 0U) ? "ON" : "OFF",
+                     (unsigned long)d, p.mean[0], p.mean[1], p.mean[2], p.mean[3]);
+            UART_Print(irs_msg);
+        }
+    }
+    GPIOA->BSRR = led_was | ((uint32_t)(IRS_EMIT_PINS & ~led_was) << 16);   // Chân đang bật lúc đầu: bật, còn lại: tắt
+
+    // Tóm tắt: thời gian ổn định thật (us, đã cộng độ lệch kênh k x 5.2us) = từ lúc đổi LED tới lúc ADC bắt đầu lấy mẫu
+    // Đích = chuẩn kiểu xung (#PULSE_OFF, #PULSE_ON). Kênh bão hòa / biên độ nhỏ không tính vào gợi ý
+    UART_Print("#SUM kenh: toi,sang,bien_do (xung) | BAT: t50 t_on(us) | TAT: t50 t_off(us) | ghi chu\r\n");
+    float worst_on = 0.0f, worst_off = 0.0f;
+    uint8_t ok_any = 0U, unk = 0U, sat_any = 0U;
+    for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) {
+        char s_on[16], s_off[16];
+        float span = ref_on.mean[k] - ref_off.mean[k];
+        float t_on  = Irs_FmtSettle(s_on, sizeof(s_on), &tr_on, k, step, d_max);
+        float t_off = Irs_FmtSettle(s_off, sizeof(s_off), &tr_off, k, step, d_max);
+        float off = (float)k * IRS_CH_OFFSET_US;
+        const char *note = "ok";
+        if (span < IRS_MIN_SPAN) {
+            note = "bien do nho: dat vat can gan mat hon (bo qua kenh)";
+        } else if ((ref_on.mean[k] >= IRS_SAT_LEVEL) || (v_on.mean[k] >= IRS_SAT_LEVEL)) {
+            note = "BAO HOA: dat vat can xa hon (thoi gian do duoc ngan hon that, bo qua kenh)";
+            sat_any = 1U;
+        } else {
+            ok_any = 1U;
+            if ((t_on < 0.0f) || (t_off < 0.0f)) unk = 1U;
+            if (t_on > worst_on) worst_on = t_on;
+            if (t_off > worst_off) worst_off = t_off;
+        }
+        snprintf(irs_msg, sizeof(irs_msg), "#SUM %s: %.0f,%.0f,%.0f | %.1f %s | %.1f %s | %s\r\n", ch_name[k],
+                 ref_off.mean[k], ref_on.mean[k], span,
+                 (tr_on.t50[k] >= 0) ? (float)tr_on.t50[k] + off : -1.0f, s_on,
+                 (tr_off.t50[k] >= 0) ? (float)tr_off.t50[k] + off : -1.0f, s_off, note);
+        UART_Print(irs_msg);
+    }
+    if (ok_any == 0U) {
+        UART_Print((sat_any != 0U)
+                   ? "#SUM moi kenh du tin hieu deu bao hoa: dat tuong xa hon (mat truoc ~8-10 cm) roi do lai\r\n"
+                   : "#SUM khong kenh nao du tin hieu: dat tuong cach mat ~3-8 cm roi do lai\r\n");
+    } else if (unk != 0U) {
+        UART_Print("#SUM co kenh chua on dinh trong khoang quet: tang d_max_us\r\n");
+    } else {
+        snprintf(irs_msg, sizeof(irs_msg), "#SUM goi y: lay mau sau khi BAT LED >= %.0f us, sau khi TAT LED >= %.0f us (+ du 20%%)\r\n",
+                 worst_on, worst_off);
+        UART_Print(irs_msg);
+    }
+    if ((ADC1->SR & ADC_SR_OVR) != 0U) UART_Print("#SUM CANH BAO: ADC tran (OVR) trong luc do, so lieu co the cu\r\n");
+    UART_Print("#IRS_END\r\n");
+}
 
 #endif /* APP_TESTS */

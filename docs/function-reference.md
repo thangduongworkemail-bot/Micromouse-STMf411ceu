@@ -6,7 +6,7 @@ ghi kèm chữ "nội bộ". Số liệu là `#define` hiện tại; quy trình 
 
 Hàm nào được gọi ở bước nào khi giải mê cung: xem [maze-run.md](maze-run.md).
 
-Mục lục: [1. main.c](#1-mainc) · [1b. robot_hsm.c](#1b-robot_hsmc) · [2. pid.c](#2-pidc) · [3. mpu6500.c](#3-mpu6500c) · [3b. collision.c](#3b-collisionc) · [4. adc.c](#4-adcc) ·
+Mục lục: [1. main.c](#1-mainc) · [1b. robot_hsm.c](#1b-robot_hsmc) · [2. pid.c](#2-pidc) · [2b. hw_tests.c / hw_tests_motion.inc](#2b-hw_testsc--hw_tests_motioninc) · [3. mpu6500.c](#3-mpu6500c) · [3b. collision.c](#3b-collisionc) · [4. adc.c](#4-adcc) ·
 [5. solving_maze.c](#5-solving_mazec) · [6. mode_manager.c](#6-mode_managerc) · [7. flash_storage.c](#7-flash_storagec) ·
 [8. maze/maze_viewer.py](#8-mazemaze_viewerpy)
 
@@ -16,8 +16,8 @@ Mục lục: [1. main.c](#1-mainc) · [1b. robot_hsm.c](#1b-robot_hsmc) · [2. p
 
 | Hàm | Ngữ cảnh | Mô tả |
 | :--- | :--- | :--- |
-| `main()` | [chính] | Khởi tạo ngoại vi CubeMX, `ADC_IR_Start()`, `Motor_Init()`, và với `APP_MAZE == 1` ([app_config.h](../Core/Inc/app_config.h)): `Robot_FSM_Init()` → `HAL_TIM_Base_Start_IT(&htim9)` → `ADC_IR_EmittersOn()` → `HAL_Delay(300)` → `while(1) { Robot_MainExecute(); }`. Khi `APP_MAZE == 0` (cấu hình hiện hành): gọi `MPU6500_Setup()` trước `while(1)` rồi chạy `Max_Accel_Brake_Test()` (đã có sẵn dòng comment cho `Maze_FullExplore_Loop_Test` / `Wall_Scan_4Cells_Test`) |
-| `HAL_TIM_PeriodElapsedCallback(htim)` | [ngắt] TIM9, 2 ms | Chỉ xử lý khi `htim->Instance == TIM9`: với `APP_MAZE == 1` và `test_override_isr == 0` gọi `Robot_ISR_2ms_Update()`; khi `APP_MAZE == 0` **hoặc** `test_override_isr != 0` (mới 03/12/2026) gọi lần lượt `Motor_Speed_Tick()`, `Motor_Char_Tick()`, `MPU6500_Tick()`. Không có vòng chờ, không in |
+| `main()` | [chính] | Khởi tạo ngoại vi CubeMX, `ADC_IR_Start()`, `Motor_Init()`, và với `APP_MAZE == 1` ([app_config.h](../Core/Inc/app_config.h)): `Robot_FSM_Init()` → `HAL_TIM_Base_Start_IT(&htim9)` → `ADC_IR_EmittersOn()` → `HAL_Delay(300)` → `while(1) { Robot_MainExecute(); }`. Khi `APP_MAZE == 0` (build test hiện hành trên nhánh `refactor/ram-and-hw-tests`): gọi `MPU6500_Setup()` → `Motor_Char_Sequence(CHAR_RUN_STAND)` rồi `while(1) { Motor_Char_Poll(); }` (các bài test khác được comment sẵn, bọc `#if APP_TEST_*`) |
+| `HAL_TIM_PeriodElapsedCallback(htim)` | [ngắt] TIM9, 2 ms | Chỉ xử lý khi `htim->Instance == TIM9`: với `APP_MAZE == 1` và `!TEST_OVR_ACTIVE()` gọi `Robot_ISR_2ms_Update()`; khi `APP_MAZE == 0` **hoặc** `TEST_OVR_ACTIVE()` (`test_override_isr != 0` khi `APP_TESTS = 1`) gọi `Motor_Speed_Tick()`, `Motor_Char_Tick()` (nếu `APP_TEST_MOTOR_CHAR = 1`), `MPU6500_Tick()`. Không có vòng chờ, không in |
 | `CDC_Print(str)` | [chính] | Gửi qua USB CDC. Thoát ngay nếu `hUsbDeviceFS.dev_state` ≠ `USBD_STATE_CONFIGURED`. Gọi `CDC_Transmit_FS` lặp khi `USBD_BUSY`; nếu đã bị đánh dấu `host_stalled` hoặc chờ > 20 ms thì bỏ dòng và đặt `host_stalled` = 1 (các dòng sau bỏ ngay cho tới khi gửi được 1 lần) |
 | `CDC_WriteWait(data, len, timeout_ms)` | [chính, chặn] | In khối lớn không mất dòng: chờ gói trước xong (`TxState` = 0), chép vào bộ đệm riêng 512 byte (vì `CDC_Transmit_FS` gửi trễ từ bộ đệm người gọi), gửi; trả 0 nếu quá `timeout_ms` (máy tính ngừng đọc). Dùng cho CSV của `motor_char.c` và `Straight_Test` / `Curve_Test` / `Back_Align_Test` / `Gyro_Wall_Test` |
 | `CDC_WaitHost()` | [chính, chặn] | Lặp: gửi `"\r\n"`, nếu máy tính đọc xong (`TxState` = 0) trong 100 ms thì trả về; không thì chờ 200 ms rồi thử lại. Chặn vô hạn tới khi mở cổng COM (dùng trong các bài test) |
@@ -33,9 +33,9 @@ Single-Arbiter HSM 3 tầng (`#if APP_MAZE`, từ 30/11/2026):
 
 | Hàm | Ngữ cảnh | Mô tả |
 | :--- | :--- | :--- |
-| `Robot_FSM_Init()` | [chính] | Khởi tạo `g_robot` về `ST_BOOT_HW_CHECK`, `feature_flags = FEAT_DEFAULT` (`0x1FBB` từ 01/12/2026: tắt `FEAT_COLLISION_DETECT` và `FEAT_FRONT_WALL_ALIGN`), xóa cờ và bộ đếm. Gọi trước `HAL_TIM_Base_Start_IT(&htim9)` |
-| `Robot_ISR_2ms_Update()` | [ngắt] TIM9, 2 ms | 4 bước tuần tự: (1) `Sensors_And_Faults_Update_ISR()` (`tick_2ms++`, `Motor_Sensors_Tick()`, đồng bộ `lift_detect_enable`/`collision_detect_enable`/`wall_avoid_enable` với `FEAT_*`, tính `fault_flags`, `MM_UI_Debounce_ISR`, `MM_Still_Holding_ISR`, `Gyro_Zero_ISR_Step`); (2) chụp `st0/evt0/cmd0/mres0`, chạy `Robot_DecideNextState()` (chỉ `HSM_Transition()` ghi `g_robot.state`; chuyển `Motion_Load*` / `Motion_ChainCurve` / `Motion_LoadChainExit`), rồi gọi `Trace_Log(st0, evt0, cmd0, mres0)` (01/12/2026); (3) `Motor_Reflex_ISR()` (`Motion_PID_Step_2ms` hoặc `Motion_BrakeHold`, tắt `FEAT_MOTOR_OUTPUT` thì `motor_output_enable = 0`); (4) `MPU6500_Tick()` |
-| `Robot_MainExecute()` | [chính] | Chạy mỗi vòng `while(1)`: gọi `MM_Buzzer_Update()`, đọc `g_robot.state` / `leaf_entered`, chạy `Main_State()` (boot hw check, `MPU6500_Setup`, boot info, UI beep & `MM_Mode_Validate`, `MM_Mode_Start`, `Maze_OnEnterDecide`, `Maze_SenseWalls_OnStraight`, `Maze_OnPauseRecordPose`, `Trace_Dump`, `MM_Save_Map` — từ 04/12/2026 bỏ qua khi `run_mode == MODE_2` ở cả `ST_PAUSE_SAVE` và `ST_ERR_LOG_SAVE`, `Maze_OnResume`, `Maze_SendMap`, báo lỗi) |
+| `Robot_FSM_Init()` | [chính] | Khởi tạo `g_robot` về `ST_BOOT_HW_CHECK`, `feature_flags = FEAT_DEFAULT` (`0x1FBB`: tắt `FEAT_COLLISION_DETECT`, `FEAT_FRONT_WALL_ALIGN` và từ 11/12/2026 thêm bit 13 `FEAT_MAZE_LOG` tắt mặc định), xóa cờ và bộ đếm. Gọi trước `HAL_TIM_Base_Start_IT(&htim9)` |
+| `Robot_ISR_2ms_Update()` | [ngắt] TIM9, 2 ms | 4 bước tuần tự: (1) `Sensors_And_Faults_Update_ISR()` (`tick_2ms++`, `Motor_Sensors_Tick()`, đồng bộ `lift_detect_enable`/`collision_detect_enable`/`wall_avoid_enable` với `FEAT_*`, tính `fault_flags`, `MM_UI_Debounce_ISR`, `MM_Still_Holding_ISR`, `Gyro_Zero_ISR_Step`); (2) chụp `st0/evt0/cmd0/mres0`, chạy `Robot_DecideNextState()` (chỉ `HSM_Transition()` ghi `g_robot.state`; chuyển `Motion_Load*` / `Motion_ChainCurve` / `Motion_LoadChainExit` / `Arbiter_DispatchQueueSeg`), rồi gọi `Trace_Log(st0, evt0, cmd0, mres0)` (khi `APP_MAZE_LOG = 1` & `FEAT_MAZE_LOG` bật); (3) `Motor_Reflex_ISR()` (`Motion_PID_Step_2ms` hoặc `Motion_BrakeHold`, tắt `FEAT_MOTOR_OUTPUT` thì `motor_output_enable = 0`); (4) `MPU6500_Tick()` |
+| `Robot_MainExecute()` | [chính] | Chạy mỗi vòng `while(1)`: gọi `MM_Buzzer_Update()`, đọc `g_robot.state` / `leaf_entered`, chạy `Main_State()` (boot hw check, `MPU6500_Setup`, boot info, ở `ST_IDLE_READY` nhận `'L'` bật/tắt `FEAT_MAZE_LOG` hoặc `'M'` gửi map, UI beep & `MM_Mode_Validate`, `MM_Mode_Start`, `Maze_OnEnterDecide`, `Maze_SenseWalls_OnStraight`, `Maze_OnPauseRecordPose`, `Trace_Dump` khi `APP_MAZE_LOG && FEAT_MAZE_LOG`, `MM_Save_Map` — bỏ qua khi `run_mode == MODE_2`, `Maze_OnResume`, tự động `Maze_SendMap` ở `FINISH`/`ERR_LOG_SAVE` chỉ khi `FEAT_MAZE_LOG` bật, báo lỗi) |
 | `Robot_SubmitMotionCmd(cmd, goal)` | [chính] | Chép `*goal` vào `g_robot.goal` rồi bật bit `cmd` vào `cmd_flags` (ghi sau cùng) trong vùng tắt ngắt |
 | `Robot_SetCmd(cmd)` | [chính] | Bật cờ lệnh không kèm `goal` (`CMD_BOOT_DONE`, `CMD_MAIN_STEP_DONE`, `CMD_REQ_ALIGN_*`, `CMD_REQ_IDLE`, ...) |
 | `Robot_RequestError(err)` | [chính] | Ghi `g_robot.err_code = err` rồi bật `CMD_REQ_ERROR` |
@@ -44,8 +44,8 @@ Single-Arbiter HSM 3 tầng (`#if APP_MAZE`, từ 30/11/2026):
 | `Robot_RaiseEvent(evt)` / `Robot_MotionReport(evt, mres)` | [ngắt] | Được `pid.c` gọi trong ngắt TIM9 để báo pha xong (`EVT_PHASE_DONE`), dừng/chạm tường/hủy cua (`EVT_MOTION_DONE` / `EVT_FRONT_WALL_STOP` / `EVT_CURVE_BLOCKED` kèm `MRES_*`), hoặc lệch hướng (`MRES_ABORT` → bật `FAULT_MOTION_ABORT`) |
 | `HSM_Transition(next)` / `Robot_DecideNextState()` (nội bộ) | [ngắt] | Bộ phân xử 3 tầng: tầng 1 vỏ cha (`FAULT_HARD_MASK`, lưới `FAULT_SAFETY_ALL`, `CMD_REQ_IDLE`/`ERROR`), tầng 2 timeout nhóm / lá (`HSM_PREP_TIMEOUT_TICKS` 20 s, `CURVE`/`PIVOT` 4 s, `ST_STRAIGHT_BRAKE` `HSM_BRAKE_TIMEOUT_TICKS` 2,5 s, `ALIGN` 6 s → `MRES_FAILED`), tầng 3 lá `ST_*`. Khi rời cặp `ST_STRAIGHT_CRUISE` / `ST_CURVE_ARC`, `HSM_Transition()` tự xả `g_robot.rq_active = 0` và gọi `Motion_QueueResetISR()` |
 | `Arbiter_DispatchQueueSeg(idx)` (nội bộ) | [ngắt] TIM9 | Mới 09/12/2026: đọc `Maze_GetRunSeg(idx)` trong ngắt TIM9 khi chạy `CMD_REQ_RUN_QUEUE` (MODE 2); nạp trực tiếp `Motion_LoadQueueStraight()` (`ST_STRAIGHT_CRUISE`) hoặc `Motion_LoadQueueArc()` (`ST_CURVE_ARC`) với độ trễ 0 ms luồng chính, đặt lại `group_enter_tick` và `leaf_timeout_ticks` |
-| `Trace_Log(st0, evt, cmd, mres)` (nội bộ) | [ngắt] TIM9 | Gọi cuối Bước 2 ngay sau `Robot_DecideNextState()`. Bỏ qua nếu `trace_frozen != 0`; chỉ ghi vào vòng đệm `trace_buf[128]` (`HSM_TRACE_N` = 128, 16 B/bản ghi `HsmTraceRec`) khi `(evt \| cmd) != 0`, `fault_flags != trace_last_flt` hoặc `g_robot.state != st0` |
-| `Trace_Dump()` / `St_Short(s)` / `Trace_Bits(...)` (nội bộ) | [chính, chặn] | Gọi ở `ST_ERR_LOG_SAVE` trước `MM_Save_Map` và `Maze_SendMap` cho mọi lỗi trừ `ERR_UI_INVALID` (khi bật `FEAT_UART_TELEMETRY`). In tối đa `HSM_TRACE_DUMP_N` (64) bản ghi gần nhất giữa `#TRACE_BEGIN` / `#TRACE_END` qua UART (thêm nhãn `"RUNQ"` cho `CMD_REQ_RUN_QUEUE`) |
+| `Trace_Log(st0, evt, cmd, mres)` (nội bộ, `#if APP_MAZE_LOG`) | [ngắt] TIM9 | Chỉ biên dịch khi `APP_MAZE_LOG = 1` (khi `= 0` là macro rỗng, tiết kiệm 2 KB RAM). Gọi cuối Bước 2 ngay sau `Robot_DecideNextState()`. Bỏ qua nếu `trace_frozen != 0` hoặc `FEAT_MAZE_LOG` tắt; ghi vào vòng đệm `trace_buf[128]` (`HSM_TRACE_N` = 128, 16 B/bản ghi `HsmTraceRec`) khi `(evt \| cmd) != 0`, `fault_flags != trace_last_flt` hoặc `g_robot.state != st0` |
+| `Trace_Dump()` / `St_Short(s)` / `Trace_Bits(...)` (nội bộ, `#if APP_MAZE_LOG`) | [chính, chặn] | Chỉ biên dịch khi `APP_MAZE_LOG = 1`; gọi ở `ST_ERR_LOG_SAVE` trước `MM_Save_Map` cho mọi lỗi trừ `ERR_UI_INVALID` khi bật cả `FEAT_UART_TELEMETRY` và `FEAT_MAZE_LOG`. In tối đa `HSM_TRACE_DUMP_N` (64) bản ghi gần nhất giữa `#TRACE_BEGIN` / `#TRACE_END` qua UART (thêm nhãn `"RUNQ"` cho `CMD_REQ_RUN_QUEUE`) |
 
 ---
 
@@ -65,8 +65,7 @@ Single-Arbiter HSM 3 tầng (`#if APP_MAZE`, từ 30/11/2026):
 | `Ramp(current, target, max_step)` | [ngắt] | Đưa current về target, đổi tối đa max_step |
 | `Motor_Sensors_Tick()` / `Motor_Speed_Tick()` | [ngắt] | `delta = (int16_t)(CNT − prev)` cho TIM3 (trái) và TIM2 (phải); `Motor_Sensors_Tick` (`MOTION_HSM`) chỉ gọi `Motor_Sensors_Update` (cập nhật vận tốc, quãng đường, odometry, `IR_Tick`), còn `Motor_Speed_Tick` (`APP_MAZE == 0`) gọi `Motor_Speed_Control` (chạy luôn vòng ngoài + PID) |
 | `Motor_EncoderCounts(&l, &r)` | cả hai | Số đếm TIM3 / TIM2 mà `Motor_Speed_Tick` vừa đọc ở chu kỳ này (thô) |
-| `Spin_BorrowBuffer(&bytes)` | [chính] | Trả bộ đệm 36 KB của `Gyro_Spin_Calibrate` cho bên mượn (`motor_char.c`, `Straight_Test`, `Curve_Test`, `Back_Align_Test`, `Gyro_Wall_Test`) khi nó không chạy, `NULL` nếu đang chạy |
-| `Motor_Char_BorrowBuffer(&bytes)` | [chính] | `motor_char.c`: trả `ch_log` (2400 × 16 byte) cho `Curve_Test` khi không có bài motor_char nào đang chạy, `NULL` nếu đang chạy |
+| *(Quản lý vùng đệm bài test)* | [chính] | Từ 11/12/2026 (`63c237b`), `Spin_BorrowBuffer` và `Motor_Char_BorrowBuffer` đã bị gỡ; mọi bài test dùng chung `HwTest_BufAcquire` / `HwTest_BufRelease` trong `hw_tests.c` (mục [2b](#2b-hw_testsc--hw_tests_motioninc)) |
 | `Curve_SetSpeedScale(k)` | [chính] | Hệ số tốc độ cua 0,5–3: bánh ngoài × k, mọi giới hạn gia tốc của bảng vận tốc cua × k² → cùng đường đi, nhanh gấp k; dựng lại `cv_vprof` (`Curve_Params`). Không đổi khi đang cua (`Curve_Test` tự đặt lại 1 khi xong) |
 | `Motor_SetSpeed(l, r)` | [chính] | Chỉ dùng khi `!MOTION_HSM` (hoặc ở test); kẹp ±`MAX_SPEED_MMS` (2000), `motion_mode` = IDLE trước, ghi `target_speed_*`, `motor_pid_enable` = 1 |
 | `Motor_Stop()` | cả hai | `motion_mode` = IDLE, `motor_pid_enable` = 0, target = 0, `Motor_SetPWM(0,0)` (phanh ngay) |
@@ -194,9 +193,9 @@ Khi `APP_MAZE == 1` (`#if APP_MAZE`), `robot_hsm.c` điều khiển `pid.c` qua 
 | `Wall_Fail()` | `wall_gain` = 0, `heading_target = ws_href`, `ws` = FAIL |
 | `Wall_Reset()`, `Wall_TurnTo(h)`, `Wall_StartMeas()` | Khởi tạo khi bắt đầu HOLD; đặt hướng đích quay chỉnh; bắt đầu đo |
 
-### 2.7 Bài test và debug ([chính, chặn])
+### 2.7 Bài test và debug ([chính, chặn] — đã tách sang `hw_tests_motion.inc` từ 11/12/2026)
 
-Lưu ý (30/11/2026): `PID_Test`, `Rectangle_Test`, `Smooth_Turn_Test`, `print_SpeedPID` được bọc `#if APP_OLD_TESTS` (`0` trong `app_config.h`). Các bài test `Straight_Test`, `Curve_Test`, `Back_Align_Test`, `Gyro_Wall_Test`, `Motor_Char_Sequence` dùng trong build test (`APP_MAZE == 0`):
+Từ commit `63c237b` (11/12/2026), phần triển khai các bài test chuyển động bên dưới đã tách từ `pid.c` sang [`Core/Src/hw_tests_motion.inc`](../Core/Src/hw_tests_motion.inc) (được `pid.c` `#include` ở cuối file trong `#if APP_TEST_MOTION`), các bài cũ (`PID_Test`, `Rectangle_Test`, `Smooth_Turn_Test`, `print_SpeedPID`) bọc `#if APP_OLD_TESTS` (`0`), và `motor_char.c` bọc `#if APP_TEST_MOTOR_CHAR`. Mọi bài test đều mượn vùng đệm dùng chung `hwt_buf` qua `HwTest_BufAcquire` (chi tiết quy trình chạy xem [hw-tests-guide.md](hw-tests-guide.md)):
 
 | Hàm | Mô tả |
 | :--- | :--- |
@@ -219,9 +218,24 @@ Bài đo động cơ mới (đo đặc tính + PID, có CSV cho máy tính) nằ
 | Hàm (`motor_char.c`) | Ngữ cảnh | Mô tả |
 | :--- | :--- | :--- |
 | `Motor_Char_Tick()` | [ngắt] | Gọi ngay sau `Motor_Speed_Tick`. Không đo thì thoát ngay. Đang đo: lấy số đếm `Motor_Speed_Tick` vừa đọc (`Motor_EncoderCounts`), kiểm an toàn (bị khóa, quá `CHAR_FLOOR_MAX_MM` **850 mm**, mắt trước > `CHAR_WALL_STOP_IR`; bỏ qua khi thả trôi quay tay), chuyển đoạn chương trình, đặt duty (`Motor_SetPWM`), thả trôi, hoặc vận tốc (`Motor_SetSpeed`), ghi 1 mẫu 16 byte vào RAM |
-| `Motor_Char_Sequence(tests)` | [chính, chặn] | Gọi 1 lần trước `while(1)`. Tự bật `test_override_isr = 1` và gọi `MPU6500_Setup()` nếu `imu_ready == 0` (04/12/2026). `tests` = mặt nạ bài (`CHAR_RUN_*`). Mượn bộ đệm `Gyro_Spin_Calibrate` (`Spin_BorrowBuffer`). Mỗi bài theo thứ tự 1 → 5: chờ `CHAR_PREP_MS` (5 s), trước bài 4 gọi **`Char_ApplySweepFF()`** nạp `Ks/Kf` không tải từ bài 2 (04/12/2026), trước bài 5 nạp hệ số đề xuất (`CHAR_AUTO_GAINS`), chờ xe hết bị khóa, đo mốc gia tốc kế, còi 0,3 s, chạy (`CHAR_STEP_FLOOR_MMS1/2` = **350/750 mm/s**, `CHAR_STEP_DIST_MM = 350 mm`), còi 0,3 s, phân tích ngầm. Xong: dừng động cơ, `CDC_WaitHost`, in toàn bộ CSV (`#CH_ALL` … `#CH_ALL_END`, gồm `#CH_PARAM,KSR_L/R`) qua `CDC_WriteWait` |
+| `Motor_Char_Sequence(tests)` | [chính, chặn] | Gọi 1 lần trước `while(1)` (`#if APP_TEST_MOTOR_CHAR`). Tự bật `test_override_isr = 1` và gọi `MPU6500_Setup()` nếu `imu_ready == 0`. `tests` = mặt nạ bài (`CHAR_RUN_*`). Mượn vùng đệm dùng chung qua `HwTest_BufAcquire(HWT_OWNER_MOTOR_CHAR, ...)`. Mỗi bài theo thứ tự 1 → 5: chờ `CHAR_PREP_MS` (5 s), trước bài 4 gọi **`Char_ApplySweepFF()`** nạp `Ks/Kf` không tải từ bài 2, trước bài 5 nạp hệ số đề xuất (`CHAR_AUTO_GAINS`), chờ xe hết bị khóa, đo mốc gia tốc kế, còi 0,3 s, chạy (`CHAR_STEP_FLOOR_MMS1/2` = **350/750 mm/s**, `CHAR_STEP_DIST_MM = 350 mm`), còi 0,3 s, phân tích ngầm. Xong: dừng động cơ, `CDC_WaitHost`, in toàn bộ CSV (`#CH_ALL` … `#CH_ALL_END`, gồm `#CH_PARAM,KSR_L/R`) qua `CDC_WriteWait` |
 | `Motor_Char_Poll()` | [chính] | Gọi trong `while(1)`: `cdc_rx_count` đổi (máy tính gửi ký tự bất kỳ qua USB) thì in lại toàn bộ CSV |
 | `Motor_Char_Running()` | cả hai | Bài đang chạy (1–5), 0 = không |
+
+---
+
+## 2b. hw_tests.c / hw_tests_motion.inc
+
+Tách riêng từ 11/12/2026 (`63c237b`) để toàn bộ bài test dùng chung 1 vùng đệm tĩnh `hwt_buf[HWT_BUF_BYTES]` (0 byte khi `APP_TESTS = 0`), giữ `pid.c` gọn và giải phóng ~81 KB SRAM cho build `Maze_Run`:
+
+| Hàm / Macro | Ngữ cảnh | Mô tả |
+| :--- | :--- | :--- |
+| `HwTest_BufAcquire(owner, bytes)` | [chính] | Xóa 0 `bytes` byte đầu vùng đệm `hwt_buf` và ghi `owner` (`HwTestOwner`: `HWT_OWNER_ST`, `HWT_OWNER_WALLSCAN`, `HWT_OWNER_MAXPERF`, `HWT_OWNER_FULLEXPLORE`, `HWT_OWNER_OLD_PID`, `HWT_OWNER_OLD_CURVE`, `HWT_OWNER_MOTOR_CHAR`, `HWT_OWNER_GYRO_SPIN`, `HWT_OWNER_MPU_TEST`) làm chủ; trả `NULL` nếu `bytes > HWT_BUF_BYTES` |
+| `HwTest_BufRelease(owner)` | [chính] | Thôi giữ quyền sở hữu vùng đệm về `HWT_OWNER_NONE` (chỉ khi đúng `owner`; không xóa dữ liệu) |
+| `HwTest_BufOwner()` | cả hai | Trả `HwTestOwner` hiện đang giữ vùng đệm |
+| `HwTest_BufPeek(owner)` | [chính] | Trả đầu vùng đệm `hwt_buf` nếu `owner` vẫn là chủ hiện tại, `NULL` nếu đã bị bài khác ghi đè (dùng cho `Motor_Char_Poll`, `Straight_Test_Poll`, `Curve_Test_Poll`) |
+| `HWT_ASSERT_FITS(type, count)` | biên dịch | `_Static_assert` kiểm tra tại lúc biên dịch rằng `sizeof(type) * count <= HWT_BUF_BYTES` và `_Alignof(type) <= 4` |
+| `MPU6500_Test(temp_seconds)` | [chính, chặn] | Chuyển từ `mpu6500.c` sang `hw_tests.c` (`#if APP_TEST_GYRO_CAL`): mượn `hwt_buf` (`HWT_OWNER_MPU_TEST`), dùng `MPU6500_StatBegin/Count/End` đo nhiễu 3 điều kiện (tắt PWM, PWM 150, bánh quay 200 mm/s) và theo dõi bias theo nhiệt độ; in qua USB |
 
 ---
 
@@ -242,7 +256,7 @@ Bài đo động cơ mới (đo đặc tính + PID, có CSV cho máy tính) nằ
 | `MPU6500_ZeroGyroZ()` | [chính, chặn] | `Start` + lặp `Poll` |
 | `MPU6500_Wrap360(deg)` | cả hai | Quấn về [0, 360) chỉ để hiển thị |
 | `print_mpu6500()` | [chính, chặn] | Chụp số trong vùng tắt ngắt, in 1 dòng CSV `MPU,t_ms,pitch,roll,yaw,gx,gy,gz,ax,ay,az,nhiet,dy,nghieng,vz,rung,nhac,lat,tt` qua UART (tiêu đề mỗi 50 dòng). Số liệu va chạm: `print_collision` |
-| `MPU6500_Test(temp_seconds)` | [chính, chặn] | Đo nhiễu 3 điều kiện (tắt PWM, PWM 150, bánh quay 200 mm/s) và theo dõi bias theo nhiệt độ; in qua USB |
+| `MPU6500_StatBegin/Count/End`, `MPU6500_ErrorCount`, `MPU6500_GyroZCal` | [chính] (`#if APP_TEST_GYRO_CAL`) | Mới 11/12/2026 (`63c237b`): API thu thập thống kê nhiễu gyro/accel và đếm lỗi I2C cho `MPU6500_Test` (đã chuyển sang `hw_tests.c`) |
 
 **`MPU6500_Process_Data(float dt)`** — [ngắt]
 1. Ghép 14 byte big-endian vào `imu_raw[7]` (ax, ay, az, nhiệt, gx, gy, gz).
@@ -283,7 +297,7 @@ Phát hiện va chạm chỉ bằng gia tốc kế (từ 25/10/2026, thay `Crash
 | `Collision_GetEvent(&ev)` | [chính] | Chép số liệu lần gần nhất (`t_ms`, `count`, `d_max_g`, `j_max_g`, `dv_ms`) trong vùng tắt ngắt; trả cờ |
 | `Collision_Clear()` | [chính] | Tầng trên xử lý xong: xóa cờ (`ST_PAUSE_SAVE` trong `robot_hsm.c` gọi) |
 | `print_collision()` | [chính, chặn] | 1 dòng CSV `VC,t_ms,d_g,j_g,dv_ms,d_max,j_max,dv_max,so_lan,co`; giá trị max tính từ dòng trước |
-| `Collision_LogReady()`, `Collision_LogPrint()` | [chính, chặn] | Đã ghi xong 1 đoạn dạng sóng (kích lần đầu D ≥ 0,3 g lúc armed); in 150 mẫu (2 ms/mẫu, mẫu 0 = lúc kích) rồi cho ghi đoạn mới |
+| `Collision_LogReady()`, `Collision_LogPrint()` | [chính, chặn] | Chỉ biên dịch đầy đủ (bộ đệm `cl_log` 1,2 KB) khi `APP_MAZE_LOG = 1` (khi `= 0` thành stub trả `0` / rỗng). Khi bật: ghi xong 1 đoạn dạng sóng (kích lần đầu D ≥ 0,3 g lúc armed) thì in 150 mẫu (2 ms/mẫu, mẫu 0 = lúc kích) rồi cho ghi đoạn mới |
 
 **`Collision_Update(a_g, e1, e2, dt, armed)`** — [ngắt], O(1)
 1. Trung vị 3 mẫu từng trục (mẫu đầu: điền đầy, nền = mẫu đầu).
