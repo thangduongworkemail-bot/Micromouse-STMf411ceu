@@ -27,8 +27,10 @@ extern volatile uint8_t test_override_isr;
 //   -> bánh phải nhỏ hơn bánh trái ~0.72%
 // Chỉnh tiếp: đi thiếu/thừa -> nhân CẢ 2 với (quãng đường thật / quãng đường xe báo);
 //   lệch 2 bánh (gyro giữ thẳng mà bánh phải đi nhiều hơn x%) -> trái nhân (1 + x/200), phải nhân (1 - x/200)
-#define WHEEL_DIAMETER_L      30.0f
-#define WHEEL_DIAMETER_R      30.0f
+// 12/12/2026: hiệu chỉnh từ 2 lượt Wall_Scan_4Cells_Test liên tiếp (8/8 cặp cạnh trái/phải, lên/xuống cho chu kỳ
+//   2 ô = 381.6 mm thay vì 360.0 mm -> dư +6.0 %): 30.0 x 360.0 / 381.6 = 28.30 mm (hiệu dụng lăn trên sàn)
+#define WHEEL_DIAMETER_L      28.30f
+#define WHEEL_DIAMETER_R      28.30f
 // Động cơ mới (29/11/2026, người dùng: 70 xung / vòng). Là số TIM3/TIM2 đếm được khi bánh quay 1 vòng ở chế độ
 // encoder hiện tại. 01/12/2026 người dùng đổi CubeMX sang TIM_ENCODERMODE_TI12 (đếm cả 2 cạnh của 2 kênh A, B;
 // trước: TI1, chỉ kênh A = 70) -> 140. Kiểm trên giá kê cùng ngày: ở mọi mức duty vận tốc báo ra gấp 2.0 lần các lần
@@ -405,17 +407,19 @@ extern volatile uint8_t test_override_isr;
 //   CHỈ dùng khi đi từ đoạn CÓ tường sang KHÔNG tường: sau khi IR tụt qua 50% nền, mắt phải đọc xa hơn
 //   SIDE_WALL_DETECT_MM (80 mm) trong vòng POST_EDGE_OPEN_SPAN_MM mới sửa; vẫn còn thấy vách (chỗ nối 2 tấm vách, cột giữa
 //   2 vách, nhiễu) -> bỏ
-#define POST_EDGE_OFFSET_MM       15.0f       // Trục bánh sau tâm ô k lúc tia rời mép cột = 180 - 165 mm. 4.5 -> 15 ngày 12/12/2026
+#define POST_EDGE_OFFSET_MM       24.0f       // Trục bánh sau tâm ô k lúc tia rời mép cột = 180 - 156 mm. 4.5 -> 15 ngày 12/12/2026;
+                                              // 15 -> 24 cùng ngày (2 log Wall_Scan, 16 cạnh, bắt 50 % IR nền + bù 0.364*(d - 44):
+                                              // trục cách tâm ô kế 156.5 mm, tản +-5 mm; log thứ 2 đã đúng bánh 28.30: 2 ô = 360 mm)
 #define POST_EDGE_OPEN_SPAN_MM    40.0f       // 12/12/2026: sau điểm tụt 50%, phải thấy > SIDE_WALL_DETECT_MM trong chừng này mm
-// 12/12/2026 (người dùng): thấy vách liên tục >= 30 mm (40 -> 30); mốc tụt = đọc xa hơn ngưỡng KHÔNG tường
-// (SIDE_WALL_DETECT_MM, 80 mm) thay cho 50% IR nền, trong vòng 20 mm (50 -> 20) kể từ lúc rời lòng
-// vách; chỉ bắt khi xe đang ở giữa: |mép thân - vách lúc đi trong lòng vách - mốc giữa ô| <= POST_EDGE_MAX_LAT_MM.
-// POST_EDGE_OFFSET_MM 15 vẫn là số đo theo mốc 50% cũ: cần kiểm lại trên xe
+// 12/12/2026 (cập nhật theo dữ liệu 3 lượt Wall_Scan): dùng lại mốc SƯỜN XUỐNG tương đối 50% IR_base (khử lệch
+// 22-26 mm của ngưỡng cứng 80 mm giữa bên gần/xa tường), xác nhận mở thật (> SIDE_WALL_DETECT_MM) trong vòng
+// POST_EDGE_OPEN_SPAN_MM mới áp dụng hiệu chỉnh, và bù góc chiếu SIDE_EYE_TAN * (d_base - d_ref).
+#define POST_EDGE_DROP_FRAC       0.50f       // Điểm bắt sườn xuống = 50 % mức IR nền của vách (ir_base)
+#define POST_EDGE_PLATEAU_FRAC    0.75f       // Trên 75 % ir_base mới coi là còn nằm trên mặt bằng vách (chưa tụt sườn)
 #define POST_EDGE_MIN_WALL_MM     30.0f       // Phải thấy vách ổn định liên tục >= 30 mm trước cột mới cho phép bắt cạnh
-#define POST_EDGE_PLATEAU_MAX_MM  58.0f       // d <= mức này coi là đang trong lòng vách (trên mức này khóa nền IR_base)
-#define POST_EDGE_DROP_SPAN_MM    20.0f       // Phải đọc qua ngưỡng không tường trong vòng 20 mm kể từ lúc rời lòng vách,
-                                              // quá thì hủy. 50 -> 20 ngày 12/12/2026
-#define POST_EDGE_MAX_LAT_MM      10.0f       // 12/12/2026: chỉ bắt cạnh khi |d_base - mốc giữa ô| <= mức này (xe ở giữa ô)
+#define POST_EDGE_PLATEAU_MAX_MM  68.0f       // d <= mức này coi là đang trong lòng vách (trên mức này khóa nền IR_base)
+#define POST_EDGE_DROP_SPAN_MM    25.0f       // Sườn tụt tối đa từ lúc rời mặt bằng tới 50 % ir_base (mm)
+#define POST_EDGE_MAX_LAT_MM      20.0f       // Cho phép bắt cạnh khi |d_base - mốc giữa ô| <= 20 mm (đã có bù SIDE_EYE_TAN)
 #define POST_EDGE_MAX_CORR_MM     20.0f       // Cửa sổ bảo vệ +-20 mm (tránh nhảy nhầm ô nếu có vật lạ / nhiễu)
 #define POST_EDGE_MIN_SPEED_MMS   80.0f       // Tốc độ tối thiểu để cập nhật và hiệu chỉnh theo cạnh cột
 // CỜ BẬT / TẮT PostEdge lúc dịch (12/12/2026, người dùng: "tạo cờ để bật tắt chức năng PostEdge"; ghi đè bằng -D).
@@ -800,7 +804,7 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
                                               // cung); cũng là gia tốc tâm tối đa khi tăng tốc ở nửa sau cung
 // Sửa vị trí dọc bằng MÉP TƯỜNG BÊN phía rẽ (tường hành lang vào hết ở cột góc -> mắt bên tụt): trục cách tâm ô góc bao
 // nhiêu mm lúc mắt bên tụt (180 - 4.5 = 175.5 mm, đo thực nghiệm 3 log 03/12/2026: trung bình 175.2 mm).
-#define CURVE_EDGE_POS_MM         165.0f      // 175.2 -> 165 ngày 12/12/2026 (cùng mốc POST_EDGE_OFFSET_MM 15: 180 - 15)
+#define CURVE_EDGE_POS_MM         156.0f      // 175.2 -> 165 -> 156 ngày 12/12/2026 (cùng mốc POST_EDGE_OFFSET_MM 24: 180 - 24)
 #define CURVE_EDGE_MAX_CORR_MM    20.0f       // Sửa quá +-20 mm thì bỏ (cửa sổ bảo vệ thống nhất với POST_EDGE_MAX_CORR_MM)
 #define CURVE_CHAIN_MIN_MM        (-6.0f)     // Bắt mềm đầu cung: ở 6 mm đầu cung sin^2 góc mẫu mới < 0.04 độ, lệch < 0.01 mm
 #define CURVE_CHAIN_V_TOL_MMS     20.0f       // Nối cua: được nhanh hơn đường hãm về v đầu cung chừng này (ramp hãm 2000 >

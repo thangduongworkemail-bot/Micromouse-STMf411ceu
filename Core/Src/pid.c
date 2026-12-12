@@ -927,22 +927,25 @@ static float PostEdge_Update(float s, float v_mms, uint8_t shift_s_origin)
         if (b > c) { b = c; }
         med = (float)((a > b) ? a : b);
 
-        // 12/12/2026: chỉ sửa khi đi từ CÓ tường sang KHÔNG tường. Đã qua ngưỡng không tường (pend): đọc (trung vị) xa hơn
-        // SIDE_WALL_DETECT_MM trong POST_EDGE_OPEN_SPAN_MM -> sửa theo sai số tính lúc tụt; thấy lại vách / quá quãng -> bỏ
+        // 12/12/2026: chỉ sửa khi đi từ CÓ tường sang KHÔNG tường. Sau khi chốt sườn xuống 50% ir_base (pend = 1),
+        // mắt phải xác nhận thực sự mở (d_med > SIDE_WALL_DETECT_MM) trong vòng POST_EDGE_OPEN_SPAN_MM mới sửa;
+        // nếu thấy lại vách (nối vách / cột giữa 2 vách) hoặc quá quãng mà chưa mở -> hủy.
         if (p->pend != 0U) {
             const float d_med = (side == 0U) ? IR_L_RawToMM((uint16_t)med) : IR_R_RawToMM((uint16_t)med);
             p->pend_mm += ds;
-            if (d_med > SIDE_WALL_DETECT_MM) {                  // Ngưỡng không tường (80 mm)
+            if (d_med > SIDE_WALL_DETECT_MM) {                  // Đã xác nhận khoảng mở (> 80 mm)
                 p->pend = 0U;
                 if (p->pend_k != pe_done_cell) {
                     corr_sum += p->pend_err;
                     corr_n++;
                     trig_cell = p->pend_k;
                 }
-            } else if ((d_med <= POST_EDGE_PLATEAU_MAX_MM) || (p->pend_mm > POST_EDGE_OPEN_SPAN_MM)) {
-                p->pend = 0U;                                  // Vẫn còn vách (nối vách / cột giữa 2 vách): không phải mất tường
+            } else if ((p->pend_mm > POST_EDGE_OPEN_SPAN_MM) ||
+                       ((p->pend_mm > 6.0f) && (d_med <= POST_EDGE_PLATEAU_MAX_MM) &&
+                        (med >= POST_EDGE_PLATEAU_FRAC * p->ir_base))) {
+                p->pend = 0U;                                   // Vẫn còn vách (nối vách / cột giữa 2 vách): bỏ
             } else {
-                /* Đang chờ */
+                /* Đang chờ mắt ra khỏi sườn tới vùng mở > 80 mm */
             }
         }
         old_ir = p->ring_ir[p->ri];
@@ -951,7 +954,10 @@ static float PostEdge_Update(float s, float v_mms, uint8_t shift_s_origin)
         p->ring_d[p->ri]  = d;
         p->ri = (uint8_t)((p->ri + 1U) % 8U);
 
-        if (d <= POST_EDGE_PLATEAU_MAX_MM) {
+        // Chỉ coi là đang nằm trên mặt bằng vách khi d <= POST_EDGE_PLATEAU_MAX_MM VÀ IR chưa bắt đầu tụt sườn
+        // (< 75% ir_base); tránh trường hợp xe sát tường (d_base ~25-35 mm) tụt qua 50% ir_base khi d vẫn < 68 mm.
+        if ((d <= POST_EDGE_PLATEAU_MAX_MM) &&
+            ((p->wall_mm == 0.0f) || (med >= POST_EDGE_PLATEAU_FRAC * p->ir_base))) {
             if (p->wall_mm == 0.0f) {
                 p->ir_base = med;
                 p->d_base  = d;
@@ -965,23 +971,20 @@ static float PostEdge_Update(float s, float v_mms, uint8_t shift_s_origin)
                 p->armed = 1U;
             }
         } else if (p->armed != 0U) {
-            // 12/12/2026: mốc = trung vị 3 mẫu (mm) đi qua ngưỡng KHÔNG tường của mắt đó (80 mm), thay 50% IR nền
-            const float thr    = SIDE_WALL_DETECT_MM;
-            const float d_prev = (side == 0U) ? IR_L_RawToMM((uint16_t)p->med_prev) : IR_R_RawToMM((uint16_t)p->med_prev);
-            const float d_now  = (side == 0U) ? IR_L_RawToMM((uint16_t)med) : IR_R_RawToMM((uint16_t)med);
+            // 12/12/2026: bắt sườn xuống (FALL) tại 50% ir_base (nội suy tuyến tính, bù trễ 1 chu kỳ trung vị 3 mẫu)
+            const float thr = POST_EDGE_DROP_FRAC * p->ir_base;
             p->drop_mm += ds;
-            if ((d_prev <= thr) && (d_now > thr) && (p->drop_mm <= POST_EDGE_DROP_SPAN_MM)) {
-                const float frac = (d_now > d_prev) ? ((thr - d_prev) / (d_now - d_prev)) : 0.0f;
+            if ((p->med_prev >= thr) && (med < thr) && (p->drop_mm <= POST_EDGE_DROP_SPAN_MM)) {
+                const float frac = (p->med_prev > med) ? ((p->med_prev - thr) / (p->med_prev - med)) : 0.0f;
                 const float s_cross = (pe_s_prev + frac * ds) - ds;   // Bù trễ 1 chu kỳ của trung vị 3 mẫu
                 const int16_t k = (int16_t)floorf((s_cross + 0.5f * CURVE_CELL_MM) / CURVE_CELL_MM);
                 const float d_ref = (side == 0U) ? wall_ctr_l_mm : wall_ctr_r_mm;
-                // 12/12/2026: chỉ bắt khi xe đang ở giữa ô (lúc còn trong lòng vách lệch mốc <= POST_EDGE_MAX_LAT_MM)
                 if ((k >= 0) && (k != pe_done_cell) && (fabsf(p->d_base - d_ref) <= POST_EDGE_MAX_LAT_MM)) {
                     const float s_true = (float)k * CURVE_CELL_MM + POST_EDGE_OFFSET_MM
                                        - SIDE_EYE_TAN * (p->d_base - d_ref);
                     const float err = s_cross - s_true;
                     if (fabsf(err) <= POST_EDGE_MAX_CORR_MM) {
-                        p->pend     = 1U;                      // Chờ xác nhận không tường rồi mới sửa (12/12/2026)
+                        p->pend     = 1U;                      // Chờ xác nhận mở (> 80 mm) trong POST_EDGE_OPEN_SPAN_MM
                         p->pend_k   = k;
                         p->pend_err = err;
                         p->pend_mm  = 0.0f;

@@ -63,14 +63,14 @@ static uint16_t IR_FrontIRAt(const uint16_t *ir, const uint16_t *mm, uint32_t n,
 // Người dùng đặt tường bên song song với xe, đo khoảng cách từ MÉP THÂN xe tới tường. Mỗi mắt 1 bảng riêng (IR tăng dần,
 // mm giảm dần; cùng chỉ số i: ir_side_x[i] đọc khi mép thân cách tường ir_side_x_mm[i]).
 // MẮT TRÁI (IRL, lần đo 1): 1.0 .. 10.0 cm bước 0.5 cm, 19 điểm. Bão hòa ~3850 ở 1 cm
-static const uint16_t ir_side_l[]    = {  530,  576,  625,  675,  747,  810,  880,  989, 1100, 1180,
-                                         1300, 1470, 1670, 1890, 2170, 2520, 2950, 3500, 3850 };
+static const uint16_t ir_side_l[]    = {  290,  330,  375,  400,  440,  480,  550,  600, 650, 730,
+                                         830, 930, 1000, 1170, 1269, 1400, 1700, 1890, 2130 };
 static const uint16_t ir_side_l_mm[] = {  100,   95,   90,   85,   80,   75,   70,   65,   60,   55,
                                            50,   45,   40,   35,   30,   25,   20,   15,   10 };
 // MẮT PHẢI (IRR, cập nhật 03/12/2026 theo ảnh đo mới): 1.0 .. 12.0 cm bước 0.5 cm, 23 điểm (1 cm: 3742; giữa ô 44 mm ~1910)
 static const uint16_t ir_side_r[]    = {  170,200,  250,  300,  330,  350,  400,
-                                         450, 465, 520, 640, 750, 870, 1000, 1271, 1460, 1580,
-                                         1960, 2150, 2666, 2970, 3333, 3742 };
+                                         450, 465, 520, 640, 750, 870, 1000, 1171, 1420, 1680,
+                                         1860, 2150, 2400, 2660, 3333, 3742 };
 static const uint16_t ir_side_r_mm[] = {  120,  115,  110,  105,  100,   95,
                                            90,   85,   80,   75,   70,   65,   60,   55,   50,   45,
                                            40,   35,   30,   25,   20,   15,   10 };
