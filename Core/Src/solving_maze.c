@@ -81,9 +81,14 @@ static uint16_t  ed_back[ED_STATE_COUNT];       /* Gói (parent_state << 4) | ac
 static RunSeg_t  run_queue[RUN_QUEUE_MAX];
 static uint16_t  rq_len = 0U;
 static bool      rq_ready = false;
+static bool      rq_from_back = false;                  /* 1: run_queue[0] đã tính từ tường sau (-BACK_FWD_MM) */
+static bool      rq_return_built = false;               /* 1: đã thử dựng hàng đợi Edge_Dijkstra cho pha RETURN */
 static uint8_t   rq_algo_req  = MAZE_M2_ALGO_DIJKSTRA;  /* Thuật toán MODE 2 được chọn qua nút ảo mắt phải (1 / 2 / 3) */
 static uint8_t   rq_algo_used = MAZE_M2_ALGO_FLOOD3D;   /* Thuật toán MODE 2 thực tế dùng sau khi biên dịch */
 static float     run_speed_mms = MAZE_RUN_SPEED_MMS;    /* Vận tốc thẳng tối đa MODE 2 (1500 / 2000 / 2500 mm/s) */
+static uint8_t   rq_start_x = 0U;
+static uint8_t   rq_start_y = 0U;
+static uint8_t   rq_start_h = DIR_N;
 static uint8_t   rq_goal_x = 0U;
 static uint8_t   rq_goal_y = 0U;
 static uint8_t   rq_goal_h = DIR_N;
@@ -886,8 +891,8 @@ static void     HW_Pivot(float deg)
     Robot_SubmitMotionCmd(((deg > 135.0f) || (deg < -135.0f)) ? CMD_REQ_PIVOT_180 : CMD_REQ_PIVOT_90, &g);
 }
 static const CurveSpec_t *HW_CurveSpec(CurveType_t type) { return Curve_GetSpec(type); }
-static float    HW_CurveRunSpeed(CurveType_t type)       { return Curve_SpecSpeed(type, MPROF_RUN); }
-static float    HW_RunDecel(void)                        { return Motion_ProfileOf(MPROF_RUN)->decel_mms2; }
+static float    HW_CurveSpeed(CurveType_t type, uint8_t prof) { return Curve_SpecSpeed(type, prof); }
+static float    HW_ProfDecel(uint8_t prof)               { return Motion_ProfileOf(prof)->decel_mms2; }
 static bool     HW_SmoothCurveOn(void)                   { return FEAT_IS_ON(FEAT_SMOOTH_CURVE); }
 
 /* =====================================================================================================
@@ -949,7 +954,7 @@ static bool Ed_CanStep(uint8_t cx, uint8_t cy, uint8_t dir, uint8_t *nx, uint8_t
 }
 
 /* Chuyển trạng thái tất định trên đồ thị cạnh cho cả 15 động tác. Trả false nếu vướng tường đã biết / sai góc vào */
-static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_out)
+static bool Ed_Step(uint16_t u, uint8_t act_id, MazePhase target_ph, uint16_t *v_out, uint8_t *cells_out)
 {
     uint8_t x, y, d, m;
     uint8_t x1, y1, x2, y2, x3, y3;
@@ -990,8 +995,8 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SS90W_L:
-            if ((MAZE_WIDE_TURN != 0) && Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsGoal(x1, y1)) &&
-                Ed_CanStep(x1, y1, dl, &x2, &y2) && (!Cell_IsGoal(x2, y2)) && Ed_CanStep(x2, y2, dl, &x3, &y3))
+            if ((MAZE_WIDE_TURN != 0) && Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) &&
+                Ed_CanStep(x1, y1, dl, &x2, &y2) && (!Cell_IsTarget(x2, y2, target_ph)) && Ed_CanStep(x2, y2, dl, &x3, &y3))
             {
                 *v_out = Ed_State(x3, y3, dl, EMODE_ORTHO);
                 *cells_out = 3U;
@@ -999,8 +1004,8 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SS90W_R:
-            if ((MAZE_WIDE_TURN != 0) && Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsGoal(x1, y1)) &&
-                Ed_CanStep(x1, y1, dr, &x2, &y2) && (!Cell_IsGoal(x2, y2)) && Ed_CanStep(x2, y2, dr, &x3, &y3))
+            if ((MAZE_WIDE_TURN != 0) && Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) &&
+                Ed_CanStep(x1, y1, dr, &x2, &y2) && (!Cell_IsTarget(x2, y2, target_ph)) && Ed_CanStep(x2, y2, dr, &x3, &y3))
             {
                 *v_out = Ed_State(x3, y3, dr, EMODE_ORTHO);
                 *cells_out = 3U;
@@ -1008,7 +1013,7 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SS180_L:
-            if (Ed_CanStep(x, y, dl, &x1, &y1) && (!Cell_IsGoal(x1, y1)) && Ed_CanStep(x1, y1, db, &x2, &y2))
+            if (Ed_CanStep(x, y, dl, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) && Ed_CanStep(x1, y1, db, &x2, &y2))
             {
                 *v_out = Ed_State(x2, y2, db, EMODE_ORTHO);
                 *cells_out = 2U;
@@ -1016,7 +1021,7 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SS180_R:
-            if (Ed_CanStep(x, y, dr, &x1, &y1) && (!Cell_IsGoal(x1, y1)) && Ed_CanStep(x1, y1, db, &x2, &y2))
+            if (Ed_CanStep(x, y, dr, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) && Ed_CanStep(x1, y1, db, &x2, &y2))
             {
                 *v_out = Ed_State(x2, y2, db, EMODE_ORTHO);
                 *cells_out = 2U;
@@ -1024,7 +1029,7 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SD45_L:
-            if (Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsGoal(x1, y1)) && Ed_CanStep(x1, y1, dl, &x2, &y2))
+            if (Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) && Ed_CanStep(x1, y1, dl, &x2, &y2))
             {
                 *v_out = Ed_State(x2, y2, dl, EMODE_DIAG_R);
                 *cells_out = 2U;
@@ -1032,7 +1037,7 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SD45_R:
-            if (Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsGoal(x1, y1)) && Ed_CanStep(x1, y1, dr, &x2, &y2))
+            if (Ed_CanStep(x, y, d, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) && Ed_CanStep(x1, y1, dr, &x2, &y2))
             {
                 *v_out = Ed_State(x2, y2, dr, EMODE_DIAG_L);
                 *cells_out = 2U;
@@ -1040,7 +1045,7 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SD135_L:
-            if (Ed_CanStep(x, y, dl, &x1, &y1) && (!Cell_IsGoal(x1, y1)) && Ed_CanStep(x1, y1, db, &x2, &y2))
+            if (Ed_CanStep(x, y, dl, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) && Ed_CanStep(x1, y1, db, &x2, &y2))
             {
                 *v_out = Ed_State(x2, y2, db, EMODE_DIAG_R);
                 *cells_out = 2U;
@@ -1048,7 +1053,7 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_SD135_R:
-            if (Ed_CanStep(x, y, dr, &x1, &y1) && (!Cell_IsGoal(x1, y1)) && Ed_CanStep(x1, y1, db, &x2, &y2))
+            if (Ed_CanStep(x, y, dr, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) && Ed_CanStep(x1, y1, db, &x2, &y2))
             {
                 *v_out = Ed_State(x2, y2, db, EMODE_DIAG_L);
                 *cells_out = 2U;
@@ -1090,7 +1095,7 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
             }
             break;
         case EACT_DD90:
-            if (Ed_CanStep(x, y, side, &x1, &y1) && (!Cell_IsGoal(x1, y1)) && Ed_CanStep(x1, y1, db, &x2, &y2))
+            if (Ed_CanStep(x, y, side, &x1, &y1) && (!Cell_IsTarget(x1, y1, target_ph)) && Ed_CanStep(x1, y1, db, &x2, &y2))
             {
                 *v_out = Ed_State(x2, y2, db, opp_m);
                 *cells_out = 2U;
@@ -1104,8 +1109,8 @@ static bool Ed_Step(uint16_t u, uint8_t act_id, uint16_t *v_out, uint8_t *cells_
     return ok;
 }
 
-/* Bảng chi phí thời gian vật lý (đơn vị 0.5 ms) cho 15 động tác ở MPROF_RUN */
-static void Ed_BuildCostTable(uint16_t cost_tab[EACT_COUNT])
+/* Bảng chi phí thời gian vật lý (đơn vị 0.5 ms) cho 15 động tác ở hồ sơ prof_idx và tốc độ thẳng vmax_mms */
+static void Ed_BuildCostTable(uint16_t cost_tab[EACT_COUNT], uint8_t prof_idx, float vmax_mms)
 {
     static const CurveType_t act_curve[EACT_COUNT] = {
         CURVE_SS90,      /* EACT_ORTHO (không dùng) */
@@ -1117,8 +1122,8 @@ static void Ed_BuildCostTable(uint16_t cost_tab[EACT_COUNT])
         CURVE_SS90,      /* EACT_DIAG (không dùng) */
         CURVE_DS45,      CURVE_DS135,     CURVE_DD90
     };
-    const float v0 = fminf(run_speed_mms, 1750.0f);  /* Vận tốc hành trình tham chiếu thực tế */
-    const float ad = fmaxf(HW_RunDecel(), 1000.0f);
+    const float v0 = fmaxf(fminf(vmax_mms, 1750.0f), 300.0f);  /* Vận tốc hành trình tham chiếu thực tế */
+    const float ad = fmaxf(HW_ProfDecel(prof_idx), 1000.0f);
     uint8_t a;
 
     cost_tab[EACT_ORTHO] = (uint16_t)(2000.0f * (MAZE_CELL_MM / v0) + 0.5f);
@@ -1132,7 +1137,7 @@ static void Ed_BuildCostTable(uint16_t cost_tab[EACT_COUNT])
         {
             const CurveType_t ct = act_curve[a];
             const CurveSpec_t *sp = HW_CurveSpec(ct);
-            const float vt = fmaxf(fminf(HW_CurveRunSpeed(ct), v0), 150.0f);
+            const float vt = fmaxf(fminf(HW_CurveSpeed(ct, prof_idx), v0), 150.0f);
             float v_arc = vt;
             const float l_arc = 2.0f * sp->l_t_mm + sp->l_c_mm;
             if (ct == CURVE_SS90_WIDE)
@@ -1179,10 +1184,10 @@ static bool Ed_ActionCurveInfo(uint8_t act_id, uint8_t enter_mode, CurveType_t *
     return is_curve;
 }
 
-/* Duyệt ngược vận tốc (Backward Speed Pass) trên run_queue[0..rq_len-1] */
-static void RunQueue_FinalizeSpeeds(void)
+/* Duyệt ngược vận tốc (Backward Speed Pass) trên run_queue[0..rq_len-1] theo hồ sơ prof_idx */
+static void RunQueue_FinalizeSpeeds(uint8_t prof_idx)
 {
-    const float a_dec = fmaxf(HW_RunDecel(), 1000.0f);
+    const float a_dec = fmaxf(HW_ProfDecel(prof_idx), 1000.0f);
     float v_req = 0.0f;
     int16_t i;
     for (i = (int16_t)rq_len - 1; i >= 0; i--)
@@ -1233,24 +1238,70 @@ static uint8_t RunQueue_FrontRef(CurveType_t ct, const CurveSpec_t *sp, uint8_t 
     return ref;
 }
 
-/* Biến chuỗi động tác act_seq[0..act_n-1] (từ u_start = (0,1,DIR_N,ORTHO) tới biên vào ô đích) thành run_queue[] */
-static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
+/* In ngắn gọn chuỗi đoạn của run_queue[] ra UART để kiểm chứng ngay quỹ đạo MODE 2 (đi / về) */
+static void RunQueue_PrintSummary(void)
 {
-    uint16_t u = Ed_State(0U, 1U, DIR_N, EMODE_ORTHO);
-    /* Từ tường sau (0,0) (-BACK_FWD_MM) tới biên Bắc (0,0) = 90 + 54 = 144 mm; từ tâm ô = 90 mm */
-    const float start_pad = (MAZE_START_AT_BACK_WALL != 0)
-                                ? ((0.5f * MAZE_CELL_MM) + BACK_FWD_MM)
-                                : (0.5f * MAZE_CELL_MM);
-    float    acc_dist     = start_pad;
-    float    acc_edge_off = start_pad;
+    static const char *const cn[CURVE_COUNT] = { "SS90", "SS180", "SD45", "DS45", "SD135", "DS135", "DD90", "SS90W" };
+    char     line[176];
+    uint16_t p = Str_Put(line, 0U, "[RQ] ");
+    uint16_t i;
+    for (i = 0U; (i < rq_len) && (p < (uint16_t)(sizeof(line) - 18U)); i++)
+    {
+        const RunSeg_t *s = &run_queue[i];
+        if (i > 0U)
+        {
+            p = Str_Put(line, p, ",");
+        }
+        if (s->kind == (uint8_t)RSEG_ARC)
+        {
+            p = Str_Put(line, p, (s->curve_type < (uint8_t)CURVE_COUNT) ? cn[s->curve_type] : "ARC");
+            p = Str_Put(line, p, (s->turn_dir > 0) ? "L" : "R");
+        }
+        else
+        {
+            p = Str_Put(line, p, (s->is_diag != 0U) ? "D" : "S");
+            p = Str_PutU16(line, p, (s->dist_mm > 0.0f) ? (uint16_t)(s->dist_mm + 0.5f) : 0U);
+        }
+    }
+    if (i < rq_len)
+    {
+        p = Str_Put(line, p, ",...");
+    }
+    Str_SendLine(line, p);
+}
+
+/* Biến chuỗi động tác act_seq[0..act_n-1] thành run_queue[] cho cả lượt đi SPEED_RUN lẫn lượt về RETURN.
+ * from_back_wall = true: trục bánh đứng tại -BACK_FWD_MM (+36 mm từ cạnh sau ô (sx,sy)), u bắt đầu tại (sx,sy,sh,ORTHO)
+ *                        -> cho phép vào ngay SD45 / SS90W từ ô xuất phát (pre_mm > 36 mm)!
+ * from_back_wall = false: trục bánh ở tâm ô (sx,sy), u bắt đầu tại biên ra (sx+dx, sy+dy, sh, ORTHO), acc_dist = 90 mm */
+static bool RunQueue_EmitFromActs(uint8_t sx, uint8_t sy, uint8_t sh, bool from_back_wall, MazePhase target_ph,
+                                  uint8_t prof_idx, float vmax_mms, const uint8_t *act_seq, uint16_t act_n)
+{
+    uint16_t u;
+    float    acc_dist;
+    float    acc_edge_off;
     uint8_t  acc_diag = 0U;
-    uint8_t  acc_cx = 0U;
-    uint8_t  acc_cy = 0U;
-    uint8_t  acc_ch = DIR_N;
+    uint8_t  acc_cx = sx;
+    uint8_t  acc_cy = sy;
+    uint8_t  acc_ch = sh;
     uint16_t i;
 
+    if (from_back_wall)
+    {
+        u            = Ed_State(sx, sy, sh, EMODE_ORTHO);
+        acc_dist     = -((0.5f * MAZE_CELL_MM) - BACK_FWD_MM);  /* -36 mm: đã qua cạnh sau (sx,sy) được 36 mm */
+        acc_edge_off = (0.5f * MAZE_CELL_MM) + BACK_FWD_MM;     /* +144 mm tới trung điểm biên phía trước của (sx,sy) */
+        rq_stat_cells = 0U;
+    }
+    else
+    {
+        u            = Ed_State(Cell_StepX(sx, sh, 1U), Cell_StepY(sy, sh, 1U), sh, EMODE_ORTHO);
+        acc_dist     = 0.5f * MAZE_CELL_MM;                     /* 90 mm từ tâm (sx,sy) tới biên ra */
+        acc_edge_off = 0.5f * MAZE_CELL_MM;
+        rq_stat_cells = 1U;
+    }
+
     rq_len = 0U;
-    rq_stat_cells = 1U;                         /* Bước qua biên (0,0)->(0,1) + nửa cuối vào tâm đích = 1 ô gốc */
     rq_stat_straights = 0U;
     rq_stat_turns90 = 0U;
     rq_stat_uturns = 0U;
@@ -1266,7 +1317,7 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
         uint8_t  exit_diag = 0U;
 
         Ed_Unpack(u, &ux, &uy, &ud, &um);
-        if (!Ed_Step(u, a, &u_next, &nc))
+        if (!Ed_Step(u, a, target_ph, &u_next, &nc))
         {
             return false;
         }
@@ -1281,6 +1332,10 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
         {
             const CurveSpec_t *sp = HW_CurveSpec(ct);
             acc_dist += sp->pre_mm;
+            if (acc_dist < -0.5f)
+            {
+                return false;
+            }
             if (acc_dist >= 0.5f)
             {
                 if (rq_len >= RUN_QUEUE_MAX) { return false; }
@@ -1296,7 +1351,7 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
                     .front_ref_mm     = (acc_diag != 0U) ? 0U : RunQueue_FrontRef(ct, sp, ux, uy, ud, acc_dist),
                     .dist_mm          = acc_dist,
                     .edge_off_mm      = acc_edge_off,
-                    .v_max_mms        = run_speed_mms,
+                    .v_max_mms        = vmax_mms,
                     .v_end_mms        = 0.0f
                 };
                 rq_len++;
@@ -1314,7 +1369,7 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
                 .heading_cardinal = ud,
                 .dist_mm          = (2.0f * sp->l_t_mm) + sp->l_c_mm,
                 .edge_off_mm      = 0.0f,
-                .v_max_mms        = fminf(HW_CurveRunSpeed(ct), run_speed_mms),
+                .v_max_mms        = fminf(HW_CurveSpeed(ct, prof_idx), vmax_mms),
                 .v_end_mms        = 0.0f
             };
             rq_len++;
@@ -1340,11 +1395,11 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
         u = u_next;
     }
 
-    /* Trạng thái kết thúc phải vào ô đích theo góc vuông góc EMODE_ORTHO để dừng đúng tâm ô và hướng lưới cho lượt về */
+    /* Trạng thái kết thúc phải vào ô đích của giai đoạn theo góc vuông góc EMODE_ORTHO để dừng đúng tâm ô */
     {
         uint8_t gx, gy, gd, gm;
         Ed_Unpack(u, &gx, &gy, &gd, &gm);
-        if ((gm != EMODE_ORTHO) || (!Cell_IsGoal(gx, gy)) || (rq_len >= RUN_QUEUE_MAX))
+        if ((gm != EMODE_ORTHO) || (!Cell_IsTarget(gx, gy, target_ph)) || (rq_len >= RUN_QUEUE_MAX))
         {
             return false;
         }
@@ -1360,22 +1415,35 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
             .heading_cardinal = gd,
             .dist_mm          = acc_dist,
             .edge_off_mm      = acc_edge_off,
-            .v_max_mms        = run_speed_mms,
+            .v_max_mms        = vmax_mms,
             .v_end_mms        = 0.0f
         };
         rq_len++;
         rq_stat_straights++;
-        rq_goal_x = gx;
-        rq_goal_y = gy;
-        rq_goal_h = gd;
+        rq_start_x   = sx;
+        rq_start_y   = sy;
+        rq_start_h   = sh;
+        rq_from_back = from_back_wall;
+        rq_goal_x    = gx;
+        rq_goal_y    = gy;
+        rq_goal_h    = gd;
     }
-    RunQueue_FinalizeSpeeds();
+    RunQueue_FinalizeSpeeds(prof_idx);
+    RunQueue_PrintSummary();
     return (rq_len > 0U);
 }
 
 #if (MAZE_WEIGHTED_PATH != 0)
-/* Giai đoạn 2B: Tìm đường tối ưu thời gian trên đồ thị cạnh (Edge-Graph Dijkstra, 3072 trạng thái) */
-__attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
+/* Kiểm tra động tác hợp lệ tại nút xuất phát áp tường sau u_start = (sx, sy, sh, ORTHO):
+ * chỉ cho các động tác có bước đầu đi thẳng theo sh và pre_mm > 36 mm (ORTHO, SD45_L/R, SS90W_L/R) */
+static bool Ed_AllowedFromBackStart(uint8_t a)
+{
+    return (a == EACT_ORTHO) || (a == EACT_SD45_L) || (a == EACT_SD45_R) || (a == EACT_SS90W_L) || (a == EACT_SS90W_R);
+}
+
+/* Giai đoạn 2B: Tìm đường tối ưu thời gian trên đồ thị cạnh (Edge-Graph Dijkstra, 3072 trạng thái) cho cả lượt đi & về */
+__attribute__((unused)) static bool Edge_Dijkstra_PlanEx(uint8_t sx, uint8_t sy, uint8_t sh, bool from_back_wall,
+                                                         MazePhase target_ph, uint8_t prof_idx, float vmax_mms)
 {
     uint16_t cost_tab[EACT_COUNT];
     uint8_t  act_rev[RUN_QUEUE_MAX];
@@ -1384,11 +1452,11 @@ __attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
     uint16_t u_start;
     uint16_t i;
 
-    if (!Map_CanPass(0U, 0U, DIR_N, false))
+    if (!Map_CanPass(sx, sy, sh, false))
     {
         return false;
     }
-    Ed_BuildCostTable(cost_tab);
+    Ed_BuildCostTable(cost_tab, prof_idx, vmax_mms);
     heap_mode = 1U;
     heap_sz   = 0U;
     for (i = 0U; i < ED_STATE_COUNT; i++)
@@ -1398,7 +1466,9 @@ __attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
         heap_pos[i] = HEAP_POS_NONE;
     }
 
-    u_start = Ed_State(0U, 1U, DIR_N, EMODE_ORTHO);
+    u_start = from_back_wall
+                  ? Ed_State(sx, sy, sh, EMODE_ORTHO)
+                  : Ed_State(Cell_StepX(sx, sh, 1U), Cell_StepY(sy, sh, 1U), sh, EMODE_ORTHO);
     ed_cost[u_start] = 0U;
     Heap_PushOrDecrease(u_start);
 
@@ -1410,7 +1480,7 @@ __attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
         uint8_t a;
 
         Ed_Unpack(u, &ux, &uy, &ud, &um);
-        if ((um == EMODE_ORTHO) && Cell_IsGoal(ux, uy))
+        if ((um == EMODE_ORTHO) && Cell_IsTarget(ux, uy, target_ph))
         {
             u_goal = u;
             break;
@@ -1419,7 +1489,11 @@ __attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
         {
             uint16_t v = 0U;
             uint8_t  nc = 0U;
-            if (Ed_Step(u, a, &v, &nc))
+            if (from_back_wall && (u == u_start) && (!Ed_AllowedFromBackStart(a)))
+            {
+                continue;
+            }
+            if (Ed_Step(u, a, target_ph, &v, &nc))
             {
                 const uint32_t cand = (uint32_t)c_u + (uint32_t)cost_tab[a];
                 if ((cand < (uint32_t)DIST_INF) && ((uint16_t)cand < ed_cost[v]))
@@ -1455,8 +1529,14 @@ __attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
         {
             act_fwd[i] = act_rev[n - 1U - i];
         }
-        return RunQueue_EmitFromActs(act_fwd, n);
+        return RunQueue_EmitFromActs(sx, sy, sh, from_back_wall, target_ph, prof_idx, vmax_mms, act_fwd, n);
     }
+}
+
+__attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
+{
+    return Edge_Dijkstra_PlanEx(0U, 0U, DIR_N, (MAZE_START_AT_BACK_WALL != 0),
+                                MAZE_PHASE_SPEED_RUN, MPROF_RUN, run_speed_mms);
 }
 #endif
 
@@ -1467,7 +1547,7 @@ static bool Diag_MatchStep(uint16_t u, uint8_t act_id, uint16_t idx, uint16_t to
 {
     uint16_t v = 0U;
     uint8_t  nc = 0U;
-    if (Ed_Step(u, act_id, &v, &nc) && ((uint16_t)(idx + nc) <= total))
+    if (Ed_Step(u, act_id, MAZE_PHASE_SPEED_RUN, &v, &nc) && ((uint16_t)(idx + nc) <= total))
     {
         uint8_t vx, vy, vd, vm;
         const uint16_t t_idx = (uint16_t)(idx + nc);
@@ -1553,10 +1633,12 @@ __attribute__((unused)) static bool Path_CompileDiagonal(void)
         return false;
     }
 
-    /* Biên dịch từ bước 1..m_steps (bước 0 đã đưa xe qua biên Bắc (0,0) vào (0,1,DIR_N,ORTHO)) */
+    /* Khi xuất phát áp tường sau (MAZE_START_AT_BACK_WALL = 1), bắt đầu từ u = (0,0,DIR_N,ORTHO), idx = 0 để mở khóa
+     * vào SD45 / SS90W ngay từ ô xuất phát; ngược lại bắt đầu từ (0,1,DIR_N,ORTHO), idx = 1 */
     {
-        uint16_t u = Ed_State(0U, 1U, DIR_N, EMODE_ORTHO);
-        uint16_t idx = 1U;
+        const bool from_back = (MAZE_START_AT_BACK_WALL != 0);
+        uint16_t u = from_back ? Ed_State(0U, 0U, DIR_N, EMODE_ORTHO) : Ed_State(0U, 1U, DIR_N, EMODE_ORTHO);
+        uint16_t idx = from_back ? 0U : 1U;
         uint16_t act_n = 0U;
 
         while (idx < m_steps)
@@ -1569,7 +1651,28 @@ __attribute__((unused)) static bool Path_CompileDiagonal(void)
             if (act_n >= RUN_QUEUE_MAX) { return false; }
             Ed_Unpack(u, &ux, &uy, &ud, &um);
 
-            if (um == EMODE_ORTHO)
+            if (from_back && (idx == 0U))
+            {
+                static const uint8_t start_diag[2]  = { EACT_SD45_L, EACT_SD45_R };
+                static const uint8_t start_ortho[3] = { EACT_SS90W_L, EACT_SS90W_R, EACT_ORTHO };
+                uint8_t k;
+                for (k = 0U; (k < 2U) && (chosen == EACT_NONE); k++)
+                {
+                    if (Diag_MatchStep(u, start_diag[k], idx, m_steps, px, py, pd, &v, &nc) &&
+                        Diag_CanCloseToOrtho(v, (uint16_t)(idx + nc), m_steps, px, py, pd))
+                    {
+                        chosen = start_diag[k];
+                    }
+                }
+                for (k = 0U; (k < 3U) && (chosen == EACT_NONE); k++)
+                {
+                    if (Diag_MatchStep(u, start_ortho[k], idx, m_steps, px, py, pd, &v, &nc))
+                    {
+                        chosen = start_ortho[k];
+                    }
+                }
+            }
+            else if (um == EMODE_ORTHO)
             {
                 static const uint8_t diag_entries[4] = { EACT_SD45_L, EACT_SD45_R, EACT_SD135_L, EACT_SD135_R };
                 static const uint8_t ortho_moves[7]  = {
@@ -1626,8 +1729,30 @@ __attribute__((unused)) static bool Path_CompileDiagonal(void)
             u = v;
             idx = (uint16_t)(idx + nc);
         }
-        return RunQueue_EmitFromActs(act_seq, act_n);
+        return RunQueue_EmitFromActs(0U, 0U, DIR_N, from_back, MAZE_PHASE_SPEED_RUN, MPROF_RUN, run_speed_mms, act_seq, act_n);
     }
+}
+
+static void RunQueue_BuildReturn(void)
+{
+    rq_return_built = true;
+    rq_ready        = false;
+    rq_len          = 0U;
+#if (MAZE_DIAG_SPEEDRUN != 0) && (MAZE_WEIGHTED_PATH != 0) && (MAZE_EDGE_DIJKSTRA != 0)
+    if (HW_SmoothCurveOn())
+    {
+        rq_ready = Edge_Dijkstra_PlanEx(rob_x, rob_y, rob_h, at_back_wall, MAZE_PHASE_RETURN,
+                                        MPROF_SEARCH, MAZE_RETURN_SPEED_MMS);
+        if (rq_ready)
+        {
+            HW_Print("MODE 2 QUAY VE: Edge-Graph Dijkstra\r\n");
+        }
+        else
+        {
+            HW_Print("MODE 2 QUAY VE: du phong Flood_Fill 3D\r\n");
+        }
+    }
+#endif
 }
 
 static void RunQueue_Build(void)
@@ -2403,16 +2528,16 @@ static void Turn_Toward(uint8_t d)
 static bool BackWall_CanGoStraight(void)
 {
     bool ok = false;
-    const bool run_queue = (maze_phase == MAZE_PHASE_SPEED_RUN) && rq_ready && (rob_x == 0U) && (rob_y == 0U) &&
-                           (rob_h == DIR_N) && HW_SmoothCurveOn();
+    const bool run_queue = ((maze_phase == MAZE_PHASE_SPEED_RUN) || (maze_phase == MAZE_PHASE_RETURN)) && rq_ready &&
+                           (rob_x == rq_start_x) && (rob_y == rq_start_y) && (rob_h == rq_start_h) && HW_SmoothCurveOn();
     if ((!Cell_IsTarget(rob_x, rob_y, maze_phase)) && (maze_phase != MAZE_PHASE_DONE) &&
         (!(Align_Due() && Map_HasWall(rob_x, rob_y, rob_h))))
     {
         if (run_queue)
         {
-            /* Khi xuất phát áp tường sau (MAZE_START_AT_BACK_WALL = 1), run_queue[0] đã cộng sẵn BACK_FWD_MM:
+            /* Khi run_queue[0] đã cộng sẵn BACK_FWD_MM (rq_from_back == true):
              * phóng thẳng từ tường sau không cần dừng giữa chừng ở tâm ô */
-            ok = (MAZE_START_AT_BACK_WALL != 0);
+            ok = rq_from_back;
         }
         else
         {
@@ -2455,8 +2580,13 @@ static void Decide(void)
             return;
         }
     }
+    /* 1a'. MODE 2 lượt chạy về: sau khi quay 180 (+ ép tường sau nếu có), dựng hàng đợi Edge_Dijkstra về (0,0) */
+    if ((maze_phase == MAZE_PHASE_RETURN) && (!rq_return_built) && (!Cell_IsTarget(rob_x, rob_y, maze_phase)))
+    {
+        RunQueue_BuildReturn();
+    }
     /* 1b. Đang áp tường sau (ngõ cụt): đi thẳng được thì đi luôn từ tường (4a, start_off_mm); mọi bước khác (quay, đích,
-     *     xong lượt, hàng đợi MODE 2, hết đường) -> tiến ra tâm ô trước rồi quyết định lại ở tâm. Xét TRƯỚC bước 2 để
+     *     xong lượt, hàng đợi MODE 2 chưa từ tường sau, hết đường) -> tiến ra tâm ô trước rồi quyết định lại ở tâm. Xét TRƯỚC bước 2 để
      *     Phase_Advance chỉ chạy 1 lần (ở lần quyết định tại tâm) */
     if (at_back_wall && (!BackWall_CanGoStraight()))
     {
@@ -2503,9 +2633,9 @@ static void Decide(void)
     }
     else
     {
-        /* 3b. MODE 2 chạy nhanh tới đích từ (0,0) hướng Bắc: phát hàng đợi quỹ đạo chéo & cua C^2 đã biên dịch sẵn */
-        if ((maze_phase == MAZE_PHASE_SPEED_RUN) && rq_ready && (rob_x == 0U) && (rob_y == 0U) &&
-            (rob_h == DIR_N) && HW_SmoothCurveOn())
+        /* 3b. MODE 2 chạy nhanh tới đích & lượt quay về: phát hàng đợi quỹ đạo chéo & cua C^2 đã biên dịch sẵn */
+        if (((maze_phase == MAZE_PHASE_SPEED_RUN) || (maze_phase == MAZE_PHASE_RETURN)) && rq_ready &&
+            (rob_x == rq_start_x) && (rob_y == rq_start_y) && (rob_h == rq_start_h) && HW_SmoothCurveOn())
         {
             at_back_wall = false;
             rq_ready = false;
@@ -2677,7 +2807,10 @@ void Maze_OnEnterDecide(uint8_t res)
             rob_y = rq_goal_y;
             rob_h = rq_goal_h;
             maze_stats.cells     = (uint16_t)(maze_stats.cells + rq_stat_cells);
-            maze_stats.run_cells = (uint16_t)(maze_stats.run_cells + rq_stat_cells);
+            if (maze_phase == MAZE_PHASE_SPEED_RUN)
+            {
+                maze_stats.run_cells = (uint16_t)(maze_stats.run_cells + rq_stat_cells);
+            }
             maze_stats.straights = (uint16_t)(maze_stats.straights + rq_stat_straights);
             maze_stats.turns90   = (uint16_t)(maze_stats.turns90 + rq_stat_turns90);
             maze_stats.uturns    = (uint16_t)(maze_stats.uturns + rq_stat_uturns);
@@ -2868,6 +3001,8 @@ static void Maze_ResetRun(void)
     act = ACT_NONE;
     st_curving = false;
     rq_ready = false;
+    rq_from_back = false;
+    rq_return_built = false;
     pending_uturn = false;
     pv_align = false;
     save_pending = false;
@@ -2921,10 +3056,13 @@ void Maze_StartReturn(void)
 {
     maze_phase = MAZE_PHASE_RETURN;
     act = ACT_NONE;
+    rq_ready = false;
+    rq_from_back = false;
+    rq_return_built = false;            /* Dựng hàng đợi Edge_Dijkstra về (0,0) ngay sau khi quay đầu 180 (+ ép tường) */
     at_back_wall = false;               /* 11/12/2026: quay đầu ở tâm ô đích trước khi về */
     st_start_off = 0.0f;
-    pending_uturn = true;               /* Lần quyết định tới: quay 180 độ trước, rồi đường ngắn nhất về (0,0) */
-    Flood_Fill(MAZE_PHASE_RETURN, false);           /* Tính 1 lần duy nhất cho cả pha quay về */
+    pending_uturn = true;               /* Lần quyết định tới: quay 180 độ trước, rồi Edge_Dijkstra về (0,0) */
+    Flood_Fill(MAZE_PHASE_RETURN, false);           /* Tính 1 lần duy nhất làm dự phòng 4 hướng */
 }
 
 void Maze_StartContinue(uint8_t x, uint8_t y, uint8_t h)
