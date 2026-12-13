@@ -47,6 +47,11 @@ const char *MM_ModeName(uint8_t m)
     static const char *const names[4] = { "?", "do tiep map cu", "chay nhanh + quay ve", "do map moi" };
     return (m < 4U) ? names[m] : "?";
 }
+const char *MM_Mode2AlgoName(uint8_t algo)
+{
+    static const char *const names[4] = { "?", "Edge-Graph Dijkstra", "Path_CompileDiagonal", "Flood_Fill 3D (4 huong)" };
+    return (algo < 4U) ? names[algo] : "?";
+}
 
 /* =====================================================================================================
  * 1. CÒI: mẫu = mảng thời lượng (ms) xen kẽ KÊU, NGHỈ, KÊU... Mỗi MM_Buzzer_Update: hết bước hiện tại -> mốc bước sau
@@ -122,23 +127,33 @@ void MM_Beep_Error(void)   { BUZZ(bz_error); }
 /* =====================================================================================================
  * 2. CHỌN MODE / BẮT ĐẦU LƯỢT / LƯU FLASH (luồng chính, xe đứng yên đã phanh)
  * =================================================================================================== */
-const char *MM_Mode_Validate(uint8_t count)
+const char *MM_Mode_Validate(uint8_t count, uint8_t r_count)
 {
-    const char *err = "che qua 3 lan (1 = MODE 1, 2 = MODE 2, 3 = MODE 3)";
+    const char *err = "che IR trai qua 3 lan (1 = MODE 1, 2 = MODE 2, 3 = MODE 3)";
     if ((count < (uint8_t)MODE_1) || (count > (uint8_t)MODE_3)) {
         /* 0 hoặc >= 4: không hợp lệ (che lố tay không xóa mất map) */
     } else if (imu_ready == 0U) {
         err = "IMU loi: MPU6500 khong tra loi (I2C)";
     } else if (motor_hw_ok == 0U) {
         err = "dong co bi khoa (CubeMX chua doi chan PB0/PA3)";
+    } else if ((count == (uint8_t)MODE_1) && (r_count != 0U)) {
+        err = "MODE 1 khong dung mat IR phai (chi che IR trai 1 lan)";
+    } else if ((count == (uint8_t)MODE_2) && (r_count > 3U)) {
+        err = "MODE 2 che IR phai qua 3 lan (0/1 = tang 1, 2 = tang 2, 3 = tang 3)";
     } else if (count == (uint8_t)MODE_3) {
-        err = NULL;                                /* Luôn hợp lệ: MM_Mode_Start xóa trắng bản đồ */
+        if (r_count == 0U) {
+            err = "MODE 3 chua xac nhan (can che IR phai 1 lan de xac nhan)";
+        } else if (r_count > 1U) {
+            err = "MODE 3 che IR phai qua 1 lan (chi che 1 lan de xac nhan)";
+        } else {
+            err = NULL;                            /* Đã xác nhận đúng 1 lần mắt phải -> cho chạy MODE 3 */
+        }
     } else if (Flash_LoadMap(&mm_rec) != FLASH_OK) {
-        err = "Flash trong, chua co map (che 3 lan = do moi)";
+        err = "Flash trong, chua co map (che 3 lan trai + 1 lan phai = do moi)";
     } else if ((count == (uint8_t)MODE_2) && ((mm_rec.flags & FLASH_MAP_HAS_PATH) == 0U)) {
         err = "map do, chua co duong toi dich (che 1 lan = do tiep)";
     } else if (!Maze_ImportMap(mm_rec.maze_map)) {
-        err = "map trong Flash hong (che 3 lan = do moi)";
+        err = "map trong Flash hong (che 3 lan trai + 1 lan phai = do moi)";
     } else if ((count == (uint8_t)MODE_2) && !Maze_HasPath()) {
         err = "map do, chua co duong toi dich (che 1 lan = do tiep)";
     } else {
@@ -243,7 +258,7 @@ void MM_LedCal_FromRecord(void)
     LedCal_PrintActive("tu Flash");
 }
 
-uint8_t MM_Mode_Start(uint8_t mode)
+uint8_t MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms)
 {
     uint8_t ok = 1U;
     if (mode == (uint8_t)MODE_1) {                 /* MM_Mode_Validate đã chép bản đồ Flash vào RAM */
@@ -261,8 +276,21 @@ uint8_t MM_Mode_Start(uint8_t mode)
         MM_Print(mm_msg);
         Maze_StartContinue(x, y, h);
     } else if (mode == (uint8_t)MODE_2) {
+        const uint8_t req = ((mode2_algo >= MAZE_M2_ALGO_DIJKSTRA) && (mode2_algo <= MAZE_M2_ALGO_FLOOD3D))
+                                ? mode2_algo
+                                : MAZE_M2_ALGO_DIJKSTRA;
+        Maze_SetSpeedRunAlgo(req);
+        Maze_SetSpeedRunSpeed(mode2_speed_mms);
         ok = (uint8_t)Maze_StartSpeedRun();
-        MM_Print(ok ? "MODE 2: chay nhanh toi dich\r\n" : "MODE 2: map khong co duong toi dich\r\n");
+        if (ok != 0U) {
+            const uint8_t used = Maze_GetSpeedRunAlgoUsed();
+            snprintf(mm_msg, sizeof(mm_msg), "MODE 2: chay nhanh %.1f m/s [chon tang %u, chay tang %u: %s, rq=%u]\r\n",
+                     (double)(Maze_GetSpeedRunSpeed() * 0.001f), (unsigned)req, (unsigned)used, MM_Mode2AlgoName(used),
+                     (unsigned)Maze_GetRunQueueLen());
+            MM_Print(mm_msg);
+        } else {
+            MM_Print("MODE 2: map khong co duong toi dich\r\n");
+        }
     } else {
         Maze_Init();                               /* MODE 3: xóa trắng, ghi 1 bản đồ trống đè bản cũ trong Flash */
         MM_Print("MODE 3: do map moi tu dau\r\n");
@@ -300,41 +328,58 @@ void MM_PrintBootInfo(void)
 /* =====================================================================================================
  * 3. KIỂM TRA THUẦN TRONG NGẮT TIM9 (đếm tick 2 ms, không HAL_GetTick, không gọi chuyển động / IMU)
  * =================================================================================================== */
-/* NÚT ẢO = MẮT IR TRÁI (adc_value[1] thô). 1 lần nhấn: > UI_IR_PRESS_RAW liên tục UI_DEBOUNCE_MS, trước đó đã bỏ tay
- * (< UI_IR_RELEASE_RAW). Bật nguồn mà tay đang che: chưa nhận (ui_armed = 0) */
-static uint8_t  ui_armed   = 0U;
-static uint8_t  ui_above   = 0U;
-static uint8_t  ui_down    = 0U;
-static uint32_t ui_t_above = 0U;
-void MM_UI_Debounce_ISR(uint32_t tick, uint32_t *evt)
+/* NÚT ẢO = MẮT IR TRÁI (adc_value[1]) VÀ MẮT IR PHẢI (adc_value[2]) thô. Cùng cơ chế chống dội:
+ * 1 lần nhấn = > press_raw liên tục UI_DEBOUNCE_MS, trước đó đã bỏ tay (< rel_raw).
+ * Bật nguồn mà tay đang che: chưa nhận (armed = 0) */
+typedef struct {
+    uint8_t  armed;
+    uint8_t  above;
+    uint8_t  down;
+    uint32_t t_above;
+} UiEyeState;
+static UiEyeState ui_eye_l = { 0U, 0U, 0U, 0U };
+static UiEyeState ui_eye_r = { 0U, 0U, 0U, 0U };
+
+static void UI_Eye_Debounce_ISR(uint16_t raw, uint16_t press_raw, uint16_t rel_raw, uint32_t tick, UiEyeState *s,
+                                uint32_t evt_press, uint32_t evt_rel, uint32_t *evt)
 {
-    const uint16_t raw = adc_value[1];
-    if (raw < UI_IR_RELEASE_RAW) {
-        if (ui_down != 0U) {
-            *evt |= EVT_UI_IR_RELEASED;
-            ui_down = 0U;
+    if (raw < rel_raw) {
+        if (s->down != 0U) {
+            *evt |= evt_rel;
+            s->down = 0U;
         }
-        ui_armed = 1U;
-        ui_above = 0U;
-    } else if ((raw > UI_IR_PRESS_RAW) && (ui_armed != 0U)) {
-        if (ui_above == 0U) {
-            ui_above   = 1U;
-            ui_t_above = tick;
-        } else if ((tick - ui_t_above) >= HSM_TICKS(UI_DEBOUNCE_MS)) {
-            ui_armed = 0U;
-            ui_above = 0U;
-            ui_down  = 1U;
-            *evt |= EVT_UI_IR_PRESSED;
+        s->armed = 1U;
+        s->above = 0U;
+    } else if ((raw > press_raw) && (s->armed != 0U)) {
+        if (s->above == 0U) {
+            s->above   = 1U;
+            s->t_above = tick;
+        } else if ((tick - s->t_above) >= HSM_TICKS(UI_DEBOUNCE_MS)) {
+            s->armed = 0U;
+            s->above = 0U;
+            s->down  = 1U;
+            *evt |= evt_press;
         } else {
             /* Đang chờ đủ thời gian chống nhiễu */
         }
     } else {
-        ui_above = 0U;
+        s->above = 0U;
     }
+}
+void MM_UI_Debounce_ISR(uint32_t tick, uint32_t *evt)
+{
+    UI_Eye_Debounce_ISR(adc_value[1], UI_IR_PRESS_RAW, UI_IR_RELEASE_RAW, tick, &ui_eye_l, EVT_UI_IR_PRESSED,
+                        EVT_UI_IR_RELEASED, evt);
+    UI_Eye_Debounce_ISR(adc_value[2], UI_IR_R_PRESS_RAW, UI_IR_R_RELEASE_RAW, tick, &ui_eye_r, EVT_UI_R_IR_PRESSED,
+                        EVT_UI_R_IR_RELEASED, evt);
 }
 uint8_t MM_HandOnLeftEye(void)
 {
     return (uint8_t)(adc_value[1] >= UI_IR_RELEASE_RAW);
+}
+uint8_t MM_HandOnRightEye(void)
+{
+    return (uint8_t)(adc_value[2] >= UI_IR_R_RELEASE_RAW);
 }
 /* Bánh quay NHANH HƠN tốc độ đặt (theo chiều đang chạy) quá PICKUP_ENC_OVERSPEED_MMS = mất tải (nhấc lên, bánh quay tự
  * do). Va tường / kẹt bánh làm bánh CHẬM lại nên không nhầm. 08/12/2026: bỏ qua khi bánh đang giảm tốc / phanh (|ref|

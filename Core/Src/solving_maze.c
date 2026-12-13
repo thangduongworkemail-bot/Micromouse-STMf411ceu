@@ -81,6 +81,9 @@ static uint16_t  ed_back[ED_STATE_COUNT];       /* Gói (parent_state << 4) | ac
 static RunSeg_t  run_queue[RUN_QUEUE_MAX];
 static uint16_t  rq_len = 0U;
 static bool      rq_ready = false;
+static uint8_t   rq_algo_req  = MAZE_M2_ALGO_DIJKSTRA;  /* Thuật toán MODE 2 được chọn qua nút ảo mắt phải (1 / 2 / 3) */
+static uint8_t   rq_algo_used = MAZE_M2_ALGO_FLOOD3D;   /* Thuật toán MODE 2 thực tế dùng sau khi biên dịch */
+static float     run_speed_mms = MAZE_RUN_SPEED_MMS;    /* Vận tốc thẳng tối đa MODE 2 (1500 / 2000 / 2500 mm/s) */
 static uint8_t   rq_goal_x = 0U;
 static uint8_t   rq_goal_y = 0U;
 static uint8_t   rq_goal_h = DIR_N;
@@ -1114,7 +1117,7 @@ static void Ed_BuildCostTable(uint16_t cost_tab[EACT_COUNT])
         CURVE_SS90,      /* EACT_DIAG (không dùng) */
         CURVE_DS45,      CURVE_DS135,     CURVE_DD90
     };
-    const float v0 = fminf(MAZE_RUN_SPEED_MMS, 1750.0f);  /* Vận tốc hành trình tham chiếu thực tế */
+    const float v0 = fminf(run_speed_mms, 1750.0f);  /* Vận tốc hành trình tham chiếu thực tế */
     const float ad = fmaxf(HW_RunDecel(), 1000.0f);
     uint8_t a;
 
@@ -1234,8 +1237,12 @@ static uint8_t RunQueue_FrontRef(CurveType_t ct, const CurveSpec_t *sp, uint8_t 
 static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
 {
     uint16_t u = Ed_State(0U, 1U, DIR_N, EMODE_ORTHO);
-    float    acc_dist = 0.5f * MAZE_CELL_MM;    /* 90 mm từ tâm (0,0) tới biên Bắc (0,0) */
-    float    acc_edge_off = 0.5f * MAZE_CELL_MM;/* Từ tâm (0,0) tới trung điểm biên đầu tiên = 90 mm */
+    /* Từ tường sau (0,0) (-BACK_FWD_MM) tới biên Bắc (0,0) = 90 + 54 = 144 mm; từ tâm ô = 90 mm */
+    const float start_pad = (MAZE_START_AT_BACK_WALL != 0)
+                                ? ((0.5f * MAZE_CELL_MM) + BACK_FWD_MM)
+                                : (0.5f * MAZE_CELL_MM);
+    float    acc_dist     = start_pad;
+    float    acc_edge_off = start_pad;
     uint8_t  acc_diag = 0U;
     uint8_t  acc_cx = 0U;
     uint8_t  acc_cy = 0U;
@@ -1289,7 +1296,7 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
                     .front_ref_mm     = (acc_diag != 0U) ? 0U : RunQueue_FrontRef(ct, sp, ux, uy, ud, acc_dist),
                     .dist_mm          = acc_dist,
                     .edge_off_mm      = acc_edge_off,
-                    .v_max_mms        = MAZE_RUN_SPEED_MMS,
+                    .v_max_mms        = run_speed_mms,
                     .v_end_mms        = 0.0f
                 };
                 rq_len++;
@@ -1307,7 +1314,7 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
                 .heading_cardinal = ud,
                 .dist_mm          = (2.0f * sp->l_t_mm) + sp->l_c_mm,
                 .edge_off_mm      = 0.0f,
-                .v_max_mms        = fminf(HW_CurveRunSpeed(ct), MAZE_RUN_SPEED_MMS),
+                .v_max_mms        = fminf(HW_CurveRunSpeed(ct), run_speed_mms),
                 .v_end_mms        = 0.0f
             };
             rq_len++;
@@ -1353,7 +1360,7 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
             .heading_cardinal = gd,
             .dist_mm          = acc_dist,
             .edge_off_mm      = acc_edge_off,
-            .v_max_mms        = MAZE_RUN_SPEED_MMS,
+            .v_max_mms        = run_speed_mms,
             .v_end_mms        = 0.0f
         };
         rq_len++;
@@ -1625,20 +1632,66 @@ __attribute__((unused)) static bool Path_CompileDiagonal(void)
 
 static void RunQueue_Build(void)
 {
-    rq_ready = false;
-    rq_len   = 0U;
+    rq_ready     = false;
+    rq_len       = 0U;
+    rq_algo_used = MAZE_M2_ALGO_FLOOD3D;
 #if (MAZE_DIAG_SPEEDRUN != 0)
-    if (HW_SmoothCurveOn())
+    if (HW_SmoothCurveOn() && (rq_algo_req != MAZE_M2_ALGO_FLOOD3D))
     {
+        if (rq_algo_req == MAZE_M2_ALGO_DIJKSTRA)
+        {
 #if (MAZE_WEIGHTED_PATH != 0) && (MAZE_EDGE_DIJKSTRA != 0)
-        rq_ready = Edge_Dijkstra_Plan();
+            rq_ready = Edge_Dijkstra_Plan();
+            if (rq_ready)
+            {
+                rq_algo_used = MAZE_M2_ALGO_DIJKSTRA;
+            }
 #endif
+        }
         if (!rq_ready)
         {
             rq_ready = Path_CompileDiagonal();
+            if (rq_ready)
+            {
+                rq_algo_used = MAZE_M2_ALGO_COMPILE;
+            }
         }
     }
 #endif
+}
+
+void Maze_SetSpeedRunAlgo(uint8_t algo)
+{
+    if ((algo >= MAZE_M2_ALGO_DIJKSTRA) && (algo <= MAZE_M2_ALGO_FLOOD3D))
+    {
+        rq_algo_req = algo;
+    }
+    else
+    {
+        rq_algo_req = MAZE_M2_ALGO_DIJKSTRA;
+    }
+}
+
+uint8_t Maze_GetSpeedRunAlgoUsed(void)
+{
+    return rq_algo_used;
+}
+
+void Maze_SetSpeedRunSpeed(float speed_mms)
+{
+    if ((speed_mms >= 400.0f) && (speed_mms <= 3000.0f))
+    {
+        run_speed_mms = speed_mms;
+    }
+    else
+    {
+        run_speed_mms = MAZE_RUN_SPEED_MMS;
+    }
+}
+
+float Maze_GetSpeedRunSpeed(void)
+{
+    return run_speed_mms;
 }
 
 uint16_t Maze_GetRunQueueLen(void)
@@ -1667,7 +1720,7 @@ static float Phase_Speed(MazePhase ph)
     float v = MAZE_SEARCH_SPEED_MMS;
     if (ph == MAZE_PHASE_SPEED_RUN)
     {
-        v = MAZE_RUN_SPEED_MMS;
+        v = run_speed_mms;
     }
     else if (ph == MAZE_PHASE_RETURN)
     {
@@ -2353,11 +2406,20 @@ static bool BackWall_CanGoStraight(void)
     const bool run_queue = (maze_phase == MAZE_PHASE_SPEED_RUN) && rq_ready && (rob_x == 0U) && (rob_y == 0U) &&
                            (rob_h == DIR_N) && HW_SmoothCurveOn();
     if ((!Cell_IsTarget(rob_x, rob_y, maze_phase)) && (maze_phase != MAZE_PHASE_DONE) &&
-        (!(Align_Due() && Map_HasWall(rob_x, rob_y, rob_h))) && (!run_queue))
+        (!(Align_Due() && Map_HasWall(rob_x, rob_y, rob_h))))
     {
-        const bool opt = Phase_Optimistic(maze_phase);
-        Plan_EnsureDist(maze_phase, opt);
-        ok = (Plan_BestDir(rob_x, rob_y, rob_h, opt) == rob_h);
+        if (run_queue)
+        {
+            /* Khi xuất phát áp tường sau (MAZE_START_AT_BACK_WALL = 1), run_queue[0] đã cộng sẵn BACK_FWD_MM:
+             * phóng thẳng từ tường sau không cần dừng giữa chừng ở tâm ô */
+            ok = (MAZE_START_AT_BACK_WALL != 0);
+        }
+        else
+        {
+            const bool opt = Phase_Optimistic(maze_phase);
+            Plan_EnsureDist(maze_phase, opt);
+            ok = (Plan_BestDir(rob_x, rob_y, rob_h, opt) == rob_h);
+        }
     }
     return ok;
 }
@@ -2445,6 +2507,7 @@ static void Decide(void)
         if ((maze_phase == MAZE_PHASE_SPEED_RUN) && rq_ready && (rob_x == 0U) && (rob_y == 0U) &&
             (rob_h == DIR_N) && HW_SmoothCurveOn())
         {
+            at_back_wall = false;
             rq_ready = false;
             act = ACT_RUN_QUEUE;
             maze_report = MAZE_STATE_MOVE_STRAIGHT;
@@ -2808,7 +2871,12 @@ static void Maze_ResetRun(void)
     pending_uturn = false;
     pv_align = false;
     save_pending = false;
+#if (MAZE_START_AT_BACK_WALL != 0)
+    /* Đặt xe xuất phát ở (0,0) hướng Bắc với đuôi áp sát tường sau (-BACK_FWD_MM = -54 mm) cho cả MODE 1/2/3 */
+    at_back_wall = ((rob_x == 0U) && (rob_y == 0U) && (rob_h == DIR_N));
+#else
     at_back_wall = false;               /* 11/12/2026: lượt mới, xe đặt ở tâm ô */
+#endif
     st_start_off = 0.0f;
     turns_since_align = 0U;
     rec_n = 0U;

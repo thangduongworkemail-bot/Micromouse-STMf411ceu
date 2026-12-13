@@ -50,6 +50,12 @@
  * Tay sát mắt (< 1 cm) đọc >= ~3850 */
 #define UI_IR_PRESS_RAW          3300U     /* > mức này = đang nhấn (đưa tay sát mắt trái, mép thân ~1.4 cm) */
 #define UI_IR_RELEASE_RAW        2700U     /* < mức này = đã bỏ tay (mép thân > ~2.2 cm); bỏ tay rồi mới nhận lần nhấn tiếp */
+/* NÚT ẢO BÊN PHẢI = MẮT IR PHẢI (adc_value[2], cùng cơ chế chống dội với mắt trái):
+ *   - MODE 2 (che trái 2 lần): che phải 0 / 1 lần = tầng 1 (Edge-Graph Dijkstra), 2 lần = tầng 2 (Path_CompileDiagonal),
+ *     3 lần = tầng 3 (Flood_Fill 3D 4 hướng), >= 4 lần = lỗi
+ *   - MODE 3 (che trái 3 lần): BẮT BUỘC che phải đúng 1 lần để xác nhận (0 hoặc >= 2 lần = báo lỗi, không xóa map) */
+#define UI_IR_R_PRESS_RAW        UI_IR_PRESS_RAW
+#define UI_IR_R_RELEASE_RAW      UI_IR_RELEASE_RAW
 #define UI_DEBOUNCE_MS           30U       /* Trên ngưỡng liên tục chừng này mới tính 1 lần nhấn (chống nhiễu) */
 #define UI_BEEP_MS               BUZZ_ON_MS /* Mỗi lần che: còi kêu 1 tiếng chừng này */
 #define UI_BEEP_GAP_MS           300U      /* Che lúc còi đang kêu: lặng chừng này rồi mới kêu tiếng mới (đếm được) */
@@ -64,7 +70,10 @@
 #define GOAL_BEEP_GAP_MS         500U
 #define ERROR_BEEP_MS            BUZZ_ON_MS /* Lỗi ("tít tít tít"): chọn mode không hợp lệ, kẹt / lệch hướng lúc chạy... */
 #define ERROR_BEEP_GAP_MS        150U      /* Nghỉ giữa 2 bíp lỗi (3 bíp dồn dập, khác nhịp 300ms lúc đếm che) */
-/* ===== MODE 1 ===== */
+/* Tốc độ chạy nhanh MODE 2 chọn ở bước 2 bằng mắt IR trái (sau tiếng bíp chốt cấu hình MODE 2) */
+#define MODE2_SPEED_1_MMS        1500.0f   /* Che IR trái 1 lần: 1.5 m/s */
+#define MODE2_SPEED_2_MMS        2000.0f   /* Che IR trái 2 lần: 2.0 m/s */
+#define MODE2_SPEED_3_MMS        2500.0f   /* Che IR trái 3 lần: 2.5 m/s */
 #define MODE1_START_AT_SAVED_POS 0         /* 0: dò tiếp từ ô xuất phát (0,0) hướng Bắc. 1: từ ô / hướng lưu cuối cùng
                                               trong Flash (phải đặt xe đúng ô, đúng hướng đó - in qua UART) */
 
@@ -122,10 +131,9 @@ void        MM_Beep_Press(void);                /* 1 tiếng đếm che mắt tr
 void        MM_Beep_Confirm(void);              /* MODE 3: 1 tiếng dài */
 void        MM_Beep_Goal(void);                 /* MODE 2 tới đích: 2 nhịp */
 void        MM_Beep_Error(void);                /* "tít tít tít" */
-const char *MM_Mode_Validate(uint8_t count);    /* Kiểm tra an toàn số lần che (xe đứng yên). NULL = hợp lệ (MODE 1/2: map
-                                                   Flash đã chép vào RAM), khác NULL = lý do không chạy */
-uint8_t     MM_Mode_Start(uint8_t mode);        /* Bắt đầu lượt (Maze_Init / StartContinue / StartSpeedRun; MODE 3 ghi map
-                                                   trống vào Flash). 0: MODE 2 không có đường */
+const char *MM_Mode_Validate(uint8_t count, uint8_t r_count);  /* Kiểm tra an toàn số lần che mắt trái + phải (xe đứng yên).
+                                                                  NULL = hợp lệ (MODE 1/2: map Flash đã chép vào RAM) */
+uint8_t     MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms);  /* Bắt đầu lượt (MODE 2 dùng algo + speed). 0: không có đường */
 void        MM_Save_Map(uint8_t reason);        /* FLASH_SAVE_*, chỉ khi xe đứng yên; FEAT_FLASH_AUTOSAVE tắt: bỏ qua */
 /* MỐC LED GIỮA Ô (pid.h LEDCAL_*, 01/12/2026): chỉ MODE 3 đo lại; mọi bản ghi Flash mang theo; MODE 1 / 2 và lúc bật nguồn
  * nạp từ Flash. Không hợp lệ -> giữ mốc đang có (Flash / mặc định 44 mm) */
@@ -134,12 +142,14 @@ void        MM_LedCal_FromRecord(void);         /* Từ bản ghi Flash vừa đ
 void        MM_PrintBootInfo(void);             /* Lỗi phần cứng + Flash có map không (lúc khởi động) */
 const char *MM_DirName(uint8_t h);
 const char *MM_ModeName(uint8_t m);
-void        MM_UI_Debounce_ISR(uint32_t tick, uint32_t *evt);   /* Mắt IR trái -> EVT_UI_IR_PRESSED / _RELEASED */
+const char *MM_Mode2AlgoName(uint8_t algo);     /* Tên ngắn của thuật toán MODE 2 (tầng 1 / 2 / 3) */
+void        MM_UI_Debounce_ISR(uint32_t tick, uint32_t *evt);   /* Mắt IR trái + phải -> EVT_UI_*_IR_PRESSED / _RELEASED */
 uint8_t     MM_EncSlip_ISR(uint8_t active);     /* 1: bánh nhanh hơn vận tốc đặt quá PICKUP_ENC_OVERSPEED_MMS liên tục
                                                    PICKUP_ENC_MS (mất tải). active = 0: xóa bộ đếm */
 void        MM_Still_Restart_ISR(void);         /* Chụp mốc IR / encoder cho kiểm tra đứng yên */
 uint8_t     MM_Still_Holding_ISR(void);         /* 1: vẫn đứng yên so với mốc (IR, bánh, rung gia tốc, gyro) */
 uint8_t     MM_HandOnLeftEye(void);             /* 1: tay còn che mắt IR trái (>= UI_IR_RELEASE_RAW) */
+uint8_t     MM_HandOnRightEye(void);            /* 1: tay còn che mắt IR phải (>= UI_IR_R_RELEASE_RAW) */
 #endif
 
 #endif /* MODE_MANAGER_H */

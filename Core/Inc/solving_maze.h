@@ -37,6 +37,12 @@
 #define MAZE_GOAL_LO              7U         /* Đích khi thi = 4 ô tâm: x, y trong [MAZE_GOAL_LO, MAZE_GOAL_HI] */
 #define MAZE_GOAL_HI              8U
 #define MAZE_START_EAST_WALL      1          /* 1: luật thi - ô xuất phát (0,0) có tường phía Đông (3 phía kín) */
+#ifndef MAZE_START_AT_BACK_WALL
+#define MAZE_START_AT_BACK_WALL   1          /* 1: đặt xe xuất phát ở (0,0) hướng Bắc với ĐUÔI ÁP SÁT TƯỜNG SAU
+                                                (-BACK_FWD_MM = -54 mm) cho cả MODE 1/2/3 -> 2 mắt bên nhìn đúng giữa
+                                                lòng vách (0,0) (+37.5 mm, không lọt cột góc / ô (0,1)), khóa góc 0 độ
+                                                & vị trí dọc chính xác, LED CAL MODE 3 chuẩn và thêm 54 mm đà đề-pa */
+#endif
 
 /* 11/12/2026 (người dùng): CHẠY THỬ MODE 1/2/3 THẬT TRONG MÊ CUNG NHỎ 5 x 4 Ô (sàn nhà), đích = 1 ô đánh dấu X.
  * Bản đồ vẫn 16 x 16: mê cung nhỏ nằm ở góc (0,0), vách bao của nó xe tự dò ra (ngoài vách là ô không tới được).
@@ -211,6 +217,13 @@
 #ifndef MAZE_EDGE_DIJKSTRA
 #define MAZE_EDGE_DIJKSTRA        1
 #endif
+/* Chọn thuật toán MODE 2 lúc chạy (nút ảo mắt IR phải):
+ *   1 (mặc định khi che phải 0 hoặc 1 lần): Tầng 1 — Edge-Graph Dijkstra (3072 trạng thái, 15 động tác)
+ *   2 (che phải 2 lần)                    : Tầng 2 — Trượt cửa sổ Path_CompileDiagonal trên đường 4 hướng
+ *   3 (che phải 3 lần)                    : Tầng 3 — Flood_Fill 3D có trọng số 4 hướng (không chạy chéo) */
+#define MAZE_M2_ALGO_DIJKSTRA     1U
+#define MAZE_M2_ALGO_COMPILE      2U
+#define MAZE_M2_ALGO_FLOOD3D      3U
 #define RUN_QUEUE_MAX             128U
 
 typedef enum
@@ -334,6 +347,10 @@ bool      Maze_IsExplored(void);       /* Đường ngắn nhất đã chắc ch
 void      Maze_ExportMap(uint8_t out[MAZE_CELLS]);       /* Chép bản đồ RAM ra (byte ô x*MAZE_SIZE+y) */
 bool      Maze_ImportMap(const uint8_t in[MAZE_CELLS]);  /* Nạp bản đồ vào RAM. false: dữ liệu sai (giữ bản đồ cũ) */
 bool      Maze_HasPath(void);          /* Đã có đường ngắn nhất xuất phát -> đích CHỈ qua cạnh đã biết */
+void      Maze_SetSpeedRunAlgo(uint8_t algo);   /* Chọn thuật toán MODE 2: MAZE_M2_ALGO_DIJKSTRA / _COMPILE / _FLOOD3D */
+uint8_t   Maze_GetSpeedRunAlgoUsed(void);       /* Thuật toán MODE 2 thực tế đang dùng sau khi Maze_StartSpeedRun() chạy */
+void      Maze_SetSpeedRunSpeed(float speed_mms); /* Đặt vận tốc thẳng tối đa MODE 2 (vd 1500 / 2000 / 2500 mm/s) */
+float     Maze_GetSpeedRunSpeed(void);
 bool      Maze_StartSpeedRun(void);    /* MODE 2: xe ở (0,0) hướng Bắc, chạy nhanh tới đích. false: chưa có đường */
 void      Maze_StartReturn(void);      /* Đang ở đích: quay 180 rồi chạy đường ngắn nhất về (0,0) */
 void      Maze_GetPose(uint8_t *x, uint8_t *y, uint8_t *h);   /* Ô + hướng hiện tại (0 Bắc 1 Đông 2 Nam 3 Tây) */

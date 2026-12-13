@@ -65,6 +65,7 @@ enum {
     ST_UI_BEEP_COUNT     = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x01),
     ST_UI_WAIT_WINDOW    = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x02),
     ST_UI_VALIDATE       = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x03),
+    ST_UI_M2_WAIT_SPEED  = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x04), /* MODE 2: chốt xong, đợi IR trái chọn tốc độ (1=1.5, 2=2.0, 3=2.5 m/s) */
     ST_PREP_WAIT_SAFE    = HSM_STATE(SUPER_STANDBY, GRP_STBY_PREPARE, 0x01),
     ST_PREP_ZERO_GYRO    = HSM_STATE(SUPER_STANDBY, GRP_STBY_PREPARE, 0x02),
     /* ACTIVE_RUN: lưới an toàn chung (lỗi an toàn -> ST_PAUSE_SAVE) */
@@ -139,6 +140,8 @@ enum {
 #define EVT_UI_IR_RELEASED       (1UL << 5)   /* Bỏ tay khỏi mắt IR trái */
 #define EVT_STILL_3S_DONE        (1UL << 6)   /* Đứng yên liên tục PAUSE_STILL_MS ở ST_PAUSE_HOLD_3S */
 #define EVT_GYRO_ZERO_DONE       (1UL << 7)   /* Zero gyro Z không chặn xong (được / không) */
+#define EVT_UI_R_IR_PRESSED      (1UL << 8)   /* Che mắt IR phải (đã chống dội) */
+#define EVT_UI_R_IR_RELEASED     (1UL << 9)   /* Bỏ tay khỏi mắt IR phải */
 
 /* ===== 4. LỆNH (cmd_flags: chỉ main bật -> bộ phân xử ăn và xóa; lệnh không hợp với trạng thái hiện tại bị bỏ) ===== */
 #define CMD_BOOT_DONE            (1UL << 0)
@@ -257,6 +260,10 @@ typedef struct {
 
     /* Thêm ngoài đặc tả (đều là DỮ LIỆU, không phải trạng thái) */
     volatile uint8_t      ui_count;            /* Số lần che mắt trái (bộ phân xử đếm) */
+    volatile uint8_t      ui_r_count;          /* Số lần che mắt phải trong cửa sổ chọn mode */
+    volatile uint8_t      ui_stage;            /* 0: chọn mode (+ tầng/xác nhận), 1: MODE 2 chọn tốc độ bằng mắt trái */
+    volatile uint8_t      mode2_algo;          /* Thuật toán MODE 2: 1=Dijkstra, 2=CompileDiag, 3=Flood3D */
+    volatile float        mode2_speed_mms;     /* Vận tốc chạy nhanh MODE 2 (1500 / 2000 / 2500 mm/s) */
     volatile uint8_t      err_code;            /* ERR_* */
     volatile uint8_t      chain_status;        /* CHAIN_* */
     volatile uint8_t      gyro_zero_result;    /* Kết quả zero gyro gần nhất (HAL_OK / HAL_BUSY / HAL_TIMEOUT) */
