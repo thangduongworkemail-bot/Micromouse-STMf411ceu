@@ -87,7 +87,7 @@ sequenceDiagram
     MAIN->>MZ: Maze_OnEnterDecide -> Decide gửi lệnh chạy
 ```
 
-## 3. Chạy thẳng, `Wall_Avoid`, đọc tường (105,0 mm) và cua cong nối tiếp
+## 3. Chạy thẳng, `Wall_Avoid`, đọc tường (115 mm) và cua cong nối tiếp
 
 ```mermaid
 sequenceDiagram
@@ -99,30 +99,30 @@ sequenceDiagram
 
     MZ->>PID: Motion_SetProfile (MPROF_SEARCH dò / MPROF_RUN chạy nhanh)
     MZ->>HSM: Straight_Send (trừ 10 mm nếu tường trước đã biết) -> HW_Straight -> CMD_REQ_STRAIGHT
-    HSM->>PID: Motion_LoadStraight -> ST_STRAIGHT_CRUISE
+    HSM->>PID: Motion_LoadStraight(..., start_off_mm) -> ST_STRAIGHT_CRUISE
     loop mỗi 2 ms
-        PID->>PID: Wall_FrameSlew xả dần wf_pending_deg (<= 0.12 độ/2 ms), PostEdge_Update đồng bộ cạnh cột
+        PID->>PID: Wall_FrameSlew xả dần wf_pending_deg (<= 0.12 độ/2 ms), PostEdge_Update đồng bộ cạnh mất tường, SideWallHold_Update chốt vách bên ô k (125-115 / 180-115 mm)
         PID->>PID: v = min(Stop_Profile, điểm hãm, trần động cơ, trần trước tường)
         PID->>PID: Wall_FrameUpdate (nếu dọc vách <= 70 mm) tích lũy wf_pending_deg
-        PID->>PID: w = PD giữ hướng + Wall_CenterOffset (vùng chết 10/3 mm) + Wall_Avoid, kẹp bám ngang khi v >= 200
+        PID->>PID: w = PD giữ hướng + Straight_HeadI + Wall_CenterOffset (vùng chết 10 mm) + Wall_Avoid (khe đo 30 mm), kẹp bám ngang khi v >= 200
     end
-    MZ->>HSM: Maze_SenseWalls_OnStraight - HW_Traveled đạt k x 180 - 105.0 mm
+    MZ->>HSM: Maze_SenseWalls_OnStraight - HW_Traveled đạt k x 180 - 115 mm
     opt không phải MODE 2 (Phase_ReadOnlyMap = false)
-        MZ->>IR: HW_LeftWall / HW_RightWall (<= 80 mm), HW_FrontIR (> 400)
+        MZ->>PID: HW_SideWallHold(k) (dự phòng HW_Left/RightWallMed <= 80 mm), HW_FrontMM (< 200 mm)
         MZ->>MZ: Straight_SenseCell ghi cạnh chưa biết (bật plan_dirty)
     end
-    MZ->>MZ: Straight_Replan: Dijkstra 3D (có cache), Plan_BestDir
+    MZ->>MZ: Straight_Replan: Dijkstra 3D (có cache), Plan_BestDir (ô đích khi dò map: Explore_PassGoal, không dừng)
     alt hướng tốt nhất vẫn đi thẳng
         MZ->>HSM: HW_Straight(want x 180 - 10*tường, slow mới) -> CMD_REQ_STRAIGHT
         HSM->>PID: Motion_UpdateStraight
     else rẽ trái hoặc phải tại ô k
-        MZ->>HSM: HW_ChainCurve(dir, k x 180, m x 180) -> CMD_REQ_CURVE (chain_status = PENDING)
-        HSM->>PID: Motion_ChainCurve (room >= -6.0 mm) -> CHAIN_ACCEPTED, ST_CURVE_ENTRY
-        PID->>PID: Curve_Update pha A: PostEdge_Update, kiểm tra mắt bên phía rẽ tại 91.5 mm (<= 80 mm)
-        PID->>PID: Curve_Update pha B (ST_CURVE_ARC): khởi tạo y0 từ vách lưng, cung 130 mm (D = 76.0 mm) theo bảng hồ sơ
+        MZ->>HSM: HW_ChainCurve(dir, k x 180, m x 180, wide, emg, force) -> CMD_REQ_CURVE (chain_status = PENDING)
+        HSM->>PID: Motion_ChainCurve (room >= -6.0 mm; force: không xét tốc độ) -> CHAIN_ACCEPTED, ST_CURVE_ENTRY
+        PID->>PID: Curve_Update pha A: PostEdge_Update, kiểm tra mắt bên phía rẽ tại CURVE_SENSE_BEFORE_MM (<= 80 mm), Wall_Avoid khe 23 mm
+        PID->>PID: Curve_Update pha B (ST_CURVE_ARC): khởi tạo y0 từ vách lưng (không có: 0), cung 140 mm (D = 81.8 mm) theo bảng hồ sơ
         PID->>HSM: hết cung -> EVT_PHASE_DONE
         HSM->>PID: Motion_LoadChainExit (chiếu ds_exit, PostEdge_Reset) -> ST_STRAIGHT_CRUISE hướng mới, cv_exits tăng
-        MZ->>MZ: thấy HW_CurveExits đổi -> Straight_FromCorner, đoạn mới từ ô góc
+        MZ->>MZ: thấy HW_CurveExits đổi -> Straight_FromCorner, đoạn mới từ ô góc (ô 1 đọc bằng trung vị; phải rẽ ngay: cua khẩn cấp emg)
     else quay đầu hoặc tới ô đích (hoặc CHAIN_REFUSED)
         MZ->>HSM: HW_Straight(k x 180 - 10*tường, 0)
         PID->>PID: EVT_PHASE_DONE -> ST_STRAIGHT_BRAKE (<= 2.5 s) -> EVT_MOTION_DONE (sau 60 ms yên)
@@ -141,17 +141,17 @@ sequenceDiagram
     participant IMU as mpu6500.c
 
     Note over MZ,HSM: Xe đã dừng ở tâm ô (ST_RUN_DECIDE, trừ 10 mm nếu tường trước đã biết), Decide chọn quay đầu
-    opt chỉ khi MAZE_ALIGN_ON_FRONT_WALL != 0 (từ 01/12/2026 đã TẮT = 0) và tường trước đã biết / IR > 700
+    opt chỉ khi MAZE_ALIGN_ON_FRONT_WALL != 0 (từ 01/12/2026 đã TẮT = 0) và tường trước đã biết / HW_FrontMM < 51 mm
         MZ->>HSM: Turn_Toward -> CMD_REQ_ALIGN_FRONT
         HSM->>PID: Motion_LoadAlignFront -> ST_ALIGN_FRONT_WALL (Hold_Update, tối đa 6 s)
         loop mỗi 2 ms tới khi xong hoặc hỏng
-            PID->>PID: chỉnh khoảng cách về 3000 (lùi nếu > 3500), đo r, quay thử 4 độ / quay chỉnh
+            PID->>PID: chỉnh khoảng cách về 25.5 mm (lùi nếu < 22 mm), đo r, quay thử 4 độ / quay chỉnh
             PID->>IMU: WS_ZERO đọc 250 mẫu Gz, Wall_SetHeading đặt lại yaw_angle
         end
         PID-->>HSM: EVT_MOTION_DONE -> ST_RUN_DECIDE
         HSM->>MZ: Maze_OnEnterDecide (ACT_ALIGN_FRONT)
     end
-    MZ->>MZ: Uturn_Deg() so HW_LeftMM vs HW_RightMM chọn quay về phía rộng hơn (+180 / -180)
+    MZ->>MZ: Uturn_Deg(): lệch ngang HW_LateralMM (>= 1 mm) hoặc so HW_LeftMM vs HW_RightMM, quay về phía rộng hơn (+180 / -180)
     MZ->>HSM: Pivot_Start(deg) -> CMD_REQ_PIVOT_180
     HSM->>PID: Motion_LoadPivot(deg) -> ST_PIVOT_UTURN_180 (tối đa 4 s)
     PID-->>HSM: EVT_MOTION_DONE -> ST_RUN_DECIDE
@@ -164,9 +164,14 @@ sequenceDiagram
         HSM->>PID: Motion_AlignBackSnap() đặt lại yaw_angle & heading_target nếu lệch >= 1.5 độ
         HSM->>IMU: Gyro_Zero_ISR_Begin -> ST_ALIGN_BACK_ZERO
         IMU-->>HSM: EVT_GYRO_ZERO_DONE -> Motion_AlignBackZeroDone
-        HSM->>PID: Motion_LoadAlignBackFwd(BACK_FWD_MM 54 mm) -> ST_ALIGN_BACK_FWD
-        PID-->>HSM: EVT_MOTION_DONE -> ST_RUN_DECIDE
-        HSM->>MZ: Maze_OnEnterDecide (ACT_ALIGN_BACK) -> Decide tiếp
+        HSM->>MZ: To_Decide(MRES_DONE) -> ST_RUN_DECIDE ngay tại -54 mm (11/12/2026, không qua ST_ALIGN_BACK_FWD)
+        MZ->>MZ: Maze_OnEnterDecide (ACT_ALIGN_BACK): at_back_wall, đọc vách bên, Decide
+        alt bước kế là đi thẳng (BackWall_CanGoStraight)
+            MZ->>HSM: HW_Straight(..., start_off_mm = BACK_FWD_MM) -> đi luôn từ tường
+        else quay / rẽ
+            MZ->>HSM: ACT_BACK_TO_CENTER: HW_Straight 54 mm ra tâm ô -> ST_RUN_DECIDE -> Decide lại
+        end
+        Note over HSM,PID: Nhánh hỏng (MRES_NO_WALL / không áp phẳng) vẫn qua ST_ALIGN_BACK_FWD về tâm ô
     end
 ```
 
@@ -334,7 +339,7 @@ sequenceDiagram
     MZ->>ISR: Robot_SetCmd(CMD_REQ_RUN_QUEUE) (act = ACT_RUN_QUEUE)
 
     ISR->>ISR: Arbiter_DispatchQueueSeg(0) -> HSM_Transition(ST_STRAIGHT_CRUISE)
-    ISR->>PID: Motion_LoadQueueStraight(dist0, 2000, v_end0, is_diag=0)
+    ISR->>PID: Motion_LoadQueueStraight(dist0, 2000, v_end0, is_diag=0, front_ref)
 
     loop từng đoạn trong run_queue[0..N-2] (trong ngắt TIM9, không chờ Main)
         PID->>ISR: remaining <= 0 (CRUISE) hoặc s >= cv_L (C_ARC) -> EVT_PHASE_DONE
@@ -342,7 +347,8 @@ sequenceDiagram
         alt phần tử kế là RSEG_ARC (SD45/DS45/SD135/DS135/DD90/SS90/SS180/WIDE)
             ISR->>PID: Motion_LoadQueueArc(type, dir, v_turn) + y0 -> ST_CURVE_ARC
         else phần tử kế là RSEG_STRAIGHT (is_diag=1 chéo 45° hoặc 0 vuông góc)
-            ISR->>PID: Motion_LoadQueueStraight(dist, 2000, v_end, is_diag) -> ST_STRAIGHT_CRUISE
+            ISR->>PID: Motion_LoadQueueStraight(dist, 2000, v_end, is_diag, front_ref) -> ST_STRAIGHT_CRUISE
+            Note over PID: front_ref > 0 (trước cung SS90 / SS180 / SD135, có tường trước): FrontFix dời gốc đoạn ở 4 mm cuối
         end
     end
 

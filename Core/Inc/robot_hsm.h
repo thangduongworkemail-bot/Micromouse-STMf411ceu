@@ -167,7 +167,7 @@ enum {
 #define MRES_NO_WALL             6U           /* Lùi không chạm tường sau (pid.c -> bộ phân xử) */
 #define MRES_WALL_FAIL           7U           /* Chạm tường sau nhưng không áp phẳng được (pid.c -> bộ phân xử) */
 #define MRES_ABORT               8U           /* Lệch hướng quá MOTION_ABORT_DEG (pid.c -> FAULT_MOTION_ABORT) */
-#define MRES_RECOVER             9U           /* MODE 1 / 3: lỗi chuyển động được gỡ (không báo lỗi): chốt ô, xóa tường 5 ô ghi
+#define MRES_RECOVER             9U           /* MODE 1 / 3: lỗi chuyển động được gỡ (không báo lỗi): chốt ô, xóa tường MAZE_RECOVER_CELLS ô ghi
                                                  gần nhất, dò tiếp (solving_maze.h MAZE_RECOVER_*) */
 
 /* ===== MÃ LỖI (err_code, in ở ST_ERR_LOG_SAVE) ===== */
@@ -178,6 +178,7 @@ enum {
 #define ERR_MOTION_ABORT         4U
 #define ERR_NO_PATH              5U           /* Flood fill không còn đường */
 #define ERR_UI_INVALID           6U           /* Chọn mode không hợp lệ (main) */
+#define ERR_MODE2_WALL           7U           /* MODE 2 gặp tường chắn đường bất ngờ (không có trong bản đồ) */
 
 /* Trạng thái nối cua (chain_status): main đặt PENDING trước khi gửi CMD_REQ_CURVE lúc đang chạy thẳng */
 #define CHAIN_IDLE               0U

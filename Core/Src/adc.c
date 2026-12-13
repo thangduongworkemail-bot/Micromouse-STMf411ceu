@@ -4,8 +4,8 @@
   * @brief   4 cảm biến hồng ngoại đo tường
   *
   * Phần cứng (CubeMX): ADC1 quét IN4..IN7, mỗi lần TIM4 CC4 (~5kHz) kích 1 lượt 4 kênh,
-  * DMA2 Stream0 vòng tròn chép kết quả vào adc_value[] -> CPU không phải làm gì,
-  * đọc adc_value[] lúc nào cũng được giá trị mới nhất.
+  * DMA2 Stream0 vòng tròn chép kết quả vào adc_dma[] (ADC_IR_OVS_N lượt = 2 ms) -> CPU không phải làm gì.
+  * 13/12/2026: IR_Tick (mỗi 2 ms) lấy trung bình cả khối vào adc_value[] rồi lọc (trước: DMA ghi thẳng adc_value[4]).
   ******************************************************************************
   */
 #include "adc.h"
@@ -15,7 +15,9 @@
 extern ADC_HandleTypeDef hadc1;           // main.c (CubeMX)
 extern TIM_HandleTypeDef htim4;
 
-// Thêm từ khóa volatile để báo cho CPU biết mảng này bị thay đổi ngầm bởi DMA
+// DMA ghi liên tục (volatile): ADC_IR_OVS_N lượt quét x 4 kênh, [k * 4 + kênh]
+volatile uint16_t adc_dma[ADC_IR_OVS_N * ADC_IR_CHANNELS];
+// Trung bình khối 2 ms của từng kênh (IR_Tick ghi trong ngắt TIM9, luồng chính đọc -> volatile)
 volatile uint16_t adc_value[ADC_IR_CHANNELS];
 
 static char msg[200];                     // Bộ đệm in USB/UART của module này
@@ -26,11 +28,22 @@ static char msg[200];                     // Bộ đệm in USB/UART của modul
 // -> ADC tràn (OVR), DMA ngừng nhận yêu cầu và adc_value[] đứng im mãi.
 void ADC_IR_Start(void)
 {
-    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_value, ADC_IR_CHANNELS);
+    HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_dma, ADC_IR_OVS_N * ADC_IR_CHANNELS);   // 13/12/2026: vùng nhiều lượt
     __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_HT | DMA_IT_TC);   // DMA vòng tròn tự chạy phần cứng, bỏ ngắt rỗng đỡ tốn CPU
     HAL_NVIC_DisableIRQ(TIM4_IRQn);                                  // Không dùng ngắt TIM4 ở cơ chế đọc liên tục
     HAL_TIM_Base_Start(&htim4);
     HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4);
+}
+// Lượt quét 4 kênh hoàn tất gần nhất (13/12/2026, cho IR_Settle_Test). Bộ đếm DMA (NDTR) = số ô còn lại tới cuối vùng
+// -> ô sẽ ghi tiếp; lượt chứa ô đó có thể đang dở nên lấy lượt ngay trước nó
+void ADC_IR_LatestSet(uint16_t out[ADC_IR_CHANNELS])
+{
+    const uint32_t total = ADC_IR_OVS_N * ADC_IR_CHANNELS;
+    const uint32_t next  = (total - (uint32_t)__HAL_DMA_GET_COUNTER(hadc1.DMA_Handle)) % total;
+    const uint32_t start = (((next / ADC_IR_CHANNELS) + ADC_IR_OVS_N - 1U) % ADC_IR_OVS_N) * ADC_IR_CHANNELS;
+    for (uint32_t k = 0U; k < ADC_IR_CHANNELS; k++) {
+        out[k] = adc_dma[start + k];
+    }
 }
 // Bật tất cả LED phát (PA3 là IN1 động cơ phải nên không bật ở đây)
 void ADC_IR_EmittersOn(void)
@@ -95,40 +108,39 @@ uint16_t IR_L_ToRef(uint16_t l_raw)
 }
 
 // ===== LỌC NHIỄU IR (cho điều khiển theo tường) =====
-// Mỗi 2ms (ngắt TIM9, pid.c gọi IR_Tick): trung vị 3 mẫu gần nhất (bỏ gai / mẫu tụt về 0) rồi lọc thông thấp
-// IR_FILT_K (~6ms). Trả về theo thang chuẩn: IRFL, IRL đã quy đổi theo bảng (trễ ~6-8ms, nhiễu còn ~1/3)
-static uint16_t ir_hist[ADC_IR_CHANNELS][3];
-static uint8_t  ir_hist_i = 0;
+// Mỗi 2ms (ngắt TIM9, pid.c gọi IR_Tick): trung bình ADC_IR_OVS_N mẫu của khối 2 ms vừa qua trong adc_dma[] (bỏ mẫu lớn
+// nhất + nhỏ nhất: chặn gai / mẫu tụt về 0) -> adc_value[], rồi lọc thông thấp IR_FILT_K. Trả về theo thang chuẩn: IRFL,
+// IRL đã quy đổi theo bảng. 13/12/2026: thay trung vị 3 mẫu 2 ms + IIR 0.3 (trễ ~7-8 ms) -> trễ ~2.5-3 ms, nhiễu ít hơn
 static float    ir_filt[ADC_IR_CHANNELS];
 static uint8_t  ir_filt_ok = 0;
-static uint16_t Median3(uint16_t a, uint16_t b, uint16_t c)
-{
-    if (a > b) { uint16_t t = a; a = b; b = t; }
-    if (b > c) b = c;
-    return (a > b) ? a : b;
-}
 void IR_Tick(void)
 {
-    for (int c = 0; c < ADC_IR_CHANNELS; c++) {
-        uint16_t v = adc_value[c];
-        if (!ir_filt_ok) {                            // Lần đầu: điền đầy lịch sử
-            ir_hist[c][0] = ir_hist[c][1] = ir_hist[c][2] = v;
-            ir_filt[c] = v;
+    for (uint32_t c = 0U; c < ADC_IR_CHANNELS; c++) {
+        uint32_t sum = 0U;
+        uint16_t vmin = 0xFFFFU, vmax = 0U;
+        for (uint32_t k = 0U; k < ADC_IR_OVS_N; k++) {
+            const uint16_t v = adc_dma[k * ADC_IR_CHANNELS + c];   // DMA vẫn ghi trong lúc đọc: lệch tối đa 1 lượt, không sao
+            sum += v;
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
         }
-        ir_hist[c][ir_hist_i] = v;
-        float m = Median3(ir_hist[c][0], ir_hist[c][1], ir_hist[c][2]);
+        const float m = (float)(sum - vmin - vmax) / (float)(ADC_IR_OVS_N - 2U);
+        adc_value[c] = (uint16_t)(m + 0.5f);
+        if (!ir_filt_ok) {                            // Lần đầu: khởi tạo bộ lọc
+            ir_filt[c] = m;
+        }
         ir_filt[c] += IR_FILT_K * (m - ir_filt[c]);
     }
-    ir_hist_i = (uint8_t)((ir_hist_i + 1) % 3);
     ir_filt_ok = 1;
 }
 float IR_FL_Filt(void) { return IR_FL_ToRef((uint16_t)ir_filt[0]); }
 float IR_FR_Filt(void) { return ir_filt[3]; }
 float IR_L_Filt(void)  { return IR_L_ToRef((uint16_t)ir_filt[1]); }
 float IR_R_Filt(void)  { return ir_filt[2]; }
-// Trung vị 3 mẫu gần nhất (IR_Tick đã ghi mẫu của chu kỳ này), không qua IIR. Kênh 1 = IRL, 2 = IRR
-uint16_t IR_L_MedRaw(void) { return Median3(ir_hist[1][0], ir_hist[1][1], ir_hist[1][2]); }
-uint16_t IR_R_MedRaw(void) { return Median3(ir_hist[2][0], ir_hist[2][1], ir_hist[2][2]); }
+// Trung bình khối 2 ms (IR_Tick đã ghi cho chu kỳ này), không qua IIR. Kênh 1 = IRL, 2 = IRR. 13/12/2026: trước là
+// trung vị 3 mẫu 2 ms gần nhất
+uint16_t IR_L_MedRaw(void) { return adc_value[1]; }
+uint16_t IR_R_MedRaw(void) { return adc_value[2]; }
 
 // ===== ĐỔI ADC MẮT BÊN -> KHOẢNG CÁCH MÉP THÂN - TƯỜNG (mm) =====
 // Nội suy ngược trong bảng đo (IR tăng dần). Gần hơn điểm gần nhất (10 mm): trả IR_SIDE_NEAR_MM. Xa hơn điểm xa nhất

@@ -1180,6 +1180,12 @@ static void St_DumpRun(uint8_t k)
     St_Outf("#CH_PARAM,MAX_SPEED_MMS,%.1f\r\n#CH_PARAM,ACCEL_LSB_PER_G,%.1f\r\n#CH_PARAM,IMU_DIV,%d\r\n#CH_PARAM,ABORT,%u\r\n#CH_PARAM,LOG_FULL,%u\r\n",
             (double)MAX_SPEED_MMS, (double)ACCEL_LSB_PER_G, STRAIGHT_IMU_DIV, (unsigned)St_AbortCode(r), (unsigned)r->full);
     St_Outf("#CH_PARAM,HERR_DEG,%.3f\r\n", (double)ST_HERR_DEG);
+    St_Outf("#CH_PARAM,USE_VEL_OBSERVER,%d\r\n", USE_VEL_OBSERVER);   // So A/B vòng vận tốc (pid.h)
+    St_Outf("#CH_PARAM,USE_SLIP_GUARD,%d\r\n#CH_PARAM,DIAG_FRONT_AVOID,%d\r\n", USE_SLIP_GUARD, DIAG_FRONT_AVOID_ENABLE);
+#if USE_SLIP_GUARD
+    St_Outf("#CH_PARAM,SLIP_EVENTS,%u\r\n#CH_PARAM,SLIP_TICKS,%lu\r\n", (unsigned)slip_guard_events,
+            (unsigned long)slip_guard_ticks);
+#endif
     St_Outf("#CH_PARAM,GAINS_SUGGESTED,0\r\n#CH_PARAM,RUN,%u\r\n#CH_PARAM,KIND,%u\r\n#CH_PARAM,DIR,%d\r\n#CH_PARAM,V_CMD,%.1f\r\n",
             (unsigned)(k + 1U), (unsigned)r->kind, (int)r->dir, (double)r->v_cmd);
     if (r->test == 6U) {
@@ -1962,9 +1968,11 @@ static uint8_t MaxPerf_Hook_ISR(void)
 #define FE_ORIGIN           16U
 #define FE_CELLS            (FE_GRID * FE_GRID)
 #define FE_DIST_INF         0xFFFFU
-#define FE_SENSE_BEFORE_MM  130.0f    // Đọc tường sớm 130 mm trước tâm ô (đồng bộ MAZE_SENSE_BEFORE_MM, 105 -> 130 ngày 12/12/2026)
-#define FE_FRONT_FAR_MM     200.0f    // Ở điểm đọc 130 mm: mũi - tường (TB 2 mắt) < 200 mm = có tường trước (có 144 / không 324)
-#define FE_FRONT_NEAR_MM    94.0f     // Đứng ở tâm ô: < 94 mm = có tường trước (IR cũ 700). 12/12/2026: IR -> mm
+#define FE_SENSE_BEFORE_MM  115.0f    // Đọc tường sớm 115 mm trước tâm ô (đồng bộ MAZE_SENSE_BEFORE_MM, 105 -> 130 ngày 12/12/2026,
+                                      // 130 -> 115 ngày 13/12/2026)
+#define FE_FRONT_FAR_MM     200.0f    // Ở điểm đọc 115 mm: mũi - tường (TB 2 mắt) < 200 mm = có tường trước (có 129 / không 309)
+#define FE_FRONT_NEAR_MM    51.0f     // Đứng ở tâm ô: < 51 mm = có tường trước (= MAZE_FRONT_NEAR_MM). 12/12/2026: IR -> mm
+                                      // (94 ~ IR cũ 700); 13/12/2026: 94 -> 51 đồng bộ MAZE_FRONT_NEAR_MM (IR 1500)
 #define FE_STOP_SHORT_MM    10.0f     // Dừng sớm 10 mm trước tâm ô có tường trước để quay tại chỗ không quệt mũi
 
 typedef struct {
@@ -2139,7 +2147,8 @@ static void FE_CalcSlowPoint(const FullExploreCtx *ctx, uint8_t x0, uint8_t y0, 
 // ===== HỖ TRỢ DÒ MAP ĐỒNG NHẤT 100% VỚI MODE 3 & MODE 1 (solving_maze.h + mode_manager.c) =====
 #define FE_ALIGN_EVERY_TURNS      0U        // = MAZE_ALIGN_EVERY_TURNS. 11/12/2026 (người dùng): 15 -> 0 = TẮT áp tường định kỳ,
                                             // chỉ lùi ép tường sau khi quay đầu ở ngõ cụt
-#define FE_RECOVER_CELLS          5U        // = MAZE_RECOVER_CELLS: lỗi chuyển động -> quên 5 ô gần nhất + sửa hướng lưới, dò tiếp
+#define FE_RECOVER_CELLS          2U        // = MAZE_RECOVER_CELLS: lỗi chuyển động -> quên 2 ô gần nhất + sửa hướng lưới, dò tiếp
+                                            // (13/12/2026: 5 -> 2 đồng bộ MAZE_RECOVER_CELLS)
 #define FE_RECOVER_TURN_MIN_DEG   5.0f      // = MAZE_RECOVER_TURN_MIN_DEG
 
 // Đo mốc trung tâm 2 mắt bên trung bình 200 mẫu x 2 ms (0.4 s) lúc xe đứng yên (giống hệt MM_LedCal_FromStart của MODE 3).
@@ -3037,6 +3046,7 @@ static uint8_t QTest_RunStraightSeg(float dist_mm, float v_max_mms, float v_end_
     q_next_lat_mm          = 0.0f;
     cv_q_arc               = 0U;
     cv_q_done              = 0U;
+    ff_ref_mm              = 0.0f;   // Bài test không có bản đồ: không sửa theo tường trước (FrontFix, 13/12/2026)
     move_slow_mm           = (stop_end == 0U) ? move_target_mm : 0.0f;
     move_slow_v            = (stop_end == 0U) ? fmaxf(v_end_mms, 50.0f) : 0.0f;
     move_wall              = (uint8_t)((is_diag == 0U) && (stop_end != 0U) && (wall_guard != 0U));

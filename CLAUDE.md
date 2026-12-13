@@ -34,7 +34,7 @@ Where the details are:
   - Front-wall alignment in the maze stays off (`MAZE_ALIGN_ON_FRONT_WALL` 0).
   - The "false front-wall stop" fixes were reverted at the user's request. Don't re-add them without asking.
   - MODE 1 error recovery forgets the walls of the most recent cells and continues. It does not back up.
-  - The periodic back-wall push (`MAZE_ALIGN_EVERY_TURNS`) is wanted.
+  - The periodic back-wall push is off (`MAZE_ALIGN_EVERY_TURNS` 0, user decision 2026-12-11). The robot still pushes against the back wall after a dead-end U-turn (`MAZE_BACK_ALIGN_ON_UTURN` 1).
 
 ## Build, flash, verify
 
@@ -193,7 +193,7 @@ make -C Debug -j8 all 2>&1 | grep -E "warning|error|^ +[0-9]+"   # -> Debug/vers
   - Flood fill treats unknown walls as open. The robot drives continuous straights across several cells.
   - It reads cell k's walls when the axle is `MAZE_SENSE_BEFORE_MM` before that cell's centre, then re-plans. If the new plan turns, it chains a curve without stopping. Slow points keep the robot at arc-entry speed wherever a turn is still possible.
   - Rounds continue until the known-only and the optimistic shortest paths are equal.
-  - A back push happens every `MAZE_ALIGN_EVERY_TURNS` turns. MODE 1 recovery forgets the walls of the last `MAZE_RECOVER_CELLS` cells.
+  - A periodic back push every `MAZE_ALIGN_EVERY_TURNS` turns exists in code but is off (0 since 2026-12-11). MODE 1 recovery forgets the walls of the last `MAZE_RECOVER_CELLS` cells.
 - **Fast run (MODE 2; the map is read-only):**
   1. With `MAZE_DIAG_SPEEDRUN` and `MAZE_EDGE_DIJKSTRA` on, `Edge_Dijkstra_Plan()` finds a time-optimal path on a directed edge graph that allows diagonals.
   2. The path is compiled into `run_queue[]` (`RunSeg_t`), and `RunQueue_FinalizeSpeeds()` propagates the speed limits backwards.
@@ -222,9 +222,9 @@ make -C Debug -j8 all 2>&1 | grep -E "warning|error|^ +[0-9]+"   # -> Debug/vers
 ### Sensors and actuators
 - **IR (`adc.c`):**
   - ADC1 IN4–7 over circular DMA, triggered by TIM4 at ~5 kHz. `adc_value[0..3]` = front-left, left, right, front-right. Emitters on PA8–PA10.
-  - `IR_Tick()` filters each channel (median of 3, then an LPF).
+  - The DMA fills `adc_dma[]` with `ADC_IR_OVS_N` (10) scans, which is 2 ms of samples. `IR_Tick()` takes a trimmed mean of each channel into `adc_value[]`, then applies an IIR (`IR_FILT_K` 0.6). Total lag is ~2.5–3 ms (since 2026-12-13).
   - The side eyes are converted to edge-to-wall mm through a measured table per eye (`IR_L_MM`/`IR_R_MM`).
-  - The front pair is equalised (`IR_FL_ToRef`) and compared against IR thresholds. `IR_F_MM` is for display only.
+  - Each front eye has its own table to nose-to-wall mm (`IR_FL_MM`/`IR_FR_MM`). Since 2026-12-12 every front-wall threshold is in mm (`WALL_*_MM`, `MAZE_FRONT_*_MM`); `IR_FL_ToRef` only equalises the pair for squaring up against a wall.
   - Re-measure the tables after any emitter or receiver change.
 - **IMU (`mpu6500.c`):**
   - MPU6500 register set. The fitted die reports WHO_AM_I 0x71 (MPU9250).

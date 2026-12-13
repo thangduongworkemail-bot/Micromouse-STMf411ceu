@@ -87,59 +87,66 @@ flowchart LR
 ```mermaid
 flowchart TD
     A["Mắt thu PA4..PA7"] -->|"TIM4 CC4 kích mỗi ~200 us"| B["ADC1 quét 4 kênh 12 bit"]
-    B -->|"DMA2 Stream0 vòng tròn"| C["adc_value: 0 FL, 1 L, 2 R, 3 FR"]
-    C -->|"mỗi 2 ms trong ngắt"| D["IR_Tick: Median3 3 mẫu gần nhất"]
-    D --> E["ir_filt += 0.3 x (trung vị - ir_filt)"]
+    B -->|"DMA2 Stream0 vòng tròn"| B2["adc_dma: 10 lượt x 4 kênh (2 ms)"]
+    B2 -->|"mỗi 2 ms trong ngắt"| D["IR_Tick: trung bình 10 mẫu bỏ max, min"]
+    D --> C["adc_value: 0 FL, 1 L, 2 R, 3 FR (chưa IIR)"]
+    C --> E["ir_filt += 0.6 x (adc_value - ir_filt)"]
     E --> F1["IR_FL_Filt = IR_FL_ToRef ir_filt 0"]
     E --> F2["IR_FR_Filt = ir_filt 3"]
     E --> F3["IR_L_Filt = IR_L_ToRef ir_filt 1; IR_L_MM từ ir_filt 1"]
     E --> F4["IR_R_Filt = ir_filt 2; IR_R_MM từ ir_filt 2"]
-    F1 --> G["Motion_Update: front = max FL FR, front_rate; IR_F_MM cho print_LED"]
+    F1 --> G["Motion_Update: front_mm = min(IR_FL_MM, IR_FR_MM), front_appr (12/12/2026, mm mũi - tường)"]
     F2 --> G
-    F1 --> H["Hold_Update: căn vuông góc (tắt trong mê cung từ 01/12), r = (FL - FR) / (FL + FR)"]
+    F1 --> H["Hold_Update: căn vuông góc (tắt trong mê cung từ 01/12), khoảng cách theo mm, r = (FL - FR) / (FL + FR) thang IRFR"]
     F2 --> H
-    F3 --> I["Mắt bên theo mm: Wall_CenterOffset, Wall_Avoid, Wall_FrameUpdate, tránh tường bên, Curve_TurnSideWall"]
+    F3 --> I["Mắt bên theo mm: Wall_CenterOffset, Wall_Avoid, Wall_FrameUpdate, SideWallHold_Update, PostEdge (trung vị thô), Curve_TurnSideWall"]
     F4 --> I
-    F1 --> J["solving_maze: HW_FrontIR = trung bình FL FR"]
+    F1 --> J["solving_maze: HW_FrontMM = IR_F_RawToMM(trung bình FL FR thang IRFR)"]
     F2 --> J
-    F3 --> K["solving_maze: HW_LeftWall, HW_RightWall (<= 80 mm), Uturn_Deg (mm)"]
+    F3 --> K["solving_maze: HW_SideWallHold (vách ô k đã chốt), dự phòng HW_Left/RightWallMed; HW_LeftWall, HW_RightWall (<= 80 mm) ở Decide"]
     F4 --> K
     C --> L["mode_manager: MM_UI_Debounce_ISR & MM_HandOnLeftEye đọc adc_value 1 thô (>3300/<2700)"]
     F1 --> M["mode_manager: MM_Still_Holding_ISR so 4 kênh đã lọc"]
 ```
 
 Các bước biến đổi:
-1. **Lấy mẫu phần cứng.** TIM4 (PSC 0, ARR 12000) tạo sự kiện CC4 ~5 kHz. Mỗi sự kiện ADC1 quét IN4→IN7, DMA2 ghi đè
-   4 phần tử `adc_value[]`. CPU không tham gia. `ADC_IR_Start()` bật DMA trước TIM4 để tránh lỗi tràn ADC (OVR) làm
-   `adc_value[]` đứng im.
-2. **Lọc** (`IR_Tick`, gọi trong `Motor_Sensors_Tick` / `Motor_Speed_Control` mỗi 2 ms): mỗi kênh lấy trung vị của 3 mẫu gần nhất (loại 1 gai /
-   1 mẫu tụt), rồi `ir_filt += IR_FILT_K × (trung vị − ir_filt)` với `IR_FILT_K` = 0,3 (hằng số thời gian ≈ 5,6 ms, cộng
-   trễ trung vị ≈ 2 ms). Lần gọi đầu tiên điền đầy lịch sử bằng mẫu hiện tại.
-3. **Quy đổi thang chuẩn & khoảng cách mm (cập nhật bộ LED mới 01/12/2026)** khi đọc (`IR_*_Filt`, `IR_*_MM`, không lưu kết quả):
-   - **Mắt trước-trái → thang IRFR**: `IR_FL_ToRef()` kẹp ở `IR_FL_SAT` (**3840**) rồi nội suy bảng **17 điểm** `ir_fl_raw` (669…3867) → `ir_fl_ref` (524…3621; tới 3840 kẹp ~3130).
-   - **Mắt trái → thang IRR**: `IR_L_ToRef()` dùng chung bảng **19 điểm** `ir_side_l` → `ir_side_r` (530…3850 → 1147…3895). Dưới điểm đầu (530) tính tỉ lệ `raw × 1147 / 530`; trên điểm cuối kéo dài đoạn cuối, tối đa 4095.
+1. **Lấy mẫu phần cứng.** TIM4 (PSC 0, ARR 12000) tạo sự kiện CC4 ~5 kHz. Mỗi sự kiện ADC1 quét IN4→IN7, DMA2 ghi vòng
+   vào `adc_dma[ADC_IR_OVS_N × 4]` (`ADC_IR_OVS_N` = 10 lượt = 2 ms; 13/12/2026, trước chỉ 4 ô `adc_value[]` mẫu sau đè
+   mẫu trước). CPU không tham gia. `ADC_IR_Start()` bật DMA trước TIM4 để tránh lỗi tràn ADC (OVR) làm vùng DMA đứng im.
+2. **Lọc** (`IR_Tick`, gọi trong `Motor_Sensors_Tick` / `Motor_Speed_Control` mỗi 2 ms; 13/12/2026): mỗi kênh lấy trung
+   bình 10 mẫu của khối 2 ms, bỏ mẫu lớn nhất và nhỏ nhất (chặn gai / mẫu tụt về 0) → `adc_value[]` (trễ ~1 ms), rồi
+   `ir_filt += IR_FILT_K × (adc_value − ir_filt)` với `IR_FILT_K` = **0,6** (~1,3 ms). Trễ tổng cả mắt thu ~2,5–3 ms
+   (trước: trung vị 3 mẫu + `IR_FILT_K` 0,3, ~7–8 ms); nhiễu trắng còn ~0,22 lần 1 mẫu. Chưa đo nhiễu / trễ trên xe thật.
+   Lần gọi đầu tiên gán thẳng `ir_filt` = trung bình khối.
+3. **Quy đổi thang chuẩn & khoảng cách mm** khi đọc (`IR_*_Filt`, `IR_*_MM`, không lưu kết quả):
+   - **Mắt trước-trái → thang IRFR**: `IR_FL_ToRef()` kẹp ở `IR_FL_SAT` (**3850**), đổi ra mm theo bảng `ir_front_fl` rồi ra IR theo bảng `ir_front_fr` cùng khoảng cách (03/12/2026; bỏ bảng 17 điểm FL → FR cũ).
+   - **Mắt trái → thang IRR**: `IR_L_ToRef()` đổi IRL → mm theo bảng trái rồi mm → IRR theo bảng phải (2 bảng khác lưới; xa hơn bảng tính IR ~ 1/d²). Chỉ dùng để in cột `Lq` trong `print_LED`.
    - **Mắt trước-phải và mắt phải** là thang chuẩn, trả nguyên giá trị đã lọc.
-   - **Đổi mắt bên ra khoảng cách mép thân – tường (mm)**: `IR_L_MM()` / `IR_R_MM()` (`IR_L_RawToMM` / `IR_R_RawToMM` trên `ir_filt[1]` / `ir_filt[2]`) nội suy ngược trong bảng 19 điểm `ir_side_mm` (`100…10 mm`, bước `5 mm`); gần hơn điểm cuối trả `IR_SIDE_NEAR_MM` (**10,0f**); xa hơn 100 mm (`raw <= ir[0]`) ngoại suy `100 × √(ir[0] / raw)` và kẹp ở `IR_SIDE_FAR_MM` (**250,0f**).
-   - **Đổi mắt trước ra khoảng cách mũi xe – tường (mm)**: `IR_F_MM()` gọi `IR_F_RawToMM(fmaxf(IR_FL_Filt(), IR_FR_Filt()))` nội suy ngược bảng 24 điểm `ir_front_ir` (400…3620) → `ir_front_mm` (**150…25 mm**, mũi xe – tường; sai số dự kiến khi chạy 5–10 %); gần hơn `3620` trả `IR_FRONT_NEAR_MM` (**25,0f**); dưới `400` ngoại suy `150 × (400 / v)^(1 / 1,38)` kẹp ở `IR_FRONT_FAR_MM` (**400,0f**). Hiện dùng để in cột `dF` trong `print_LED` (cùng `dL`, `dR`) và đối chiếu ngưỡng; điều khiển mắt trước vẫn so trực tiếp ngưỡng IR.
+   - **Đổi mắt bên ra khoảng cách mép thân – tường (mm)**: `IR_L_MM()` / `IR_R_MM()` (`IR_L_RawToMM` / `IR_R_RawToMM` trên `ir_filt[1]` / `ir_filt[2]`) nội suy ngược trong bảng riêng mỗi mắt (nhập lại 12/12/2026): trái `ir_side_l` 19 điểm `100…10 mm`, phải `ir_side_r` 23 điểm `120…10 mm`, bước `5 mm`; gần hơn điểm cuối trả `IR_SIDE_NEAR_MM` (**10,0f**); xa hơn điểm đầu (`raw <= ir[0]`) ngoại suy `mm[0] × √(ir[0] / raw)` và kẹp ở `IR_SIDE_FAR_MM` (**250,0f**).
+   - **Mắt bên không qua IIR** (12/12/2026, đổi nguồn 13/12/2026): `IR_L_MedRaw()` / `IR_R_MedRaw()` trả `adc_value[1]` / `[2]` (trung bình khối 2 ms, chưa lọc thông thấp; tên hàm giữ từ thời trung vị 3 mẫu), `IR_L_MedMM()` / `IR_R_MedMM()` đổi ra mm. Dùng cho cửa sổ vách bên `SideWallHold_Update` và dự phòng đọc vách của bộ giải (`HW_Left/RightWallMed`). `PostEdge_Update` đọc `adc_value[]` và tự lấy trung vị 3 mẫu (trễ ~3 ms, bù bằng `POST_EDGE_IR_DELAY_S`).
+   - **Đổi mắt trước ra khoảng cách mũi xe – tường (mm)**: mỗi mắt 1 bảng 27 điểm (`ir_front_fl`, `ir_front_fr` → `ir_front_mm` **140…10 mm** bước 5 mm, 03/12/2026): `IR_FL_MM()` / `IR_FR_MM()` trên `ir_filt[0]` / `ir_filt[3]`, `IR_F_MM()` = mắt gần hơn, `IR_F_RawToMM(v)` dùng bảng FR (cho giá trị đã ở thang IRFR); gần hơn điểm cuối trả `IR_FRONT_NEAR_MM` (**10,0f**); xa hơn 140 mm ngoại suy `140 × (ir[0] / v)^(1 / 1,38)` kẹp ở `IR_FRONT_FAR_MM` (**400,0f**). **Từ 12/12/2026 mọi mốc mắt trước của điều khiển và bộ giải tính bằng mm** (`WALL_*_MM`, `MAZE_FRONT_*_MM`, `WALL_CENTER_FRONT_MM`); thang IR chỉ còn cho cân bằng 2 mắt khi căn vuông góc.
 4. **Nơi dùng**:
 
 | Nơi dùng | Dữ liệu | Ngưỡng / công thức | Kết quả |
 | :--- | :--- | :--- | :--- |
-| `Motion_Update` (đi thẳng tới, cua) | `front` = max(FL, FR), `front_rate` (lọc 10 ms) | Dừng khi `front + max(front_rate,0) × 0,04 ≥ 3000` (`WALL_TARGET_IR`, ~3,1 cm mũi–tường); giảm tốc từ `WALL_SLOW_IR` **450** (~13,8 cm) | `EVT_FRONT_WALL_STOP` (`MRES_FRONT_WALL`) hoặc trần vận tốc `Wall_SpeedLimit` |
-| `Wall_Avoid` (đi thẳng, ngoài cung cua; cập nhật 01–03/12/2026) | **`IR_L_MM()`, `IR_R_MM()` (mm)** | Khi `c <= WALL_SIDE_PRESENT_MM` (**80 mm**; nếu `c <= 10 mm` coi `c = 0`): không lọc tốc độ đổi khe trong `AVOID_RATE_HOLD_MS` (**20 ms**) đầu; sau `40 ms` cộng `-av_rate`; dự đoán `cp = c − max(close,0)×0,12 < 15 mm` | Cộng `15×(15 − cp)` °/s né ra xa (kẹp `min(300, MP->a_lat_mms2 / v × 180/π)`), bật `avoid_active`; tổng `w` (PD + né) tiếp tục bị kẹp theo bám ngang khi `v >= 200 mm/s` |
-| `Wall_CenterOffset` (cập nhật 03/12/2026 — bỏ khâu `WALL_SIDE_MM` cũ) | `IR_L_MM()`, `IR_R_MM()` (mm) | Vùng chết/trễ với `WALL_CENTER_DEADBAND_MM` (**10 mm**) và `WALL_CENTER_RETURN_MM` (**3 mm**) qua trạng thái `wall_center_in_cell`: khi cả 2 vách `<= 68 mm` lấy trung bình hai bên; khi chỉ 1 vách (hoặc vách kia `> 68 mm`) **chỉ đẩy ra khi quá gần** (`wall_ctr_*_mm - d > 10 mm`, không kéo vào khoảng trống cột); tắt khi `front > WALL_CENTER_FRONT_IR` (**1000**) | Góc lái thêm ≤ ±`WALL_CENTER_MAX_DEG` (`5°`) khi `wall_center_in_cell == 0`; trả `0` (chạy thuần MPU6500 + Encoder) khi ở giữa ô (`1`) |
-| `Wall_FrameUpdate` + `Wall_FrameSlew` (cập nhật 03/12/2026, HSM) | `IR_L_MM()`, `IR_R_MM()`, quãng đi, `beta` | Bám 1 vách `<= WALL_FRAME_PRESENT_MM` (**70 mm**) trên đoạn `150 mm` (`≥ 30` mẫu, `v ≥ 100 mm/s`, `front ≤ 1000`, `|beta| ≤ 10°`); khớp `RMS ≤ 2,0 mm`, `|e| ≤ 4,0°` | Cộng `corr = -0,5 × e_deg / yaw_scale` vào `wf_pending_deg`; mỗi 2 ms `Wall_FrameSlew()` xả tối đa `WALL_FRAME_SLEW_DEG` (**0,12°**) vào `yaw_angle` |
-| `PostEdge_Update` (mới 03/12/2026, HSM) | Trung vị 3 mẫu `adc_value[1/2]` thô & `IR_*_MM()` | Đã thấy vách liên tục `>= 40 mm` trong `<= 58 mm`, rồi IR thô tụt `< 50 %` nền trong `<= 50 mm` ở `v >= 80 mm/s` | Tính `s_true = k×180 + 4,5 − tan(20°)×(d_base − d_ref)`; nếu `|err| <= 20 mm`, dịch `move_start_mm` (đi thẳng) hoặc `cv_start` (`CV_APPROACH`), tối đa 1 lần/ô |
-| `Hold_Update` (căn tường trước — đã tắt trong mê cung 01/12/2026) | FL, FR | Có tường khi cả 2 mắt ≥ `WALL_PRESENT_IR` **800**; lùi khi `front` > `WALL_STOP_IR` **3500** (~2,6 cm) về `3000` | Tiến / lùi / quay chỉnh / đặt lại hướng |
+| `FrontFix_Update` (mới 13/12/2026, MODE 2: đoạn thẳng vuông góc ngay trước cung SS90 / SS180 / SD135 có tường trước đã biết; `FRONT_FIX_ENABLE` 1) | `IR_FL_MM()`, `IR_FR_MM()` | 30 mm cuối đoạn, `v > 150 mm/s`, 2 mắt lệch nhau `<= 12 mm`, lệch hướng `<= 3°`: `e = còn lại theo encoder − (TB 2 mắt − v × 3 ms − mốc)`, bỏ mẫu `|e| > 25 mm`; mốc = `FRONT_FIX_EDGE_MM` 104 − `pre_mm` của cung (`RunSeg_t.front_ref_mm`) | Còn 4 mm: nếu `>= 4` mẫu và `|TB| <= 20 mm` thì dời `move_start_mm` / `q_next_origin_mm` / cửa sổ vách 1 lần (`ff_fix_n`, `ff_skip_n`, `ff_last_mm`) |
+| `Motion_Update` (đi thẳng tới, cua) | `front_mm` = min(`IR_FL_MM`, `IR_FR_MM`), `front_appr` (tốc độ tiến lại gần, lọc 10 ms) | Dừng khi `front_mm − max(front_appr,0) × 0,04 ≤ WALL_TARGET_MM` (**25,5 mm**); giảm tốc từ `WALL_SLOW_MM` **140 mm** (v² tuyến tính theo mm, 12/12/2026) | `EVT_FRONT_WALL_STOP` (`MRES_FRONT_WALL`) hoặc trần vận tốc `Wall_SpeedLimit` |
+| `Wall_Avoid(v, head_err, straight)` (đi thẳng, ngoài cung cua; cập nhật 01/12–13/12/2026) | **`IR_L_MM()`, `IR_R_MM()` (mm)** | Khi `c <= WALL_SIDE_PRESENT_MM` (**80 mm**; nếu `c <= 10 mm` coi `c = 0`): không lọc tốc độ đổi khe trong `AVOID_RATE_HOLD_MS` (**20 ms**) đầu; sau `40 ms` cộng `-av_rate` (lọc 0,015 s); đi thẳng không chéo: khe **đo** `c < Avoid_StraightGap` (**30 mm**) hoặc khe dự đoán `< 15 mm`; pha vào / ra cua: khe dự đoán `cp = c − max(close,0)×0,12 < 23 mm` | Cộng `19,5×(ngưỡng − khe)` °/s né ra xa (pha cua × 1,2; kẹp `min(390, MP->a_lat_mms2 / v × 180/π)`), bật `avoid_active`; tổng `w` (PD + né) tiếp tục bị kẹp theo bám ngang khi `v >= 200 mm/s` |
+| `Wall_CenterOffset` (viết lại 11–12/2026) | `IR_L_MM()`, `IR_R_MM()` (mm) | Mỗi bên chỉ dùng khi vách chắc (`<= WALL_CENTER_SOLID_MM` **68 mm** liên tục **30 mm** quãng đi; 13/12/2026: chỉ **12 mm** nếu ngoài cửa sổ cột ±25 mm và vách phẳng `d_max − d_min <= 5 mm`); 2 vách: trung bình, 1 vách: đẩy ra **và** kéo vào (kéo vào kẹp 20 mm); vùng chết liên tục `WALL_CENTER_DEADBAND_MM` (**10 mm**); tắt khi mắt trước gần hơn `WALL_CENTER_FRONT_MM` (**71 mm**); dưới 200 mm/s tính góc như ở 200 rồi giảm dần | Góc lái thêm `asin(15,6 × lệch / v)`, kẹp ±`MP->wall_ctr_max_deg` (**1,95°**), lọc 0,015 s; cập nhật `lat_est_mm` (`Motion_GetLateralMM`) |
+| `Wall_FrameUpdate` + `Wall_FrameSlew` (cập nhật 03/12/2026, HSM) | `IR_L_MM()`, `IR_R_MM()`, quãng đi, `beta` | Bám 1 vách `<= WALL_FRAME_PRESENT_MM` (**70 mm**) trên đoạn `150 mm` (`≥ 30` mẫu, `v ≥ 100 mm/s`, mắt trước `>= 71 mm`, `|beta| ≤ 10°`; hồi quy có tính cánh tay đòn mắt `SIDE_EYE_LOOK_MM × sin(beta)` từ 11/12/2026); khớp `RMS ≤ 2,0 mm`, `|e| ≤ 4,0°` | Cộng `corr = -0,5 × e_deg / yaw_scale` vào `wf_pending_deg`; mỗi 2 ms `Wall_FrameSlew()` xả tối đa `WALL_FRAME_SLEW_DEG` (**0,12°**) vào `yaw_angle` |
+| `PostEdge_Update` (HSM, luật mới 12/12/2026, 2 mắt riêng 13/12/2026) | `adc_value[1]` / `[2]` + trung vị 3 mẫu riêng, đổi mm | Đã thấy vách liên tục `>= 30 mm` trong `<= 68 mm`, rời mặt bằng (< 75 % nền) rồi tụt qua 50 % nền trong `<= 25 mm` ở `v >= 80 mm/s`, lệch ngang `<= 30 mm`; xác nhận mở thật trong 40 mm sau đó (`> 80 mm`) | Điểm cắt lùi `v × POST_EDGE_IR_DELAY_S` (4 ms); `s_true = k×180 + mốc − tan×(d_base − mốc giữa ô)` với trái 18,7 mm / tan 0,445, phải 26,4 mm / tan 0,130; nếu `|err| <= 20 mm`, dịch `move_start_mm` (đi thẳng) hoặc `cv_start` (`CV_APPROACH`) và cửa sổ vách ô k, tối đa 1 lần/ô |
+| `PostCenter_Update` (mới 13/12/2026, đi thẳng vuông góc khi `Wall_CenterOffset` không có vách chắc; `POST_CENTER_ENABLE` 1) | `IR_L_MM()`, `IR_R_MM()` | Chụp cực tiểu mỗi mắt trong cửa sổ ±30 mm quanh mốc cột (18,7 / 26,4 mm sau tâm ô), đỉnh hợp lệ `<= 78 mm`; ra khỏi cửa sổ: 1 bên `< 46 mm` → đẩy ra; 2 bên chênh `> 16 mm` → cân | Lệnh lệch ngang (kẹp ±15 mm) xả dần trong 110 mm sau cột, `asin(8 × lệch / v)` kẹp 1,5°; cập nhật `lat_est_mm` |
+| `SideWallHold_Update` (mới 12–13/12/2026, đi thẳng) | `IR_L/R_MedMM()` | Ô k: cửa sổ có tường **125 → 115 mm** trước tâm ô (trung bình 5 mẫu mới nhất `<= 80 mm`), cửa sổ không tường **180 → 115 mm** (mọi mẫu `> 80 mm`); mâu thuẫn → có tường | `Motion_GetSideWallConfirmed(k, &l, &r)` cho `Straight_SenseCell` |
+| `Hold_Update` (căn tường trước — đã tắt trong mê cung 01/12/2026) | `IR_FL_MM`, `IR_FR_MM` (mm, 12/12/2026); FL, FR thang IRFR cho cân 2 mắt | Có tường khi cả 2 mắt `<= WALL_PRESENT_MM` **85 mm**; lùi khi `front_mm < WALL_STOP_MM` **22 mm** tới `> 25,5 mm` | Tiến / lùi / quay chỉnh / đặt lại hướng |
 | `Curve_TurnSideWall` (cập nhật 01/12/2026) | `IR_L_MM()` / `IR_R_MM()` phía rẽ | `<= WALL_SIDE_PRESENT_MM` (**80 mm**) | Hủy cua (`EVT_CURVE_BLOCKED` / `MRES_CURVE_BLOCKED`) |
-| `Straight_SenseCell` (đang chạy; **bỏ qua ở MODE 2** từ 04/12/2026) | `HW_LeftWall`, `HW_RightWall`, `HW_FrontIR` | Đọc trước tâm ô `MAZE_SENSE_BEFORE_MM` (**105,0 mm** từ 03/12/2026). Bên: `IR_*_MM() <= MAZE_SIDE_WALL_MM` (**80 mm**); trước: trung bình FL, FR > `MAZE_FRONT_FAR_IR` **400** (~15 cm) | Ghi cạnh **chưa biết** vào bản đồ (không ghi ở `SPEED_RUN` / `RETURN`) |
-| `Decide` (đứng ở tâm ô `ST_RUN_DECIDE`; **chỉ-đọc ở MODE 2** từ 04/12/2026) | `HW_FrontIR`, `HW_LeftWall`, `HW_RightWall` | Trước: > `MAZE_FRONT_NEAR_IR` **700** (~10 cm), **ghi đè**; bên: `<= 80 mm`, ghi nếu chưa biết | Bản đồ (không ghi khi `Phase_ReadOnlyMap`) |
+| `Straight_SenseCell` (đang chạy; **bỏ qua ở MODE 2** từ 04/12/2026) | `HW_SideWallHold` (dự phòng `HW_Left/RightWallMed`), `HW_FrontMM` | Đọc trước tâm ô `MAZE_SENSE_BEFORE_MM` (**115 mm** từ 13/12/2026). Bên: cửa sổ đã chốt (`<= MAZE_SIDE_WALL_MM` **80 mm**); trước: `HW_FrontMM() < MAZE_FRONT_FAR_MM` **200 mm** | Ghi cạnh **chưa biết** vào bản đồ (không ghi ở `SPEED_RUN` / `RETURN`) |
+| `Decide` (đứng ở tâm ô `ST_RUN_DECIDE`; **chỉ-đọc ở MODE 2** từ 04/12/2026) | `HW_FrontMM`, `HW_LeftWall`, `HW_RightWall` | Trước: `< MAZE_FRONT_NEAR_MM` **85 mm** (13/12/2026, trước 51), **ghi đè**; bên: `<= 80 mm`, chỉ khi `at_back_wall` (áp đuôi tường sau), ghi nếu chưa biết | Bản đồ (không ghi khi `Phase_ReadOnlyMap`) |
 | `MM_UI_Debounce_ISR` / `MM_HandOnLeftEye` (01/12/2026) | `adc_value[1]` **thô** | > **3300** (`UI_IR_PRESS_RAW`, ~1,4 cm) liên tục 30 ms = nhấn; < **2700** (`UI_IR_RELEASE_RAW`, > ~2,2 cm) = đã bỏ tay | `EVT_UI_IR_PRESSED` / `_RELEASED` |
 | `MM_Still_Holding_ISR` (tạm dừng) | 4 kênh đã lọc | Mỗi kênh không đổi quá max(25, 8 % giá trị chụp) | Cho phép đếm đủ 3 s chạy tiếp |
 | `print_LED` (test, 01/12/2026) | `adc_value[]`, `IR_*_Filt`, `IR_*_MM`, `IR_F_MM` | In thêm 3 cột khoảng cách `dL`, `dR`, `dF` (mm) qua USB | Gỡ lỗi / kiểm định bảng |
 | Nhánh IR phát hiện nhấc xe | — | Đã gỡ khỏi `mode_manager.c` khi chuyển sang HSM (`PICKUP_IR_*` chỉ còn tham khảo trong `mode_manager.h`) | — |
 
-Xử lý lỗi: không có kiểm tra lỗi ADC/DMA ở runtime (không bật ngắt ADC). Mẫu nhiễu đơn lẻ bị trung vị loại; IRFL bão hòa trên `IR_FL_SAT` (**3840**) hoặc mắt bên/trước dưới điểm gần nhất (`10 mm` / `25 mm`) thì kẹp tại cận dưới bảng.
+Xử lý lỗi: không có kiểm tra lỗi ADC/DMA ở runtime (không bật ngắt ADC). Mẫu nhiễu đơn lẻ bị loại khi bỏ max / min của khối 10 mẫu (`PostEdge` còn trung vị 3 riêng); IRFL bão hòa trên `IR_FL_SAT` (**3840**) hoặc mắt bên/trước dưới điểm gần nhất (`10 mm` / `25 mm`) thì kẹp tại cận dưới bảng.
 
 ## 4. Luồng 2 – IMU
 
@@ -210,7 +217,7 @@ flowchart TD
     J["IR đã lọc"] --> H
     H -->|"v mm/s, w độ/s (+ Wall_Avoid nếu né)"| K["dv = w x pi/180 x 76/2"]
     K --> L["target_speed_left = v - dv, target_speed_right = v + dv"]
-    L --> M["Tách ramp c_ref (Ramp_Limit theo hồ sơ + Ramp_AccelLimit) & d_ref (4 / 7.5 / 8.75 hoặc 12 mm/s khi né)"]
+    L --> M["Tách ramp c_ref (Ramp_Limit theo hồ sơ + Ramp_AccelLimit) & d_ref (Ramp_DiffLimit 7 / 7.6 / 16 hoặc 15.6 mm/s khi né)"]
     M --> N["ref_speed_left, ref_speed_right + ff_extra (ROT_*)"]
     N --> NODEO["Wheel_PID: ref = 0 thì reset và ra 0"]
     D --> NODEO
@@ -223,25 +230,25 @@ flowchart TD
 
 Các bước biến đổi:
 1. **Đếm xung**: `delta = (int16_t)(curr − prev)` trên số đếm 16 bit, đúng cả khi tràn. Từ 01/12/2026, cả `TIM2` và `TIM3` dùng chế độ **`TIM_ENCODERMODE_TI12`** (**140** số đếm / vòng bánh theo `ENCODER_CPR`; trước là `TI1` / 70; cũ 700).
-2. **Tốc độ / quãng đường**: `raw = ENC_SIGN × delta × MM_PER_COUNT / 0,002` với `MM_PER_COUNT_L` = π × 29,24 / 140 ≈
-   **0,656 mm**, `MM_PER_COUNT_R` = π × 29,03 / 140 ≈ **0,651 mm**. Tốc độ = quãng đường của `SPEED_WIN_TICKS` = 10 chu kỳ gần
-   nhất / 20 ms (**1 đếm ≈ 32,8 mm/s**, hay 328 mm/s nếu lấy hiệu 1 chu kỳ 2 ms), rồi lọc α = 0,3 (`SPEED_LPF_ALPHA`). Quãng đường cộng
+2. **Tốc độ / quãng đường**: `raw = ENC_SIGN × delta × MM_PER_COUNT / 0,002` với `MM_PER_COUNT_L/R` = π × 28,30 / 140 ≈
+   **0,635 mm** (12/12/2026, hiệu chuẩn theo `Wall_Scan_4Cells_Test`: 381,6 → 360 mm; trước 29,24 / 29,03). Tốc độ = quãng đường của `SPEED_WIN_TICKS` = 10 chu kỳ gần
+   nhất / 20 ms (**1 đếm ≈ 31,8 mm/s**, hay 318 mm/s nếu lấy hiệu 1 chu kỳ 2 ms; bộ quan sát vận tốc `USE_VEL_OBSERVER` có code nhưng mặc định tắt), rồi lọc α = 0,3 (`SPEED_LPF_ALPHA`). Quãng đường cộng
    từ tốc độ **chưa lọc** (đúng bằng số xung × mm/xung). Odometry dùng quãng đường tâm × hướng gyro.
 3. **Vòng ngoài** (`Motion_Update`, trong `Motion_PID_Step_2ms` khi ở trạng thái động cơ của HSM) tạo v (tiến) và w (quay)
    cho 6 chế độ (`MOTION_IDLE`, `MOTION_STRAIGHT`, `MOTION_TURN`, `MOTION_HOLD`, `MOTION_CURVE`, `MOTION_BACK`), từ 01/12/2026 chạy theo hồ sơ `MP` (`MPROF_BASE / SEARCH / RUN`):
-   - hãm tới đích dùng **`Stop_Profile(remaining, move_speed_mms)`** 2 bậc: còn xa hãm theo `MP->decel_mms2` (1000 / 3000 / 3500 mm/s²), khi `r <= r_t` (`MP_STOP_TAIL_MMS^2 / (2 × 1000)` ≈ 20 mm với `MP_STOP_TAIL_MMS` = 200 mm/s) chuyển sang hãm nhẹ `MOVE_DECEL_MMS2` (1000 mm/s²);
+   - hãm tới đích dùng **`Stop_Profile(remaining, move_speed_mms)`** 2 bậc: còn xa hãm theo `MP->decel_mms2` (1000 / 3400 / 4500 mm/s²), khi `r <= r_t` (`MP_STOP_TAIL_MMS^2 / (2 × 1000)` ≈ 20 mm với `MP_STOP_TAIL_MMS` = 200 mm/s) chuyển sang hãm nhẹ `MOVE_DECEL_MMS2` (1000 mm/s²);
    - trong `ST_STRAIGHT_BRAKE` (01/12/2026): chế độ hãm ngay (`straight_brake`) bỏ giữ hướng khi tốc độ tâm ≤ `STRAIGHT_BRAKE_HOLD_MMS` (50 mm/s); chế độ hãm tới đích (`straight_in_brake`) chốt `straight_hit = 1` khi vào `< 2 mm` và chỉ sửa lại khi trôi `>= MOVE_RETRY_MM` (10 mm);
    - điểm hãm (nếu có): v ≤ √(v_slow² + 2 × `MP->decel_mms2` × max(s_slow − quãng đã đi, 0));
    - trần sức động cơ `Straight_SpeedCeiling` và trần trước tường `Wall_SpeedLimit`;
    - `Wall_FrameUpdate` tích lũy góc sửa hệ hướng khi đi dọc 1 vách bên ổn định (`<= 70 mm`) để `Wall_FrameSlew()` xả dần tối đa `0,12° / 2 ms` vào `yaw_angle`; `PostEdge_Update` dịch `move_start_mm` / `cv_start` khi bắt cạnh mất tường cột;
-   - w = 20 × lệch hướng − 0,5 × tốc độ quay đã lọc + lái cân giữa ô (`Wall_CenterOffset` có vùng chết `10 mm` / trễ `3 mm`), kẹp ±90 °/s (đã bỏ khâu tỉ lệ `WALL_SIDE_MM` cũ từ 03/12/2026); sau đó cộng
+   - w = 20 × lệch hướng − 0,5 × tốc độ quay đã lọc + lái cân giữa ô (`Wall_CenterOffset`, vùng chết liên tục `10 mm`) + khâu I giữ hướng khi đi thẳng (`Straight_HeadI`, `HEADING_KI` 150, kẹp 40 °/s, 12/12/2026), kẹp ±90 °/s; sau đó cộng
      thêm đầu ra `Wall_Avoid()` (ngoài giới hạn ±90 °/s) và khi `v >= 200 mm/s` kẹp **tổng `w`** theo giới hạn bám ngang `MP->a_lat_mms2 / v × 180/π` (cả đi thẳng và pha tiếp cận/ra cua).
 4. **Tách 2 bánh**: dv = w × π/180 × `TRACK_WIDTH_MM`/2 (76/2). Đi thẳng và cua không kẹp theo `MAX_SPEED_MMS`; quay tại
    chỗ / đứng giữ hướng kẹp ±`MAX_SPEED_MMS` (2000 mm/s).
 5. **Ramp + PID + FF quay** (chỉ khi `motor_pid_enable` = 1): `ref_speed` tiến về `target_speed`, tách 2 thành phần: chung
-   `c_ref` (tâm xe) tối đa `Ramp_Limit() × 0,002` mỗi chu kỳ (`MP->ramp_mms2` = 2000 / 3750 / 4375 mm/s², tức 4 / 7,5 / 8,75 mm/s khi đi thẳng / cua; 2000 mm/s² ở chế độ khác), lúc tăng tốc còn giới hạn bởi `Ramp_AccelLimit` để PWM thật (trừ phần gia tốc)
-   + Ka × a ≤ `PWM_MAX` − 200 (`PWM_MAX = 3000` full 8,3 V từ 04/12/2026); lệch `d_ref` (lái) tối đa `Ramp_Limit() × 0,002` bình thường hoặc 12 mm/s (`AVOID_DIFF_ACCEL_MMS2`
-   6000 mm/s²) khi `avoid_active = 1`. `PID_Compute` dùng `Ks_rev` khi `setpoint < 0` (`Ks_rev > 0 ? Ks_rev : Ks`). Hệ số PID hiện tại (nền chạy sàn **Lần 8/10** + cập nhật `Ks_rev` sau **Lần 11** ngày 11/12/2026, `TI12` 140 đếm/vòng, `PWM_MAX = 3000`): trái `Ks = 350,0`, `Ks_rev = 0,0` *(đổi từ `425,0` ngày 11/12, chờ kiểm trên sàn)*, `Kf = 0,509`, `Ka = 0,292`, `Kp = 5,09`, `Ki = 6,21`, `Kd = 0`; phải `Ks = 270,0`, `Ks_rev = 0`, `Kf = 0,505`, `Ka = 0,223`, `Kp = 5,05`, `Ki = 8,02`, `Kd = 0`, cộng `pid.ff_extra` (`ROT_KA_FACTOR = 0,3`, `ROT_FRICTION_PWM = 650`). `ref` = 0 → reset PID (cả `a_prev_l/r`), xuất 0 (phanh). Khi `motor_pid_enable` = 0: ở trạng thái tĩnh của HSM chạy `Motion_BrakeHold()`, còn trong `BA_PUSH`
+   `c_ref` (tâm xe) tối đa `Ramp_Limit() × 0,002` mỗi chu kỳ (`MP->ramp_mms2` = 3500 / 3800 / 5000 mm/s², tức 7 / 7,6 / 10 mm/s khi đi thẳng / cua; `MAX_ACCEL_MMS2` 3500 mm/s² ở chế độ khác), lúc tăng tốc còn giới hạn bởi `Ramp_AccelLimit` để PWM thật (trừ phần gia tốc)
+   + Ka × a ≤ `PWM_MAX` − 200 (`PWM_MAX = 3000` full 8,3 V từ 04/12/2026); lệch `d_ref` (lái) tối đa `Ramp_DiffLimit() × 0,002` bình thường (`MP->diff_ramp_mms2` 3500 / 3800 / 8000 mm/s²) hoặc 15,6 mm/s (`AVOID_DIFF_ACCEL_MMS2`
+   7800 mm/s²; 9360 ở pha vào / ra cua) khi `avoid_active = 1`. `PID_Compute` dùng `Ks_rev` khi `setpoint < 0` (`Ks_rev > 0 ? Ks_rev : Ks`). Hệ số PID hiện tại (nền chạy sàn **Lần 8/10** + cập nhật `Ks_rev` sau **Lần 11** ngày 11/12/2026, `TI12` 140 đếm/vòng, `PWM_MAX = 3000`): trái `Ks = 350,0`, `Ks_rev = 0,0` *(đổi từ `425,0` ngày 11/12; Lần 12 trên sàn xác nhận giữ 0)*, `Kf = 0,509`, `Ka = 0,292`, `Kp = 5,09`, `Ki = 6,21`, `Kd = 0`; phải `Ks = 270,0`, `Ks_rev = 0`, `Kf = 0,505`, `Ka = 0,223`, `Kp = 5,05`, `Ki = 8,02`, `Kd = 0`, cộng `pid.ff_extra` (`ROT_KA_FACTOR = 0,3`, `ROT_FRICTION_PWM = 300`, `ROT_FRICTION_V0_MMS = 80` từ 11/12/2026, đã chạy tốt trên xe). `ref` = 0 → reset PID (cả `a_prev_l/r`), xuất 0 (phanh). Khi `motor_pid_enable` = 0: ở trạng thái tĩnh của HSM chạy `Motion_BrakeHold()`, còn trong `BA_PUSH`
    `Back_Update` trực tiếp gọi `Motor_SetPWM`.
 6. **PWM**: `Motor_Write` giữ một chân ở 100 % và băm chân kia: duty ≥ 0 → IN2 = 100 %, IN1 ở mức thấp trong |duty| /
    3000 chu kỳ (chạy tới / phanh xen kẽ); duty < 0 đối xứng; duty 0 → cả 2 chân 100 % (phanh). Nếu `motor_hw_ok` = 0 hoặc
@@ -265,7 +272,7 @@ Xử lý lỗi trong luồng này:
 ```mermaid
 flowchart TD
     A["Ngắt: quãng đã đi"] -->|"HW_Traveled"| B["Maze_SenseWalls_OnStraight (ST_STRAIGHT_* / ST_CURVE_*)"]
-    B -->|"quãng >= k x 180 - 105.0"| C["Straight_SenseCell k (bỏ qua ở MODE 2): đọc trái, phải, trước xa"]
+    B -->|"quãng >= k x 180 - 115"| C["Straight_SenseCell k (bỏ qua ở MODE 2): trái, phải theo cửa sổ SideWallHold, trước xa < 200 mm"]
     C -->|"Map_SetEdge force = false"| D["maze_map: bit tường + bit đã biết, ghi cả 2 phía cạnh"]
     D --> E["Straight_Replan k: Flood_Fill (Dijkstra 3D 1024 trạng thái, có cache)"]
     E --> F["w_cost / w_best_dir / w_run_len / w_end_dir"]
@@ -300,8 +307,8 @@ Quy tắc ghi / đè:
 
 | Thời điểm | Hàm | Cạnh | `force` |
 | :--- | :--- | :--- | :--- |
-| Đang chạy, tới điểm đọc ô k (trục cách tâm ô k `105,0 mm` từ 03/12/2026) | `Straight_SenseCell` (bỏ qua khi `Phase_ReadOnlyMap` ở MODE 2) | trái, phải, trước của ô k | false |
-| Đứng ở tâm ô (`ST_RUN_DECIDE`) | `Decide` (bỏ qua khi `Phase_ReadOnlyMap` ở MODE 2) | trước (ngưỡng gần `MAZE_FRONT_NEAR_IR` 700) | **true** |
+| Đang chạy, tới điểm đọc ô k (trục cách tâm ô k `115 mm` từ 13/12/2026) | `Straight_SenseCell` (bỏ qua khi `Phase_ReadOnlyMap` ở MODE 2) | trái, phải, trước của ô k | false |
+| Đứng ở tâm ô (`ST_RUN_DECIDE`) | `Decide` (bỏ qua khi `Phase_ReadOnlyMap` ở MODE 2) | trước (ngưỡng gần `MAZE_FRONT_NEAR_MM` 85 mm từ 13/12/2026); trái / phải chỉ khi `at_back_wall` | **true** (trước) |
 | Đứng ở tâm ô (`ST_RUN_DECIDE`) | `Decide` (bỏ qua khi `Phase_ReadOnlyMap` ở MODE 2) | trái, phải (`<= MAZE_SIDE_WALL_MM` 80 mm) | false |
 | Xe bị IR trước dừng sớm (`MRES_FRONT_WALL`) | `Straight_Done` (không ghi ở MODE 2) | trước của ô làm tròn được | **true** |
 | Vừa ra khỏi cung (`Motion_CurveExits()` đổi) | `Straight_FromCorner` (không ghi ở MODE 2) | phía rẽ của ô góc = mở | false |
@@ -309,7 +316,7 @@ Quy tắc ghi / đè:
 | Nạp từ Flash | `Maze_ImportMap` | toàn bộ (sau khi kiểm tra nhất quán) | — |
 
 Tìm đường (`Flood_Fill(ph, optimistic)`, cập nhật 04/12/2026): khi `MAZE_WEIGHTED_PATH = 1` (mặc định), firmware dùng **Dijkstra 3D** trên `1024` trạng thái `(x, y, hướng)` với min-heap tĩnh (`heap_states[1024]`, `heap_pos[1024]`), đặt chi phí 0 cho mọi trạng thái đích (4 ô tâm (7..8, 7..8), hoặc ô (0,0) khi về) rồi lan ngược theo đoạn thẳng `k` ô với bảng chi phí lõm `straight_cost_tab[16] = {0, 14, 24, 32, 39, 45, 50, 54, 58, 62, 66, 70, 74, 78, 82, 86}` cộng phạt cua (`MAZE_W_TURN_NORM = 26`, `MAZE_W_TURN_WIDE = 16` khi `k >= 2 && k_out >= 2`, `MAZE_W_UTURN = 80`). Kết quả lưu vào `w_cost`, `w_best_dir`, `w_run_len`, `w_end_dir` và giữ cache theo `(plan_dirty, plan_ph, plan_opt)` (`Map_SetEdge` / `Maze_ImportMap` đặt `plan_dirty = true`). Khám phá
-(`SEARCH_GOAL`, `SEARCH_START`, `MAZE_SEARCH_SPEED_MMS` = **800 mm/s**, hồ sơ `MPROF_SEARCH` đặt trong `Maze_OnEnterDecide`) dùng `optimistic = true`; chạy nhanh (`MAZE_RUN_SPEED_MMS` = **2000 mm/s**, hồ sơ `MPROF_RUN`) và quay về (`MAZE_RETURN_SPEED_MMS` = **800 mm/s**, `MPROF_SEARCH`) dùng `false` và ở chế độ **chỉ-đọc bản đồ** (`Phase_ReadOnlyMap`: tính sẵn đường 1 lần lúc xuất phát, không ghi tường mới từ cảm biến, không chạy `MRES_RECOVER`). Khi gửi đoạn thẳng (`Straight_Send`), nếu đích > 0 và ô đích có tường trước đã biết (`Map_HasWall`), trừ bớt `MAZE_STOP_SHORT_MM` (**10 mm**) để quay tại chỗ không chạm tường trước (`MAZE_ALIGN_ON_FRONT_WALL = 0`). Quay đầu chọn phía vách rộng hơn (`MAZE_UTURN_PICK_SIDE = 1`, `Uturn_Deg` so `HW_LeftMM` và `HW_RightMM`); nếu có tường sau (`MAZE_BACK_ALIGN_ON_UTURN = 1`), sau `ST_PIVOT_UTURN_180` xe thực hiện thêm căn tường sau (`ST_ALIGN_BACK_*`) rồi mới chạy tiếp.
+(`SEARCH_GOAL`, `SEARCH_START`, `MAZE_SEARCH_SPEED_MMS` = **800 mm/s**, hồ sơ `MPROF_SEARCH` đặt trong `Maze_OnEnterDecide`) dùng `optimistic = true`; chạy nhanh (`MAZE_RUN_SPEED_MMS` = **2000 mm/s**, hồ sơ `MPROF_RUN`) và quay về (`MAZE_RETURN_SPEED_MMS` = **800 mm/s**, `MPROF_SEARCH`) dùng `false` và ở chế độ **chỉ-đọc bản đồ** (`Phase_ReadOnlyMap`: tính sẵn đường 1 lần lúc xuất phát, không ghi tường mới từ cảm biến, không chạy `MRES_RECOVER`; dò map MODE 1 / MODE 3 thì có gỡ lỗi, xóa tường `MAZE_RECOVER_CELLS` = 2 ô gần nhất). Khi gửi đoạn thẳng (`Straight_Send`), nếu đích > 0 và ô đích có tường trước đã biết (`Map_HasWall`), trừ bớt `MAZE_STOP_SHORT_MM` (**10 mm**) để quay tại chỗ không chạm tường trước (`MAZE_ALIGN_ON_FRONT_WALL = 0`). Quay đầu chọn phía vách rộng hơn (`MAZE_UTURN_PICK_SIDE = 1`, `Uturn_Deg` ưu tiên `HW_LateralMM` = `Motion_GetLateralMM` khi \|lệch\| ≥ 1 mm, không có thì so `HW_LeftMM` và `HW_RightMM`); nếu có tường sau (`MAZE_BACK_ALIGN_ON_UTURN = 1`), sau `ST_PIVOT_UTURN_180` xe áp lưng tường sau (`ST_ALIGN_BACK_PUSH` → `ST_ALIGN_BACK_ZERO`) rồi quyết định ngay ở −54 mm (`at_back_wall`, từ 11/12/2026).
 
 Vị trí xe trong bản đồ (`rob_x`, `rob_y`, `rob_h`) chỉ được cập nhật ở các mốc: kết thúc đoạn thẳng (`Straight_SetPosition`
 làm tròn quãng đã đi tới tâm ô gần nhất, không quá đích đoạn), ra khỏi cung (`Straight_FromCorner` = ô góc, hướng mới),

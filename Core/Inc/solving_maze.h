@@ -143,8 +143,19 @@
  *   - Điểm hãm về tốc độ vào cua dời từ điểm đọc tới ĐẦU CUNG (solving_maze.c Straight_SetSlow): tới điểm đọc xe còn
  *     nhanh hơn tốc độ vào cua, sau khi quyết định rẽ hãm trong 48 mm (hồ sơ dò map: tới ~700 mm/s ở điểm đọc)
  *   - Ô phải dừng (ngõ cụt / đích) còn 130 mm để hãm */
+/* 13/12/2026 (người dùng: "trong lúc xe đang đi dò map thì hay mắc phải lỗi dò cột thành tường", "lỗi xảy ra khi cua
+ * sau", "dùng phương án tốt nhất để bỏ được lỗi"): 130 -> 115. Ở 130 cửa sổ có tường (pid.h WALL_HOLD_WIN_*) cho tia mắt
+ * bên chỉ cách mặt cột phía sau (cột giữa ô k-1 / k, mặt ở 84 mm trước tâm ô k) 35-45 mm, mà chùm tia thật còn thấy cột
+ * thêm ~20 mm (log Wall_Scan 12/12: tụt 50 % khi trục +24 mm, hình học +4.5) và sau cua vị trí dọc có thể sai 10-15 mm
+ * -> ô k (ô 2 sau cua, ô 1 có vách) bị ghi vách ảo. Mô phỏng hsmsim chùm tia 18.5 độ (đuôi ~20 mm như xe thật): 62 vách
+ * ảo / 13 mê cung. Ở 115 tia cách mặt cột 50-60 mm.
+ *   - Cung L140 (D 81.8 mm): cửa sổ nối cua 115 - 81.8 + 6 = 39.2 mm (~67 ms ở ~584 mm/s tại điểm đọc, ngang bản
+ *     105 / cung 130 trước 03/12: 35 mm, 67-73 ms). Tốc độ không đổi (điểm hãm ở đầu cung)
+ *   - Tường trước ô k cách mũi 115 - 70 + 84 = 129 mm, không có -> ~309 mm: MAZE_FRONT_FAR_MM 200 vẫn ở giữa
+ *   - Vẫn > 98.2 mm (điểm ra cung trước tâm ô kế): ô đầu sau cua nối / cua khẩn cấp vẫn đọc ngay lúc ra cung
+ *   - Ô phải dừng còn 115 - MAZE_STOP_SHORT_MM = 105 mm để hãm (~584 mm/s ở điểm đọc ô chưa biết: cần ~64 mm) */
 #ifndef MAZE_SENSE_BEFORE_MM
-#define MAZE_SENSE_BEFORE_MM      130.0f     /* 130 mm trước tâm ô (105 -> 130 ngày 12/12/2026) */
+#define MAZE_SENSE_BEFORE_MM      115.0f     /* 115 mm trước tâm ô (105 -> 130 ngày 12/12/2026, 130 -> 115 ngày 13/12/2026) */
 #endif
 /* 12/12/2026 (người dùng 12/12/2026: "thay đổi thông số này thành 130 điều chỉnh các quỹ đạo hàm cua tương ứng", chọn "chỉ trường hợp A"): MODE 1 / 3 dò map KHÔNG từ chối nối cua vì xe quá nhanh: vẫn
  * nhận cua, đoạn tiếp cận hãm hết mức (MP->decel_mms2), không kịp thì vào cung nhanh hơn bảng (có thể trượt / lệch,
@@ -173,10 +184,13 @@
                                                 không có -> tường ô k+1 ~324 mm (150 -> 200: giữa 2 mức, IR ~430 / ~150) */
 #endif
 #ifndef MAZE_FRONT_NEAR_MM
-#define MAZE_FRONT_NEAR_MM        51.0f      /* Đứng ở tâm ô: mũi - tường dưới mức này = có tường trước (có: 14-54 mm,
-                                                không: >= 194 mm). IR 1500 (người dùng 12/12/2026, trước 700 ~94 mm) */
+#define MAZE_FRONT_NEAR_MM        85.0f      /* Đứng yên trong ô: mũi - tường dưới mức này = có tường trước.
+                                                13/12/2026: nâng 51 -> 85 mm (khớp pid.h WALL_PRESENT_MM = 85 mm) để bao
+                                                trọn cả dừng non (44-54 mm) và trạng thái áp tường sau at_back_wall
+                                                (-54 mm -> mũi cách tường 68 mm, đo thực tế Wall_Scan Lần 4 là 61-70 mm);
+                                                khi không có tường thì tường ô kế cách mũi >= 162-248 mm */
 #endif
-/* GỠ LỖI Ở MODE 1 / 3 (01/12/2026, người dùng: "khi lỗi ... xóa dữ liệu 5 ô đã ghi gần nhất, quên tường 5 ô đó, dò tiếp";
+/* GỠ LỖI Ở MODE 1 / 3 (01/12/2026, người dùng: "khi lỗi ... xóa dữ liệu 5 ô đã ghi gần nhất, quên tường 5 ô đó, dò tiếp"; số ô nay là MAZE_RECOVER_CELLS = 2;
  * 12/12/2026: MODE 3 đồng bộ y hệt MODE 1 - "chức năng cơ bản mode 3 và mode 1 phải đồng bộ giống nhau").
  * Lỗi lệch hướng > 30 độ / quá giờ chuyển động / không còn đường trong MODE 1 / 3 không về ERROR nữa: xe phanh, chốt ô theo
  * quãng đã đi (như tạm dừng), xóa mọi tường đã ghi của MAZE_RECOVER_CELLS ô ghi gần nhất (trừ biên ngoài và tường Đông ô
@@ -215,6 +229,8 @@ typedef struct
     uint8_t cell_x;            /* Ô đại diện của phần tử (phục vụ chốt vị trí khi bị nhấc giữa chừng) */
     uint8_t cell_y;
     uint8_t heading_cardinal;  /* Hướng lưới gần nhất 0..3 */
+    uint8_t front_ref_mm;      /* RSEG_STRAIGHT ngay trước cung có tường trước: số đọc mắt trước (mm mũi - tường) lúc bắt
+                                * đầu cung, 0 = không dùng (pid.c FRONT_FIX_*, 13/12/2026) */
     float   dist_mm;           /* RSEG_STRAIGHT: tổng quãng thẳng (đã cộng post_mm cung trước + pre_mm cung sau) */
     float   edge_off_mm;       /* RSEG_STRAIGHT chéo: khoảng cách từ đầu đoạn tới trung điểm cạnh đầu tiên (= post_mm) */
     float   v_max_mms;         /* RSEG_STRAIGHT: trần vận tốc; RSEG_ARC: vận tốc tâm hằng trong cung */

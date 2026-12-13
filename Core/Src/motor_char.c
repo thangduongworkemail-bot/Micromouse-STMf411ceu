@@ -1041,6 +1041,7 @@ static void Char_DumpAll(void)
         Outf(Out_Usb, "#CH_PARAM,MAX_SPEED_MMS,%.1f\r\n#CH_PARAM,ACCEL_LSB_PER_G,%.1f\r\n#CH_PARAM,IMU_DIV,%d\r\n#CH_PARAM,ABORT,%u\r\n#CH_PARAM,LOG_FULL,%u\r\n",
              (double)MAX_SPEED_MMS, (double)ACCEL_LSB_PER_G, CHAR_IMU_DIV, (unsigned)t->abort, (unsigned)t->full);
         Outf(Out_Usb, "#CH_PARAM,GAINS_SUGGESTED,%u\r\n", (unsigned)t->gains_sug);
+        Outf(Out_Usb, "#CH_PARAM,USE_VEL_OBSERVER,%d\r\n", USE_VEL_OBSERVER);   /* So A/B vòng vận tốc (pid.h) */
         for (uint8_t w = 0U; w < 2U; w++) {
             const char c = (w != 0U) ? 'R' : 'L';
             Outf(Out_Usb, "#CH_PARAM,KS_%c,%.4f\r\n#CH_PARAM,KF_%c,%.6f\r\n#CH_PARAM,KA_%c,%.7f\r\n",

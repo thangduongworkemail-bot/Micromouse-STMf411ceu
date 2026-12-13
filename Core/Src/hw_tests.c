@@ -306,7 +306,9 @@ void MPU6500_Test(uint16_t temp_seconds)
    cùng đếm 60 MHz nên từ TIM4->CNT tính được chính xác chu kỳ DWT của lần kích tới. Mỗi mẫu:
      1. Đặt LED ở trạng thái đầu (tắt khi quét BẬT, bật khi quét TẮT), giữ IRS_HOLD_US để mắt thu về hẳn trạng thái đó.
      2. Tắt ngắt, tính lần kích ADC tới, chờ tới (lần kích - d us) thì đổi LED, chờ tới (lần kích + IRS_READ_AFTER_US)
-        thì đọc adc_value[0..3] (DMA đã chép xong cả 4 kênh), bật ngắt lại. Tắt ngắt <= d + 240 us.
+        thì đọc lượt quét vừa xong trong vùng DMA (ADC_IR_LatestSet: DMA đã chép xong cả 4 kênh), bật ngắt lại. Tắt ngắt
+        <= d + 240 us. 13/12/2026: adc_value[] nay là trung bình khối 2 ms do IR_Tick ghi (ngắt đang tắt -> không cập nhật),
+        nên đọc thẳng lượt quét theo bộ đếm DMA.
    Kênh k (0 FL, 1 L, 2 R, 3 FR) bắt đầu lấy mẫu chậm hơn kênh 0 k x 5.2us ((144 + 12) chu kỳ / 30 MHz), cửa sổ lấy mẫu
    4.8us -> độ trễ thật của kênh k = d + k x 5.2us. Báo cáo in cả 2.
    Đổi cả 3 chân PA8 / PA9 / PA10 cùng lúc (như ADC_IR_EmittersOn), không đụng động cơ. Xong trả LED về trạng thái cũ.
@@ -371,7 +373,7 @@ static void Irs_Sample(uint8_t before, uint8_t after, uint32_t d_us, uint16_t ou
     Irs_WaitUntil(t_trig - d_cyc);
     GPIOA->BSRR = (after != 0U) ? IRS_EMIT_PINS : ((uint32_t)IRS_EMIT_PINS << 16);
     Irs_WaitUntil(t_trig + IRS_READ_AFTER_US * irs_cyc_us);
-    for (uint32_t k = 0; k < ADC_IR_CHANNELS; k++) out[k] = adc_value[k];
+    ADC_IR_LatestSet(out);                                               // 13/12/2026: lượt quét vừa xong (adc_dma[])
     __enable_irq();
 }
 // reps mẫu cùng điều kiện -> trung bình + độ lệch chuẩn từng kênh.

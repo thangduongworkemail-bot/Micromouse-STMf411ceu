@@ -45,6 +45,43 @@ extern volatile uint8_t test_override_isr;
 // 1 = lấy hiệu 1 chu kỳ như động cơ cũ
 #define SPEED_WIN_TICKS       10
 #define SPEED_LPF_ALPHA      0.3f            // Hệ số lọc thông thấp vận tốc đo (0..1, nhỏ = lọc mạnh)
+// BỘ QUAN SÁT VẬN TỐC alpha-beta (12/12/2026, kế hoạch tối ưu vòng vận tốc: so A/B với cửa sổ trượt; ghi đè bằng -D).
+//   0: cửa sổ SPEED_WIN_TICKS (MPROF_RUN trên 600 mm/s: MP_RUN_SPEED_WIN_TICKS) + lọc SPEED_LPF_ALPHA như cũ
+//   1: mỗi bánh ước lượng vị trí x và vận tốc v: dự đoán x += v dt + a_ref dt^2 / 2, v += a_ref dt (a_ref = gia tốc
+//      ramp vận tốc đặt của chu kỳ vừa đo), sửa theo r = x_encoder - x_dự_đoán: x += VEL_OBS_ALPHA r, v += VEL_OBS_BETA r / dt.
+//      Bỏ bước nhảy đổi cửa sổ ở 600 mm/s. Mô phỏng mở (scratchpad obs_sim.py: bánh bám trễ bậc 1 15-60 ms, lượng tử
+//      0.635 mm / đếm): nhiễu xác lập như cửa sổ (RMS 300 mm/s: 11.3 / 10.8; 1500 mm/s: 12.2 / 13.3), sai số lúc ramp
+//      MODE 2 (5000 / 4500 mm/s^2) nhỏ hơn ~3 lần (RMS 15 / 47 mm/s). Lợi ích CHỈ nhờ a_ref: bỏ a_ref thì như cũ (54);
+//      phần gia tốc thật khác a_ref (kẹt, trượt, va, PWM bão hòa) vẫn trễ (ALPHA / BETA - 0.5) dt = 13 ms như cửa sổ.
+//      Không sửa sai số xác lập +10..20 mm/s của Lần 12: đó là feedforward Ks dư, không phải trễ đo. CHƯA chạy trên xe
+#ifndef USE_VEL_OBSERVER
+#define USE_VEL_OBSERVER      0
+#endif
+// Cực kép z = 0.75 (tắt dần 7 ms): ALPHA = 1 - z^2, BETA = (1 - z)^2. Mô phỏng z 0.60 .. 0.85: 0.70 - 0.75 sai số nhỏ nhất
+#define VEL_OBS_ALPHA         0.4375f
+#define VEL_OBS_BETA          0.0625f
+// CHỐNG TRƯỢT BÁNH (12/12/2026, kế hoạch nâng cấp quỹ đạo mục 2.2; khung, mặc định TẮT, ghi đè bằng -D):
+// Traj_Observer_Step_2ms() (ngắt TIM9, sau vòng ngoài) so tốc độ quay theo encoder w_enc = (vR - vL) / TRACK_WIDTH_MM với
+// gyro (heading_rate_f). Gyro qua thêm 1 tầng trễ SLIP_ENC_LAG_S (bù trễ cửa sổ vận tốc encoder), rồi cả 2 qua cùng bộ lọc
+// SLIP_TAU_S. |hiệu| > SLIP_DPS_MIN + SLIP_FRAC x |w_gyro| liên tục SLIP_HOLD_MS -> ĐANG TRƯỢT: gia tốc đặt của ramp (chung,
+// lệch; phần lái khẩn cấp của Wall_Avoid giữ nguyên) x SLIP_ACCEL_SCALE và đóng băng khâu I của PID vận tốc 2 bánh. Hết
+// sau SLIP_RELEASE_MS sạch. KHÔNG đụng PWM: chỉ đổi gia tốc vận tốc đặt + khâu I. Chỉ xét khi ĐI THẲNG (cả chéo), đã vào
+// đoạn thẳng SLIP_SETTLE_MS và |v tâm| >= SLIP_V_MIN_MMS (cua, quay tại chỗ, căn tường, lùi áp tường: tắt). Mô phỏng 13
+// mê cung (không có trượt dọc) khi xét cả cua: báo nhầm 5-18 lần / mê cung, trong cung MODE 2 540-800 mm/s tốc độ quay
+// encoder = 1.5-1.8 x gyro (bánh trượt ngang) và 20-40 ms đầu đoạn thẳng ngay sau cua. GIỚI HẠN: 2 bánh trượt như nhau
+// (tăng tốc / phanh gắt thẳng) không tạo hiệu tốc độ quay -> không thấy; chỉ bắt được trượt lệch 1 bánh. Ngưỡng chưa đo
+#ifndef USE_SLIP_GUARD
+#define USE_SLIP_GUARD        0
+#endif
+#define SLIP_ENC_LAG_S        0.009f          // Trễ cửa sổ vận tốc 10 chu kỳ: (10 - 1) / 2 x 2 ms
+#define SLIP_TAU_S            0.02f           // Lọc chung 2 tín hiệu tốc độ quay (s)
+#define SLIP_DPS_MIN          40.0f           // Ngưỡng hiệu tốc độ quay tối thiểu (độ/s)
+#define SLIP_FRAC             0.25f           // + phần tỉ lệ theo |tốc độ quay gyro|
+#define SLIP_HOLD_MS          20              // Vượt ngưỡng liên tục chừng này mới coi là trượt
+#define SLIP_RELEASE_MS       60              // Dưới ngưỡng liên tục chừng này thì thôi
+#define SLIP_V_MIN_MMS        150.0f
+#define SLIP_SETTLE_MS        100             // Bỏ qua chừng này đầu mỗi đoạn thẳng (quá độ quay lúc ra cua)
+#define SLIP_ACCEL_SCALE      0.85f           // Hệ số gia tốc ramp khi đang trượt
 // Không giới hạn điện áp 6V nữa (04/12/2026): cho phép xuất tối đa 100% duty = PWM_PERIOD (= 3000, full áp pin MOTOR_SUPPLY_V)
 #define PWM_ARR               2999            // = ARR của TIM1 và TIM5 (version1.ioc)
 #define PWM_PERIOD            (PWM_ARR + 1)   // CCR = PWM_PERIOD: chân ở mức cao 100%
@@ -278,18 +315,34 @@ extern volatile uint8_t test_override_isr;
 #define ROBOT_HALF_W_MM           40.0f           // Nửa bề rộng thân xe ở mũi
 #define SIDE_EYE_WALL_MM          (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - SIDE_EYE_LAT_MM)   // Mắt -> vách khi giữa ô (59)
 #define SIDE_WALL_EDGE_MM         (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - ROBOT_HALF_W_MM)    // Mép thân -> vách khi giữa ô (44)
-#define AVOID_GAP_MM              15.0f           // Khe mép thân - vách dự đoán dưới mức này thì né
+#define AVOID_GAP_MM              15.0f           // Khe mép thân - vách dự đoán dưới mức này thì né (pha vào / ra cung)
+// 12/12/2026 (kế hoạch an toàn bám tường): ĐI THẲNG không chéo né sớm hơn, khe AVOID_STRAIGHT_GAP_MM thay AVOID_GAP_MM.
+// Nối với cân giữa ô (Wall_CenterOffset, vùng chết WALL_CENTER_DEADBAND_MM quanh mốc giữa ô wall_ctr_*_mm, 44 -> lái từ
+// khe 34): khe né mỗi bên = min(AVOID_STRAIGHT_GAP_MM, mốc - vùng chết - AVOID_STRAIGHT_CTR_MARGIN_MM), không dưới
+// AVOID_GAP_MM. Mốc 44: đúng 30 mm. Mắt lệch / mốc MODE 3 nhỏ (vd 38): né lùi về 24, luôn chừa 4 mm chỉ có cân giữa ô
+// lái -> 2 cơ chế không cãi nhau quanh giữa ô. 2 vách cùng < 30 cần lối đi < 140 mm (thật 168): không thể né qua lại
+// 2 bên. Lệnh né liên tục từ 0 tại khe ngưỡng (không bậc). Không áp dụng: đi chéo (Diag_PillarAvoid), lùi, v < AVOID_MIN_MMS
+#define AVOID_STRAIGHT_GAP_MM     30.0f
+// 13/12/2026 (người dùng: "né tường trong cua thành 23 mm và tăng độ phản ứng lên 1.2 trong lúc cua"): pha vào / ra cung
+// (MOTION_CURVE ngoài đoạn cung) né khi khe dự đoán < AVOID_CURVE_GAP_MM (trước: AVOID_GAP_MM 15); KP, MAX, DIFF_ACCEL
+// x AVOID_CURVE_GAIN, AVOID_RATE_TAU_S / AVOID_CURVE_GAIN (19.5 -> 23.4 độ/s/mm, 390 -> 468 độ/s, 7800 -> 9360 mm/s^2,
+// 0.015 -> 0.0125 s; vẫn kẹp a_lat / v). Đi thẳng giữ nguyên. Né trong đoạn cung (CQ_AVOID_*) không đổi
+#define AVOID_CURVE_GAP_MM        23.0f
+#define AVOID_CURVE_GAIN          1.2f
+#define AVOID_STRAIGHT_CTR_MARGIN_MM 4.0f
 #define AVOID_LOOK_S              0.12f           // Nhìn trước (s)
-#define AVOID_KP_DPS_PER_MM       15.0f           // Độ/s quay né cho mỗi mm thiếu khe
-#define AVOID_MAX_DPS             300.0f
+// 12/12/2026: KP / MAX / DIFF_ACCEL x1.3, AVOID_RATE_TAU_S / 1.3 (kế hoạch "tăng độ linh hoạt 1,3x" đi thẳng). Trước: 15 / 300
+// / 6000 / 0.02
+#define AVOID_KP_DPS_PER_MM       19.5f           // Độ/s quay né cho mỗi mm thiếu khe
+#define AVOID_MAX_DPS             390.0f
 #define AVOID_MIN_MMS             100.0f          // Tâm xe chậm hơn: không né (căn tường, bò tới tường)
 #define AVOID_SETTLE_MS           40              // Vách thấy liên tục chừng này mới dùng tốc độ đổi IR
 // 01/12/2026: trong AVOID_RATE_HOLD_MS đầu (vách vừa hiện) không lọc tốc độ đổi khe (giữ 0). Với ngưỡng có vách 80 mm,
 // lúc vách hiện khe nhảy 80 -> 44 mm trong vài ms; lọc ngay thì sau 40 ms vẫn còn ~-350 mm/s -> né nhầm 3-5 chu kỳ
 // mỗi lần vách bên đổi (mô phỏng ô trống xen kẽ: 32 chu kỳ / 1.5 m)
 #define AVOID_RATE_HOLD_MS        20
-#define AVOID_RATE_TAU_S          0.02f           // Lọc tốc độ đổi khe theo IR
-#define AVOID_DIFF_ACCEL_MMS2     6000.0f         // Phần lái 2 bánh đổi nhanh tới mức này khi đang né
+#define AVOID_RATE_TAU_S          0.015f          // Lọc tốc độ đổi khe theo IR. 0.02 -> 0.015 ngày 12/12/2026 (x1.3)
+#define AVOID_DIFF_ACCEL_MMS2     7800.0f         // Phần lái 2 bánh đổi nhanh tới mức này khi đang né. 6000 -> 7800 (12/12/2026)
 // Tránh tường bên kiểu cũ (lệch hướng tỉ lệ, cộng trong giới hạn PD): mép thân gần tường hơn WALL_SIDE_MM thì lái ra xa
 // WALL_SIDE_DEG_PER_MM độ cho mỗi mm thiếu. 01/12/2026 đổi từ IR (WALL_SIDE_IR 1200, 0.1 độ / đơn vị IR với LED cũ ~ khe
 // vài mm: mô phỏng cũ xiên 3 độ vào vách lên IR ~1235, khe 2.5 mm) sang mm theo bảng mắt bên
@@ -359,12 +412,20 @@ extern volatile uint8_t test_override_isr;
 //   - Luật hội tụ theo THỜI GIAN: vận tốc ngang đặt = -WALL_CENTER_RATE_INV_S x lệch -> góc lái thêm asin(RATE x lệch / v)
 //     (cùng hằng số thời gian 1 / RATE ở mọi tốc độ), kẹp MP->wall_ctr_max_deg
 #ifndef WALL_CENTER_RATE_INV_S
-#define WALL_CENTER_RATE_INV_S  12.0f         // Tốc độ hội tụ lệch ngang (1/s -> tau 83 ms; vòng hướng + lọc IR trễ ~70 ms).
+#define WALL_CENTER_RATE_INV_S  15.6f         // Tốc độ hội tụ lệch ngang (1/s -> tau 64 ms; vòng hướng + lọc IR trễ ~70 ms).
                                               // 8 -> 12 ngày 12/12/2026 (người dùng: về giữa nhanh gấp 1.5 lần), cùng góc kẹp
-                                              // WALL_CENTER_MAX_DEG / MP_RUN_WALL_CTR_MAX_DEG 1 -> 1.5 độ
+                                              // WALL_CENTER_MAX_DEG / MP_RUN_WALL_CTR_MAX_DEG 1 -> 1.5 độ. Cùng ngày 12 -> 15.6,
+                                              // kẹp 1.5 -> 1.95, WALL_CENTER_TAU_S 0.02 -> 0.015 (kế hoạch x1.3)
 #endif
-#define WALL_CENTER_SOLID_MM    68.0f         // Vách đọc <= mức này mới coi là vách chắc để cân (giữa ô 44, lệch 24 mm vẫn nhận)
-#define WALL_CENTER_STABLE_MM   30.0f         // ... và phải liên tục chừng này mm quãng đi
+#define WALL_CENTER_SOLID_MM      68.0f       // Vách đọc <= mức này mới coi là vách chắc để cân (giữa ô 44, lệch 24 mm vẫn nhận)
+#define WALL_CENTER_STABLE_MM     30.0f       // Ngưỡng dự phòng (trong cửa sổ cột hoặc vách không phẳng): liên tục 30 mm (lọc xung cột)
+// 13/12/2026: khóa vách nhanh sau cua (12 mm thay vì 30 mm) nhờ 2 lớp lọc chống xung đột với cột / PostCenter_Update:
+//   (1) Ngoài cửa sổ cột (|s_grid - s_ref_L/R| > 25 mm): cho phép khóa nhanh sau WALL_CENTER_STABLE_FAST_MM (12 mm)
+//   (2) Kiểm tra độ phẳng vách: d_max - d_min <= WALL_CENTER_FLAT_MM (5 mm) trên đoạn 12 mm (xung cột chữ V biến thiên 15-30 mm)
+#define WALL_CENTER_STABLE_FAST_MM 12.0f      // Khóa vách phẳng nhanh ngoài vùng cột (mm) -> chỉnh tâm nhanh gấp 2.5 lần sau cua
+#define WALL_CENTER_FLAT_MM       5.0f        // Biên độ d_max - d_min tối đa trên đoạn 12 mm để xác nhận vách phẳng (loại cột chữ V)
+#define WALL_CENTER_STEP_MAX_MM   2.5f        // Bước nhảy |d - d_prev| lớn hơn mức này (đang lên sườn vách) -> dời mốc đo phẳng
+#define WALL_CENTER_POST_WIN_MM   25.0f       // Nửa bề rộng vùng loại trừ cột quanh mốc POST_EDGE_OFFSET_L/R khi chưa khóa vách (mm)
 #define WALL_CENTER_PULL_MAX_MM 20.0f         // 1 vách: phần kéo LẠI GẦN vách tối đa (mm lệch, TRƯỚC vùng chết). 10 -> 20
                                               // ngày 12/12/2026 cùng vùng chết 10 mm: kéo vào thực tế vẫn tối đa 10 mm
 #define WALL_CENTER_DEADBAND_MM 10.0f         // 12/12/2026: |lệch| <= mức này không lái; xa hơn kéo (|lệch| - 10), liên tục
@@ -375,12 +436,30 @@ extern volatile uint8_t test_override_isr;
 // 1 độ = vận tốc ngang 0.0175 v (5 mm/s ở 300 mm/s, 14 mm/s ở 800 mm/s). Né tường khẩn cấp (Wall_Avoid) vẫn vượt mức này
 // Cùng ngày (người dùng: "tăng hệ số pid của tường để xe về giữa nhanh gấp 1.5 lần"): 1 -> 1.5 độ cùng
 // WALL_CENTER_RATE_INV_S 8 -> 12 (chỉ tăng hệ số thì lệch lớn vẫn bị kẹp 1 độ). Xe có thể lệch hướng tới 1.5 độ lúc kéo về
-#define WALL_CENTER_MAX_DEG   1.5f            // Góc lái thêm tối đa (độ). 5 -> 1 -> 1.5 ngày 12/12/2026
-#define WALL_CENTER_TAU_S     0.02f           // Lọc thông thấp lệch ngang (s)
+#define WALL_CENTER_MAX_DEG   1.95f           // Góc lái thêm tối đa (độ). 5 -> 1 -> 1.5 -> 1.95 ngày 12/12/2026
+#define WALL_CENTER_TAU_S     0.015f          // Lọc thông thấp lệch ngang (s). 0.02 -> 0.015 ngày 12/12/2026
 #define WALL_CENTER_FULL_MMS  150.0f          // Dưới tốc độ này góc lái thêm giảm dần theo tốc độ (đứng: 0)
 #define WALL_CENTER_FRONT_MM  71.0f           // Mắt trước gần hơn (mm mũi - tường) dưới mức này thì thôi cân: mắt bên
                                               // thấy cả tường trước. 12/12/2026: IR 1000 -> 71 mm (bảng IRFR)
                                               // (IR 1000 người dùng đặt 01/12/2026, LED mới; trước: 600)
+// CĂN TÂM THEO ĐỈNH CỘT / CỘT TƯỜNG NGANG (PostCenter_Update, 13/12/2026):
+// Chỉ chạy trên đoạn thẳng vuông góc khi KHÔNG có tường dọc chắc (Wall_CenterOffset không hoạt động).
+// Khắc phục 3 bẫy vật lý đo được từ Wall_Scan Lần 4:
+//   (1) Cột đơn 12 mm phản xạ yếu hơn tường phẳng -> giữa ô đọc d_min ~56-59 mm (không so với 44 mm, chỉ đẩy ra khi < 46 mm)
+//   (2) Cột đơn vs cột tường ngang chênh ~5-10 mm -> cân 2 cột chỉ chạy khi |dR_min - dL_min| > POST_CENTER_PAIR_DB_MM (16 mm)
+//   (3) Đỉnh trái/phải lệch 8-21 mm do khác góc chiếu (24.0 vs 7.4 độ) -> chụp riêng cực tiểu dL_min, dR_min theo cửa sổ cột
+//       quanh POST_EDGE_OFFSET_L/R rồi mới chốt và xả mềm góc lái trong POST_CENTER_SPAN_MM (110 mm) của ô mở tiếp theo.
+#ifndef POST_CENTER_ENABLE
+#define POST_CENTER_ENABLE        1           // 1: bật chỉnh tâm nhẹ theo đỉnh cột trên hành lang mở; 0: tắt (so A/B)
+#endif
+#define POST_CENTER_WIN_HALF_MM   30.0f       // Cửa sổ quét quanh mốc cột mỗi bên +-30 mm (bắt cả cột đơn & cột tường ngang)
+#define POST_CENTER_DETECT_MM     78.0f       // Đỉnh cột hợp lệ phải đọc <= 78 mm (loại nền trống > 100 mm)
+#define POST_CENTER_PUSH_MM       46.0f       // Ngưỡng đẩy 1 phía: d_min < 46 mm -> xe đang dạt sát hàng cột, đẩy nhẹ ra
+#define POST_CENTER_PAIR_DB_MM    16.0f       // Vùng chết khi cân 2 đỉnh cột đối xứng (lọc sai lệch cột đơn vs tường ngang)
+#define POST_CENTER_MAX_ERR_MM    15.0f       // Kẹp lượng lệch ngang ước lượng từ cột tối đa +-15 mm
+#define POST_CENTER_SPAN_MM       110.0f      // Quãng đường xả mềm lệnh chỉnh tâm sau mỗi cột (mm)
+#define POST_CENTER_RATE_INV_S    8.0f        // Độ mạnh hội tụ nhẹ cho cột (1/s, êm hơn tường dọc 15.6)
+#define POST_CENTER_MAX_DEG       1.5f        // Góc lái thêm tối đa theo cột (độ, vẫn kẹp <= MP->wall_ctr_max_deg)
 // SỬA HỆ HƯỚNG THEO VÁCH BÊN (Wall_FrameUpdate, 01/12/2026; chỉ bản mê cung HSM, wall_frame_enable). Tắt căn tường
 // trước thì không còn gì giữ hệ hướng gyro đúng với lưới mê cung ngoài lùi chạm tường ở ngõ cụt. Mô phỏng 13 mê cung: hệ
 // hướng lệch >= ~1 độ (sai thang gyro 0.16 %, cú ép tường lệch ~1 độ) là chuỗi cua zíc-zắc trôi ngang tới chạm tường.
@@ -407,9 +486,18 @@ extern volatile uint8_t test_override_isr;
 //   CHỈ dùng khi đi từ đoạn CÓ tường sang KHÔNG tường: sau khi IR tụt qua 50% nền, mắt phải đọc xa hơn
 //   SIDE_WALL_DETECT_MM (80 mm) trong vòng POST_EDGE_OPEN_SPAN_MM mới sửa; vẫn còn thấy vách (chỗ nối 2 tấm vách, cột giữa
 //   2 vách, nhiễu) -> bỏ
-#define POST_EDGE_OFFSET_MM       24.0f       // Trục bánh sau tâm ô k lúc tia rời mép cột = 180 - 156 mm. 4.5 -> 15 ngày 12/12/2026;
-                                              // 15 -> 24 cùng ngày (2 log Wall_Scan, 16 cạnh, bắt 50 % IR nền + bù 0.364*(d - 44):
-                                              // trục cách tâm ô kế 156.5 mm, tản +-5 mm; log thứ 2 đã đúng bánh 28.30: 2 ô = 360 mm)
+// 13/12/2026 (từ Lần 3 & Lần 4 Wall_Scan với bảng adc.c mới): 2 mắt bên có góc chiếu thực tế lệch nhau ~16.6 độ:
+//   - Mắt trái (IRL): tan(24.0 độ) = 0.445 (đo trên 8 cột Lần 4, RMSE 3.36 mm), mốc sườn 50% tại d = 44 mm là +18.7 mm
+//   - Mắt phải (IRR): tan(7.4 độ)  = 0.130 (đo trên 8 cột Lần 4, RMSE 1.64 mm), mốc sườn 50% tại d = 44 mm là +26.4 mm (+-1.16 mm)
+//   - Tổng trễ chuỗi LED/IR trong PostEdge_Update = 4.0 ms (2.0 ms trung vị 3 mẫu ở 500 Hz + 1.0 ms trễ lấy mẫu
+//     trung bình 0.5*dt của ngắt TIM9 + ~1.0 ms đáp ứng phototransistor/RC & chu kỳ ADC TIM4 0.2 ms):
+//     bù theo vận tốc s_cross -= v_mms * POST_EDGE_IR_DELAY_S (1.2 mm ở 300 mm/s, 3.2 mm ở 800 mm/s, 8.0 mm ở 2000 mm/s).
+#define POST_EDGE_OFFSET_L_MM     18.7f       // Trục bánh sau tâm ô k lúc tia TRÁI rời mép cột (d = 44 mm, đã trừ trễ LED)
+#define POST_EDGE_OFFSET_R_MM     26.4f       // Trục bánh sau tâm ô k lúc tia PHẢI rời mép cột (d = 44 mm, đã trừ trễ LED)
+#define POST_EDGE_TAN_L           0.445f      // tan(góc chếch thực mắt TRÁI ~24.0 độ, đo từ Lần 4)
+#define POST_EDGE_TAN_R           0.130f      // tan(góc chếch thực mắt PHẢI ~7.4 độ, đo từ Lần 4)
+#define POST_EDGE_IR_DELAY_S      0.0040f     // Tổng trễ LED + ADC + lấy mẫu TIM9 + trung vị 3 mẫu (4.0 ms)
+#define POST_EDGE_OFFSET_MM       (0.5f * (POST_EDGE_OFFSET_L_MM + POST_EDGE_OFFSET_R_MM))  // Trung bình 2 bên (22.55 mm)
 #define POST_EDGE_OPEN_SPAN_MM    40.0f       // 12/12/2026: sau điểm tụt 50%, phải thấy > SIDE_WALL_DETECT_MM trong chừng này mm
 // 12/12/2026 (cập nhật theo dữ liệu 3 lượt Wall_Scan): dùng lại mốc SƯỜN XUỐNG tương đối 50% IR_base (khử lệch
 // 22-26 mm của ngưỡng cứng 80 mm giữa bên gần/xa tường), xác nhận mở thật (> SIDE_WALL_DETECT_MM) trong vòng
@@ -419,7 +507,8 @@ extern volatile uint8_t test_override_isr;
 #define POST_EDGE_MIN_WALL_MM     30.0f       // Phải thấy vách ổn định liên tục >= 30 mm trước cột mới cho phép bắt cạnh
 #define POST_EDGE_PLATEAU_MAX_MM  68.0f       // d <= mức này coi là đang trong lòng vách (trên mức này khóa nền IR_base)
 #define POST_EDGE_DROP_SPAN_MM    25.0f       // Sườn tụt tối đa từ lúc rời mặt bằng tới 50 % ir_base (mm)
-#define POST_EDGE_MAX_LAT_MM      20.0f       // Cho phép bắt cạnh khi |d_base - mốc giữa ô| <= 20 mm (đã có bù SIDE_EYE_TAN)
+#define POST_EDGE_MAX_LAT_MM      30.0f       // Cho phép bắt cạnh khi |d_base - mốc giữa ô| <= 30 mm (đã có bù SIDE_EYE_TAN).
+                                              // 20 -> 30 ngày 13/12/2026 (người dùng)
 #define POST_EDGE_MAX_CORR_MM     20.0f       // Cửa sổ bảo vệ +-20 mm (tránh nhảy nhầm ô nếu có vật lạ / nhiễu)
 #define POST_EDGE_MIN_SPEED_MMS   80.0f       // Tốc độ tối thiểu để cập nhật và hiệu chỉnh theo cạnh cột
 // CỜ BẬT / TẮT PostEdge lúc dịch (12/12/2026, người dùng: "tạo cờ để bật tắt chức năng PostEdge"; ghi đè bằng -D).
@@ -442,17 +531,23 @@ extern volatile float post_edge_last_mm;      // Sai số dọc vừa bù ở l�
 //             48.5 -> 38.5 mm trước tâm ô k, đã qua mép cột giữa ô k-1 / k ít nhất 35 mm. Chốt CÓ ngay khi trung bình 5 mẫu liên tiếp trong cửa sổ <= SIDE_WALL_DETECT_MM
 //   KHÔNG vách [k*180 - 180, k*180 - 130]: tia quét từ cột giữa ô k-1 / k tới 38.5 mm trước tâm ô k (ô trước có vách thì
 //             ~15 mm đầu vẫn thấy vách cũ, chùm tia). Chốt KHÔNG ngay khi trung bình 5 mẫu liên tiếp > SIDE_WALL_DETECT_MM
+// 13/12/2026 (lỗi nhận cột thành tường ở ô 2 sau cua, xem solving_maze.h MAZE_SENSE_BEFORE_MM): 2 cửa sổ đóng ở 115
+// (cùng điểm đọc), CÓ vách [k*180 - 125, k*180 - 115]: tia quét 33.5 -> 23.5 mm trước tâm ô k, cách mặt cột phía sau
+// 50-60 mm. Cửa sổ có tường KHÔNG còn chốt ngay nhóm 5 mẫu đầu: kết quả = trung bình 5 mẫu MỚI NHẤT (lúc đóng = 5 mẫu
+// cuối, xa cột nhất). Trước đây nhóm đầu (gần cột) chỉ cần 1 lần <= 80 là chốt CÓ và thắng mọi mâu thuẫn
 // Mẫu = trung vị 3 mẫu ADC đổi ra mm, mỗi 2 ms khi xe đang tiến (5 mẫu = 8 mm ở 0.8 m/s). Kết hợp mỗi bên
 // (Motion_GetSideWallConfirmed): cửa sổ có tường chốt CÓ -> có vách (thắng khi mâu thuẫn); không thì cửa sổ không tường
 // chốt KHÔNG -> không vách; không thì cửa sổ có tường đủ 5 mẫu (chưa chốt) -> không vách; chỉ cửa sổ không tường đủ 5 mẫu
 // (chưa chốt) -> có vách
-#define WALL_HOLD_WIN_START_MM    140.0f      // Mở cửa sổ có tường của ô k khi trục còn cách tâm ô k chừng này
-#define WALL_HOLD_WIN_END_MM      130.0f      // Đóng cửa sổ = MAZE_SENSE_BEFORE_MM (điểm đọc tường của bộ giải).
+#define WALL_HOLD_WIN_START_MM    125.0f      // Mở cửa sổ có tường của ô k khi trục còn cách tâm ô k chừng này.
+                                              // 140 -> 125 ngày 13/12/2026 (cùng điểm đọc 130 -> 115)
+#define WALL_HOLD_WIN_END_MM      115.0f      // Đóng cửa sổ = MAZE_SENSE_BEFORE_MM (điểm đọc tường của bộ giải).
+                                              // 130 -> 115 ngày 13/12/2026 (lỗi nhận cột thành tường sau cua)
                                               // 12/12/2026 (người dùng: "chỉnh lại mốc nhận biết tường thành 140-130"):
                                               // 105 -> 130 cùng điểm đọc. Cửa sổ có tường còn 10 mm: 5 mẫu 2 ms cần
                                               // <= 1000 mm/s (dò map tối đa 800); tia quét 48.5 -> 38.5 mm trước tâm ô k
 #define OPEN_HOLD_WIN_START_MM    180.0f      // Mở cửa sổ không tường của ô k khi trục còn cách tâm ô k chừng này
-#define OPEN_HOLD_WIN_END_MM      130.0f      // Đóng cửa sổ không tường
+#define OPEN_HOLD_WIN_END_MM      115.0f      // Đóng cửa sổ không tường (130 -> 115 ngày 13/12/2026, = điểm đọc)
 #define SIDE_WIN_AVG_N            5U          // Số mẫu liên tiếp lấy trung bình (12/12/2026, thay đếm tỉ lệ cả quãng quét)
 // Kết quả bộ theo dõi vách của ô cell_k (tính từ gốc đoạn thẳng đang chạy, ô 1 = ô kế tiếp). true: có ít nhất 1 cửa sổ
 // đủ 5 mẫu, *has_left / *has_right = có vách. false: không đủ (vd ô đầu ngay sau cua nối: ra cung ở 98.2 mm trước tâm
@@ -702,6 +797,10 @@ extern volatile uint16_t curve_emg_refused_n;
 extern volatile uint16_t curve_force_fast_n;
 extern uint8_t curve_side_check;         // 1 (mặc định): cua cong kiểm mắt phía rẽ ở CURVE_SENSE_BEFORE_MM, có tường thì hủy cua
 extern uint8_t wall_center;               // 1 (mặc định): đi thẳng tới thì cân giữa ô theo tường bên (WALL_CENTER_), 0: tắt
+#if USE_SLIP_GUARD
+extern volatile uint32_t slip_guard_ticks;    // Số chu kỳ 2 ms đang coi là trượt (USE_SLIP_GUARD)
+extern volatile uint16_t slip_guard_events;   // Số lần vào trạng thái trượt
+#endif
 extern volatile float wall_ctr_l_mm;      // Mốc giữa ô (mép thân - vách khi giữa ô) bên trái / phải (mm), xem LEDCAL_*
 extern volatile float wall_ctr_r_mm;
 // Cờ trạng thái đi giữa ô (chỉ để báo / log; từ 11/12/2026 không còn vùng chết, IR luôn kéo khi có vách chắc):
@@ -795,11 +894,23 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #define CURVE_A_WHEEL_MAX_MMS2    1500.0f     // Gia tốc tối đa mỗi bánh trong cung (đổi độ cong + đổi tốc) -> v đầu cung
 #define CURVE_LAT_KP_DEG_PER_MM   0.5f        // Sửa lệch ngang: độ / mm (tắt dần sau ~115mm đi)
 #define CURVE_LAT_MAX_DEG         5.0f
+// 13/12/2026 (lỗi nhận cột thành tường ở ô 2 sau cua): cua dò map (MODE 1 / 3) không có vách lưng ô góc <= 60 mm thì lệch
+// ngang đầu cung y0 lấy từ lệch ngang ước lượng trên đoạn tiếp cận (lat_est_mm: cân giữa ô theo vách bên chắc + trôi theo
+// sai số hướng, + = lệch trái), kẹp CURVE_Y0_LAT_MAX_MM. Trước đây y0 = 0: xe lệch ngang y trước cua (vùng chết cân giữa
+// ô cho phép tới 10 mm) thì sau khi quay 90 độ thành lệch DỌC y trên hướng mới mà odometry không thấy -> cửa sổ vách ô kế
+// tiếp đặt sai chỗ. Có y0, khâu bám ngang trong cung kéo xe về quỹ đạo mẫu, ds_exit chiếu phần còn lại sang gốc đoạn sau.
+// 0: như cũ
+#ifndef CURVE_Y0_FROM_LAT
+#define CURVE_Y0_FROM_LAT         0           // 13/12/2026: TẮT. Mô phỏng 13 mê cung: điểm đọc 115 + 5 mẫu cuối một mình đã
+                                              // hết vách ảo (chùm tia 18.5 độ: 62 -> 0); bật thêm cờ này không bớt gì mà
+                                              // chùm tia 24 độ làm Portugal kẹt (chạm, 4 lỗi). Giữ để thử A/B trên xe
+#endif
+#define CURVE_Y0_LAT_MAX_MM       10.0f
 #define CURVE_SENSE_BEFORE_MM     SIDE_EYE_LOOK_MM   // Đọc mắt bên phía rẽ khi trục còn cách tâm ô góc chừng này
                                               // (91.5 mm > D 76.0 của cung: dư 15.5 mm để kịp hủy cua nếu phía rẽ bít)
 #define CURVE_SETTLE_DEG          2.0f        // Pha C: lệch hướng / lệch ngang dưới mức này mới tăng tốc lại
 #define CURVE_SETTLE_MM           3.0f
-#define CURVE_EXIT_BLEND_MM       60.0f       // Pha C: đi được chừng này sau cung thì cân giữa ô theo tường bên (nếu có)
+#define CURVE_EXIT_BLEND_MM       30.0f       // Pha C: đi được chừng này sau cung thì cân giữa ô theo tường bên (60 -> 30 ngày 13/12/2026)
 #define CURVE_EXIT_ACCEL_MMS2     1000.0f     // Pha C: trần tốc độ tăng dần từ v cuối cung (không nhảy lên MAX_ACCEL ngay khi ra
                                               // cung); cũng là gia tốc tâm tối đa khi tăng tốc ở nửa sau cung
 // Sửa vị trí dọc bằng MÉP TƯỜNG BÊN phía rẽ (tường hành lang vào hết ở cột góc -> mắt bên tụt): trục cách tâm ô góc bao
@@ -965,7 +1076,7 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #define MP_RUN_HEADING_KP         28.0f
 #define MP_RUN_HEADING_KD         0.80f
 #ifndef MP_RUN_WALL_CTR_MAX_DEG
-#define MP_RUN_WALL_CTR_MAX_DEG   1.5f        // 4 -> 1 -> 1.5 ngày 12/12/2026 (về giữa nhanh 1.5 lần, xem WALL_CENTER_MAX_DEG).
+#define MP_RUN_WALL_CTR_MAX_DEG   1.95f       // 4 -> 1 -> 1.5 -> 1.95 ngày 12/12/2026 (x1.5 rồi x1.3, xem WALL_CENTER_MAX_DEG).
                                               // Trước đó 2.5 -> 4 ngày 11/12/2026 (cân giữa ô bỏ vùng chết): 2.5 độ chỉ cho
                                               // ~40 mm/s ngang ở 900 mm/s sau cua -> lệch 10 mm mất 250 ms
 #endif
@@ -998,6 +1109,19 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 // nhỏ, bảng cq_avoid_thr[] ở pid.c) trừ CQ_AVOID_MARGIN_MM. Đọc gần hơn ngưỡng -> lái ra xa
 // CQ_AVOID_DEG_PER_MM x (ngưỡng - đọc), kẹp CQ_AVOID_MAX_DEG, cộng vào hướng đích lái (như sửa lệch ngang). Đoạn cung nào
 // số đọc chuẩn đã quá gần (mắt nhìn xiên vào cột, < CQ_AVOID_MARGIN_MM + CQ_AVOID_MIN_MM) thì tắt né ở đoạn đó
+// TRUYỀN LỆCH NGANG SANG CUNG KẾ TIẾP (13/12/2026, người dùng: "thêm truyền lệch ngang cv_elat sang cung kế tiếp").
+// MODE 2, cung nối THẲNG vào cung (không có đoạn thẳng giữa): lệch ngang odometry lúc kết thúc cung trước (q_next_lat_mm,
+// đã kẹp +-10 mm, + = lệch trái theo hướng cuối cung) x CURVE_ELAT_CARRY_K làm lệch ban đầu y0 của cung sau. Trước đây:
+//  - cung bắt đầu vuông góc: y0 chỉ từ vách lưng IR <= 60 mm, không có vách thì 0 (bỏ mất lệch). Vách IR vẫn ưu tiên
+//    (đo tuyệt đối, odometry không thấy trượt ngang)
+//  - cung bắt đầu chéo (DS45 / DS135 / DD90) ngay sau cung: y0 = straight_diag_lat_mm, đã bị cung trước xóa về 0
+// Đoạn thẳng nạp vào giữa thì xóa q_next_lat_mm (đoạn chéo đã nhận lệch này như cũ), nên chỉ tác dụng khi 2 cung liền nhau
+#ifndef CURVE_ELAT_CARRY_ENABLE
+#define CURVE_ELAT_CARRY_ENABLE   0           // 13/12/2026: tắt. Mô phỏng 9 lần cung nối cung: lệch odometry mang sang
+                                              // đúng dấu với lệch thật 4/9 (IR vách lưng 7/7): lệch ngang sau cua chủ yếu do
+                                              // lệch DỌC lúc vào cung, odometry không thấy
+#endif
+#define CURVE_ELAT_CARRY_K        1.0f        // 1: giữ nguyên lệch (như đã truyền sang đoạn chéo); < 1: giảm bớt
 #ifndef CQ_AVOID_ENABLE
 #define CQ_AVOID_ENABLE           1
 #endif
@@ -1081,17 +1205,43 @@ typedef struct {
 #ifndef DIAG_LAT_MAX_DEG
 #define DIAG_LAT_MAX_DEG          4.0f          // Trần góc lái bù lệch ngang odometry khi chạy thẳng chéo (độ)
 #endif
+// ĐẨY TRỤ CHÉO BẰNG 2 MẮT TRƯỚC (12/12/2026, kế hoạch mục 2.3; mặc định TẮT, chờ log Diag_Zigzag_Test để chỉnh ngưỡng).
+// Chạy chéo (straight_diag_mode): đúng 1 mắt trước thấy vật gần (mm mũi - vật < DIAG_FRONT_TRIG_MM) còn mắt kia không thấy
+// (>= DIAG_FRONT_WALL_MM) -> bẻ ra xa phía đó DIAG_FRONT_KP_DEG_MM x (TRIG - d), kẹp DIAG_FRONT_MAX_DEG, cộng vào góc né
+// trụ theo mắt bên (Diag_PillarAvoid; tổng vẫn kẹp DIAG_PILLAR_MAX_DEG). Cả 2 mắt < DIAG_FRONT_WALL_MM = tường chắn cuối
+// đoạn chéo: tắt. Hình học: mắt trước nhìn thẳng ở +-15 mm ngang, hàng trụ kênh chéo cách tâm ~55 mm -> tia thẳng chỉ
+// chạm hàng trụ khi lệch hướng lớn (12-17 độ trong tầm bảng 140 mm); phần còn lại nhờ nón tia IR (chưa đo)
+#ifndef DIAG_FRONT_AVOID_ENABLE
+#define DIAG_FRONT_AVOID_ENABLE   0
+#endif
+#define DIAG_FRONT_TRIG_MM        60.0f         // 1 mắt trước gần hơn mức này: đẩy ra
+#define DIAG_FRONT_WALL_MM        100.0f        // Cả 2 mắt gần hơn mức này: tường chắn cuối đoạn, tắt
+#define DIAG_FRONT_KP_DEG_MM      0.08f         // Độ bẻ cho mỗi mm thiếu (50 mm thiếu -> 4 độ)
+#define DIAG_FRONT_MAX_DEG        4.0f          // Trong khoảng 3-5 độ của kế hoạch
 #ifndef DIAG_POST_DETECT_MM
 #define DIAG_POST_DETECT_MM       28.0f         // Ngưỡng nhận diện đỉnh trụ góc đi ngang qua mắt bên khi chạy chéo (mm)
 #endif
 #ifndef DIAG_POST_RELEASE_MM
 #define DIAG_POST_RELEASE_MM      38.0f         // Ra khỏi vùng đỉnh trụ (mm) -> chốt vị trí cực tiểu đã qua
 #endif
+#ifndef DIAG_POST_LOOK_L_MM
+// 13/12/2026: tính riêng cho 2 mắt từ đo thực tế Lần 4 (tầm nhìn ở d=44 mm: trái 66.4 mm với tan 0.445, phải 68.8 mm
+// với tan 0.130; chuyển về khe chéo chuẩn d=15.2 mm -> trái 66.4 - 0.445*28.8 = 53.6 mm, phải 68.8 - 0.130*28.8 = 65.1 mm).
+#define DIAG_POST_LOOK_L_MM       53.6f       // Tầm nhìn trước trục của mắt TRÁI tại đỉnh trụ chéo (d = 15.2 mm)
+#endif
+#ifndef DIAG_POST_LOOK_R_MM
+#define DIAG_POST_LOOK_R_MM       65.1f       // Tầm nhìn trước trục của mắt PHẢI tại đỉnh trụ chéo (d = 15.2 mm)
+#endif
+#ifndef DIAG_POST_REF_MM
+#define DIAG_POST_REF_MM          15.2f       // Khe mép thân - đỉnh trụ chuẩn ở giữa kênh chéo 45 độ (mm)
+#endif
+#ifndef DIAG_POST_IR_DELAY_S
+// DiagPost_Update đọc IR_L_MM()/IR_R_MM() (đã qua IR_Tick): trung vị 3 mẫu (2.0 ms) + lọc IIR alpha=0.3 (4.7 ms)
+// + lấy mẫu TIM9 (1.0 ms) + phototransistor/ADC (1.0 ms) = ~8.7 ms (ở 1000 mm/s = 8.7 mm, 1500 mm/s = 13.0 mm).
+#define DIAG_POST_IR_DELAY_S      0.0087f
+#endif
 #ifndef DIAG_POST_LOOK_MM
-// 12/12/2026: 82 -> 78. Sim 13 mê cung (đầu cung hàng đợi MODE 2 vào từ đường chéo DS45 / DS135 / DD90): 82 thì cung
-// bắt đầu trễ TB +1.6..+3.6 mm (mô hình 1 tia; trễ lọc IR) / +5.0..+5.7 mm (mô hình chùm tia +-9.5 độ khớp mốc mất tường
-// 165 mm đo trên xe); 78 -> +0.3..+0.9 / +3.0..+3.2 mm. Chưa có số đo đỉnh trụ chéo trên xe thật (Diag_Zigzag_Test)
-#define DIAG_POST_LOOK_MM         78.0f         // Tia mắt bên (+70 mm, chếch 20 độ) quét đỉnh trụ sớm hơn trục bánh (hình học 82 mm)
+#define DIAG_POST_LOOK_MM         (0.5f * (DIAG_POST_LOOK_L_MM + DIAG_POST_LOOK_R_MM))
 #endif
 #ifndef DIAG_POST_MAX_CORR_MM
 #define DIAG_POST_MAX_CORR_MM     14.0f         // Cửa sổ chấp nhận hiệu chỉnh dọc theo đỉnh trụ chéo (+-14 mm << 63.6 mm nửa bước)
@@ -1099,6 +1249,32 @@ typedef struct {
 #ifndef DIAG_POST_GAIN
 #define DIAG_POST_GAIN            0.50f         // Hệ số giảm chấn khi dịch move_start_mm theo đỉnh trụ chéo
 #endif
+
+// SỬA ĐIỂM BẮT ĐẦU CUNG THEO TƯỜNG TRƯỚC (FrontFix, 13/12/2026, MODE 2 run_queue[]). Đoạn thẳng vuông góc ngay trước cung
+// SS90 / SS180 / SD135 mà ô bắt đầu cung có tường trước (theo bản đồ, solving_maze.c RunQueue_FrontRef): trong
+// FRONT_FIX_WIN_MM cuối đoạn, so quãng còn lại theo encoder với số đọc 2 mắt trước (mm mũi - tường, TB 2 mắt, bù trễ lọc
+// IR) trừ mốc (FRONT_FIX_EDGE_MM - pre của cung); còn FRONT_FIX_APPLY_MM tới đầu cung thì dời gốc đoạn (như PostEdge) theo
+// sai số trung bình. Lý do: sai số dọc (PostEdge / cung trước) đổi dấu qua mỗi cung chữ U và không có cạnh cột nào sửa
+// giữa 2 chữ U; SS180 vào trễ 1 mm là mất ~1 mm khe tới tường trước ô góc (sim apec2011, mô hình tia cũ: trễ 10.6 mm -> 0.4 mm)
+#ifndef FRONT_FIX_ENABLE
+#define FRONT_FIX_ENABLE          1
+#endif
+#define FRONT_FIX_EDGE_MM         104.0f      // Mũi - tường trước khi trục ở trung điểm cạnh vào ô: 180 - 6 (nửa vách) - 70 (trục ->
+                                              // mũi, x_front thân xe). CHƯA đo trên xe: đặt trục đúng mép ô, print_LED dF phải ~104
+#define FRONT_FIX_WIN_MM          30.0f       // Lấy mẫu khi còn <= 30 mm tới đầu cung (số đọc <= ~134 mm, còn trong bảng 140 mm)
+#define FRONT_FIX_APPLY_MM        4.0f        // Còn <= 4 mm (2 ms ở 2 m/s): chốt và sửa 1 lần
+#define FRONT_FIX_MIN_N           4U          // Ít nhất 4 mẫu hợp lệ (8 ms) mới sửa
+#define FRONT_FIX_EYE_DIFF_MM     12.0f       // 2 mắt lệch nhau quá mức này (xe xiên / mắt chạm mép cột): bỏ mẫu
+#define FRONT_FIX_HEAD_DEG        3.0f        // Lệch hướng đích quá mức này: bỏ mẫu
+#define FRONT_FIX_GATE_MM         25.0f       // Sai số 1 mẫu quá mức này (đọc nhầm): bỏ mẫu
+#define FRONT_FIX_MAX_CORR_MM     20.0f       // Sai số trung bình quá mức này: không tin, không sửa (= POST_EDGE_MAX_CORR_MM). 13/12/2026: 15 -> 20, sim alljapan-029 SD45 lệch -13.5 mm làm sai số trước SD135 ~17 mm bị bỏ, cung lệch -17.7 mm; 20: sửa +16.9, còn -1.0 mm
+#define FRONT_FIX_GAIN            1.0f
+#define FRONT_FIX_LAG_S           0.003f      // Trễ đọc IR (adc.c 13/12/2026: khối trung bình 2 ms ~1 ms + IIR IR_FILT_K 0.6 ~1.3 ms
+                                              // + mắt thu ~0.5 ms): số đọc chậm -> xa hơn thật. Chưa đo trên xe
+#define FRONT_FIX_MIN_MMS         150.0f      // Chậm hơn: không lấy mẫu
+#define FRONT_FIX_MIN_STRAIGHT_MM 40.0f       // Đoạn thẳng ngắn hơn: không đủ cửa sổ, không gắn mốc
+extern volatile uint16_t ff_fix_n, ff_skip_n;   // Số lần đã sửa / có mốc mà không sửa (thiếu mẫu, sai số quá cửa sổ)
+extern volatile float    ff_last_mm;            // Lượng sửa gần nhất (mm, âm = xe trễ hơn encoder tưởng)
 
 const CurveSpec_t *Curve_GetSpec(CurveType_t type);
 float   Curve_SpecSpeed(CurveType_t type, uint8_t profile_idx);
@@ -1155,7 +1331,8 @@ void     Motion_AlignBackZeroDone(uint8_t ok);
 void     Motion_LoadAlignBackFwd(float dist_mm);
 float    Motion_BackReturnDist(void);
 void     Motion_QueueResetISR(void);            // Xóa trạng thái nối chuỗi run_queue[] (gọi khi bắt đầu / thoát hàng đợi)
-uint32_t Motion_LoadQueueStraight(float dist_mm, float v_max_mms, float v_end_mms, uint8_t is_diag, float diag_edge_off_mm, uint8_t stop_at_end);
+uint32_t Motion_LoadQueueStraight(float dist_mm, float v_max_mms, float v_end_mms, uint8_t is_diag, float diag_edge_off_mm, uint8_t stop_at_end,
+                                  float front_ref_mm);
 uint32_t Motion_LoadQueueArc(CurveType_t type, int8_t dir, float v_turn_mms);
 #endif
 extern float yaw_scale;                   // Độ nhạy gyro đang dùng (khởi đầu = YAW_SCALE, Gyro_Spin_Calibrate sửa)

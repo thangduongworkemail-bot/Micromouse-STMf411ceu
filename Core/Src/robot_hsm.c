@@ -243,7 +243,7 @@ static void To_Decide(uint8_t mres)
     HSM_Transition(ST_RUN_DECIDE);
 }
 /* MODE 1 / 3 (dò map; 12/12/2026 người dùng: "chức năng cơ bản mode 3 và mode 1 phải đồng bộ giống nhau" -> MODE 3 gỡ
- * lỗi y hệt MODE 1): lỗi chuyển động không về ERROR mà về ST_RUN_DECIDE (MRES_RECOVER): bộ giải chốt ô, xóa tường 5 ô ghi
+ * lỗi y hệt MODE 1): lỗi chuyển động không về ERROR mà về ST_RUN_DECIDE (MRES_RECOVER): bộ giải chốt ô, xóa tường MAZE_RECOVER_CELLS ô ghi
  * gần nhất, dò tiếp (solving_maze.h MAZE_RECOVER_*). Hết lượt gỡ / MODE 2: false -> báo lỗi như cũ */
 static volatile uint8_t recover_err = 0U;          /* Lỗi vừa gỡ (main in ra) */
 static bool Try_Recover(uint8_t err)
@@ -283,7 +283,8 @@ static void Arbiter_DispatchQueueSeg(uint16_t idx)
     g_robot.rq_idx    = idx;
     if (seg->kind == (uint8_t)RSEG_STRAIGHT) {
         const uint32_t to_ms = Motion_LoadQueueStraight(seg->dist_mm, seg->v_max_mms, seg->v_end_mms,
-                                                        seg->is_diag, seg->edge_off_mm, seg->stop_end);
+                                                        seg->is_diag, seg->edge_off_mm, seg->stop_end,
+                                                        (float)seg->front_ref_mm);
         HSM_Transition(ST_STRAIGHT_CRUISE);
         g_robot.group_enter_tick   = g_robot.tick_2ms;
         g_robot.leaf_timeout_ticks = HSM_TICKS(to_ms);
@@ -817,7 +818,8 @@ static const char *Err_Name(uint8_t e)
 {
     static const char *const names[] = { "?", "phan cung (IMU / dong co)", "cho xuat phat qua 20s (xe chua nam yen / tay con che)",
                                          "chuyen dong qua gio (ket banh?)", "lech huong qua 30 do (sai YAW_SIGN? bi va?)",
-                                         "khong con duong toi dich", "chon mode khong hop le" };
+                                         "khong con duong toi dich", "chon mode khong hop le",
+                                         "MODE 2 gap tuong chan duong bat ngo" };
     return (e < (uint8_t)(sizeof(names) / sizeof(names[0]))) ? names[e] : "?";
 }
 /* ----- In ghi vết cờ (robot_hsm.h HSM_TRACE_*) ----- */
@@ -1058,7 +1060,7 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
             } else if (prev == ST_PAUSE_RESUMING) {
                 Maze_OnResume();
             } else if (g_robot.last_motion_result == MRES_RECOVER) {
-                /* MODE 1 / 3 lỗi chuyển động: xe đang phanh, chờ đứng yên rồi bộ giải chốt ô / xóa 5 ô / dò tiếp */
+                /* MODE 1 / 3 lỗi chuyển động: xe đang phanh, chờ đứng yên rồi bộ giải chốt ô / xóa MAZE_RECOVER_CELLS ô / dò tiếp */
                 snprintf(hsm_msg, sizeof(hsm_msg), "MODE %u LOI: %s -> khong dung, xoa 5 o ghi gan nhat, do tiep (lan %u/%u)\r\n",
                          (unsigned)g_robot.run_mode, Err_Name(recover_err), (unsigned)g_robot.recover_count,
                          (unsigned)MAZE_RECOVER_MAX);

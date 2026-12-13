@@ -123,7 +123,9 @@ static uint16_t prev_cnt_right = 0;
 //   Lần 11 kê bánh (docs/motor-data/2026-12-11_lan11_ke-banh_report.md): trái lùi 94 + 0.4962 v, tới 89 + 0.5007 v
 //   -> chiều lùi chỉ cần thêm ~5 PWM (lần 7: +92, lần 6: +73), kẹt lùi bánh trái đã hết sau khi sửa cọ bánh.
 //   CHƯA kiểm trên sàn: chạy CHAR_RUN_FLOOR, so bài 5 bước 0 -> -300 với lần 10 (sai -1.7 mm/s). Lùi trái hụt tốc
-//   rõ (sai < -20 mm/s, bước lùi không vào ngưỡng ổn định) thì đặt lại 425.
+//   rõ (sai > +20 mm/s, bước lùi không vào ngưỡng ổn định) thì đặt lại 425.
+//   12/12/2026: sửa dấu tiêu chí (trước ghi "< -20"): firmware tính sai = v_ss - v_t, lùi -300 mà chỉ đạt -280 là +20
+//   (docs/motor-data/2026-12-11_lan12_san_ksrev0_report.md). Lần 12 lùi trái sai -12.9 mm/s -> giữ Ks_rev 0.
 PID_TypeDef pid_speed_left  = { .Ks = 350.0f, .Ks_rev = 0.0f,   .Kf = 0.509f, .Ka = 0.292f, .Kp = 5.09f, .Ki = 6.21f, .Kd = 0.0f, .out_min = -PWM_MAX, .out_max = PWM_MAX };
 PID_TypeDef pid_speed_right = { .Ks = 270.0f, .Ks_rev = 0.0f,   .Kf = 0.505f, .Ka = 0.223f, .Kp = 5.05f, .Ki = 8.02f, .Kd = 0.0f, .out_min = -PWM_MAX, .out_max = PWM_MAX };
 uint8_t motor_hw_ok = 0;                   // 1: PB0/PA3 đã là chân PWM (CubeMX), 0: khóa động cơ
@@ -216,6 +218,17 @@ static float heading_grid_ref = 0.0f;     // Hướng lúc đặt gốc: các h�
 static float wall_gain = 0.0f;                  // Độ nhạy căn tường g (r / độ) đã đo, 0 = chưa đo (xem pid.h)
 static float wall_gain_ir = 0.0f;                // TB 2 mắt trước lúc đo g (g đổi theo khoảng cách)
 static float heading_rate_f = 0.0f;              // Tốc độ quay (gyro) đã lọc cho khâu D (độ/s, dương = trái)
+#if USE_SLIP_GUARD
+// Chống trượt bánh (pid.h USE_SLIP_GUARD, 12/12/2026): Traj_Observer_Step_2ms đặt, ramp + PID_Compute đọc
+static float   slip_scale   = 1.0f;               // Hệ số gia tốc ramp (1 hoặc SLIP_ACCEL_SCALE)
+static uint8_t pid_i_freeze = 0U;                 // 1: PID_Compute không cộng dồn khâu I
+volatile uint32_t slip_guard_ticks  = 0U;
+volatile uint16_t slip_guard_events = 0U;
+static void Traj_Observer_Step_2ms(void);
+#define SLIP_K  slip_scale
+#else
+#define SLIP_K  1.0f
+#endif
 static volatile uint8_t hold_active = 0;         // Đứng giữ hướng: 1 = đang quay về hướng đích
 static uint8_t heading_set = 0;                  // 0: chưa lấy hướng gốc
 float yaw_scale = YAW_SCALE;                     // Độ nhạy gyro đang dùng (Gyro_Spin_Calibrate sửa lúc chạy)
@@ -361,6 +374,9 @@ float PID_Compute(PID_TypeDef *pid, float setpoint, float measure, float dt)
         feedforward -= ks_r * k;
     }
     float integral_new = pid->integral + pid->Ki * error * dt;
+#if USE_SLIP_GUARD
+    if (pid_i_freeze) integral_new = pid->integral;      // Đang trượt bánh: đóng băng khâu I (không đụng PWM)
+#endif
     float out = feedforward + pid->Kp * error + integral_new + pid->Kd * derivative;
 
     // Anti-windup: output bão hòa mà sai số còn đẩy tiếp cùng chiều thì không cộng dồn khâu I
@@ -452,12 +468,27 @@ static void Motor_Sensors_Update(int16_t delta_left, int16_t delta_right)
 {
     // 1. Đổi xung -> mm/s: quãng đường SPEED_WIN_TICKS chu kỳ gần nhất / thời gian đó, rồi lọc thông thấp
     //    (1 xung trong 2ms = MM_PER_COUNT / 2ms: ~328 mm/s với 140 số đếm/vòng -> lấy hiệu 1 chu kỳ thì nhiễu rất lớn)
-    static int32_t win_left[SPEED_WIN_TICKS], win_right[SPEED_WIN_TICKS];   // Vị trí của SPEED_WIN_TICKS chu kỳ trước
-    static uint8_t win_idx = 0;
-    float raw_left  = ENC_L_SIGN * delta_left  * MM_PER_COUNT_L / CONTROL_DT;   // Chỉ dùng cộng quãng đường
+    float raw_left  = ENC_L_SIGN * delta_left  * MM_PER_COUNT_L / CONTROL_DT;   // Cộng quãng đường (+ bộ quan sát)
     float raw_right = ENC_R_SIGN * delta_right * MM_PER_COUNT_R / CONTROL_DT;
     enc_pos_left  += ENC_L_SIGN * delta_left;
     enc_pos_right += ENC_R_SIGN * delta_right;
+#if USE_VEL_OBSERVER
+    // Bộ quan sát alpha-beta (pid.h USE_VEL_OBSERVER). Giữ e = x_ước_lượng - x_encoder (mm, nhỏ) thay cho vị trí tuyệt
+    // đối -> float không mất độ chính xác khi chạy xa. a_prev_* = gia tốc vận tốc đặt đã áp trong chu kỳ vừa đo (ramp
+    // chu kỳ trước; 0 khi tắt PID / phanh). Sai lệch r = quãng encoder - quãng dự đoán; e mới = -(1 - ALPHA) r
+    {
+        static float obs_e_l = 0.0f, obs_e_r = 0.0f;
+        const float dt2 = 0.5f * CONTROL_DT * CONTROL_DT;
+        const float r_l = raw_left  * CONTROL_DT - (obs_e_l + speed_left_mms  * CONTROL_DT + a_prev_l * dt2);
+        const float r_r = raw_right * CONTROL_DT - (obs_e_r + speed_right_mms * CONTROL_DT + a_prev_r * dt2);
+        speed_left_mms  += a_prev_l * CONTROL_DT + (VEL_OBS_BETA / CONTROL_DT) * r_l;
+        speed_right_mms += a_prev_r * CONTROL_DT + (VEL_OBS_BETA / CONTROL_DT) * r_r;
+        obs_e_l = -(1.0f - VEL_OBS_ALPHA) * r_l;
+        obs_e_r = -(1.0f - VEL_OBS_ALPHA) * r_r;
+    }
+#else
+    static int32_t win_left[SPEED_WIN_TICKS], win_right[SPEED_WIN_TICKS];   // Vị trí của SPEED_WIN_TICKS chu kỳ trước
+    static uint8_t win_idx = 0;
     // Ở MPROF_RUN khi tốc độ > 600 mm/s dùng cửa sổ 5 chu kỳ (10 ms) giảm 5 ms trễ pha vòng vận tốc; chậm giữ 10 chu kỳ
     const uint8_t fast_win = (uint8_t)((mp_sel == MPROF_RUN) && (fabsf(speed_left_mms + speed_right_mms) > 1200.0f));
     const uint8_t w_ticks  = fast_win ? MP_RUN_SPEED_WIN_TICKS : (uint8_t)SPEED_WIN_TICKS;
@@ -469,6 +500,7 @@ static void Motor_Sensors_Update(int16_t delta_left, int16_t delta_right)
     win_idx = (uint8_t)((win_idx + 1U) % SPEED_WIN_TICKS);
     speed_left_mms  += SPEED_LPF_ALPHA * (win_left_mms  - speed_left_mms);
     speed_right_mms += SPEED_LPF_ALPHA * (win_right_mms - speed_right_mms);
+#endif
 
     // 1b. Quãng đường = cộng dồn vận tốc encoder x 2ms. Dùng vận tốc CHƯA lọc: tổng đúng bằng
     //     số xung x mm/xung, không bị trễ của bộ lọc (vận tốc đã lọc làm quãng đường hụt ~1.4mm khi chạy 300mm/s)
@@ -510,6 +542,9 @@ static void Motor_Control_Step(void)
 
     // 1e. Vòng ngoài đang đi thẳng / quay thì nó đặt vận tốc cho 2 bánh
     Motion_Update();
+#if USE_SLIP_GUARD
+    Traj_Observer_Step_2ms();                       // Phát hiện trượt bánh: hệ số gia tốc ramp + đóng băng khâu I
+#endif
 
     // 1f. Gyro_Spin_Calibrate đang ghi: hướng gyro + chênh quãng đường 2 bánh + IR trước (APP_TEST_GYRO_CAL)
     HWT_SPIN_REC();
@@ -546,13 +581,14 @@ static void Motor_Control_Step(void)
         const float c_tgt = 0.5f * (target_speed_left + target_speed_right);
         const float d_tgt = 0.5f * (target_speed_right - target_speed_left);
         const float rl0 = ref_speed_left, rr0 = ref_speed_right;
-        const float a_lim = Ramp_Limit();
+        const float a_lim = Ramp_Limit() * SLIP_K;     // SLIP_K: < 1 khi đang trượt bánh (USE_SLIP_GUARD)
         const float a_up  = fminf(Ramp_AccelLimit(&pid_speed_left,  ref_speed_left,  pwm_left,  a_prev_l, a_lim),
                                   Ramp_AccelLimit(&pid_speed_right, ref_speed_right, pwm_right, a_prev_r, a_lim));
         uint8_t up;
         const float c = Ramp_Wheel(c_ref, c_tgt, a_up, a_lim, &up);
-        const float a_dl = Ramp_DiffLimit();
-        const float a_d = avoid_active ? fmaxf(AVOID_DIFF_ACCEL_MMS2, a_dl) : a_dl;     // Đang né: lái nhanh hơn
+        const float a_dl = Ramp_DiffLimit() * SLIP_K;
+        const float a_av = (motion_mode == MOTION_CURVE) ? (AVOID_DIFF_ACCEL_MMS2 * AVOID_CURVE_GAIN) : AVOID_DIFF_ACCEL_MMS2;
+        const float a_d = avoid_active ? fmaxf(a_av, a_dl) : a_dl;     // Đang né: lái nhanh hơn (trong cua x1.2)
         const float d = Ramp(d_ref, d_tgt, a_d * CONTROL_DT);
         if ((c == c_tgt) && (d == d_tgt)) {        // Đã tới: lấy đúng số đích (0 phải đúng 0 để Wheel_PID phanh hẳn)
             ref_speed_left  = target_speed_left;
@@ -976,12 +1012,16 @@ static float PostEdge_Update(float s, float v_mms, uint8_t shift_s_origin)
             p->drop_mm += ds;
             if ((p->med_prev >= thr) && (med < thr) && (p->drop_mm <= POST_EDGE_DROP_SPAN_MM)) {
                 const float frac = (p->med_prev > med) ? ((p->med_prev - thr) / (p->med_prev - med)) : 0.0f;
-                const float s_cross = (pe_s_prev + frac * ds) - ds;   // Bù trễ 1 chu kỳ của trung vị 3 mẫu
+                // 13/12/2026: bù toàn bộ độ trễ LED/ADC + lấy mẫu TIM9 + trung vị 3 mẫu theo vận tốc thật (mm),
+                // và dùng hệ số mốc + góc chiếu riêng cho từng bên trái (L) / phải (R).
+                const float s_cross = (pe_s_prev + frac * ds) - (v_mms * POST_EDGE_IR_DELAY_S);
                 const int16_t k = (int16_t)floorf((s_cross + 0.5f * CURVE_CELL_MM) / CURVE_CELL_MM);
-                const float d_ref = (side == 0U) ? wall_ctr_l_mm : wall_ctr_r_mm;
+                const float d_ref  = (side == 0U) ? wall_ctr_l_mm         : wall_ctr_r_mm;
+                const float pe_off = (side == 0U) ? POST_EDGE_OFFSET_L_MM : POST_EDGE_OFFSET_R_MM;
+                const float pe_tan = (side == 0U) ? POST_EDGE_TAN_L       : POST_EDGE_TAN_R;
                 if ((k >= 0) && (k != pe_done_cell) && (fabsf(p->d_base - d_ref) <= POST_EDGE_MAX_LAT_MM)) {
-                    const float s_true = (float)k * CURVE_CELL_MM + POST_EDGE_OFFSET_MM
-                                       - SIDE_EYE_TAN * (p->d_base - d_ref);
+                    const float s_true = (float)k * CURVE_CELL_MM + pe_off
+                                       - pe_tan * (p->d_base - d_ref);
                     const float err = s_cross - s_true;
                     if (fabsf(err) <= POST_EDGE_MAX_CORR_MM) {
                         p->pend     = 1U;                      // Chờ xác nhận mở (> 80 mm) trong POST_EDGE_OPEN_SPAN_MM
@@ -1018,7 +1058,8 @@ static float PostEdge_Update(float s, float v_mms, uint8_t shift_s_origin)
 // ----- BỘ THEO DÕI VÁCH BÊN THEO QUÃNG ĐƯỜNG (pid.h WALL_HOLD_*; 12/12/2026 bỏ nhận biết / đồng bộ theo cột đơn lẻ) -----
 // Chạy trong ngắt TIM9, chỉ đoạn thẳng vuông góc. s = quãng theo lưới ô (0 ở tâm ô bắt đầu, k*180 ở tâm ô k)
 // 12/12/2026: 2 cửa sổ theo quãng đường cho mỗi ô k - CÓ vách [k*180 - 140, k*180 - 105] và KHÔNG vách
-// [k*180 - 180, k*180 - 130]. Người dùng (cùng ngày): chỉ cần TRUNG BÌNH 5 MẪU LIÊN TIẾP trong cửa sổ thỏa là chốt ngay,
+// [k*180 - 180, k*180 - 130] (13/12/2026: CÓ [k*180 - 125, k*180 - 115], KHÔNG [k*180 - 180, k*180 - 115], cửa sổ CÓ
+// lấy 5 mẫu mới nhất thay vì chốt nhóm đầu, xem pid.h WALL_HOLD_WIN_*). Người dùng (12/12): chỉ cần TRUNG BÌNH 5 MẪU LIÊN TIẾP trong cửa sổ thỏa là chốt ngay,
 // không đếm cả quãng quét -> 1 vòng đệm 5 mẫu dùng chung (uint8 mm) + mỗi cửa sổ vài byte cờ. Cửa sổ có tường: trung bình
 // <= SIDE_WALL_DETECT_MM -> có vách; cửa sổ không tường: trung bình > SIDE_WALL_DETECT_MM -> không vách. Mỗi cửa sổ chốt
 // kết quả ô cũ khi sang ô mới (luồng chính đọc muộn vẫn được)
@@ -1125,6 +1166,11 @@ static void SideWallHold_Update(float s)
                 p->n++;
             }
             if (p->n >= SIDE_WIN_AVG_N) {               // 5 mẫu gần nhất đều nằm trong cửa sổ
+                if (w == SWIN_WALL) {
+                    // 13/12/2026: cửa sổ có tường theo 5 mẫu MỚI NHẤT (ghi đè), lúc đóng = 5 mẫu cuối, xa cột phía sau
+                    // nhất. Chốt nhóm đầu (gần cột) đọc nhầm đuôi chùm tia ở cột thành vách (ô 2 sau cua)
+                    p->hit = 0U;
+                }
                 for (i = 0U; i < 2U; i++) {
                     const uint8_t open = (uint8_t)(sum[i] > thr_sum[i]);
                     if (open == (uint8_t)(w == SWIN_OPEN)) {
@@ -1164,11 +1210,11 @@ bool Motion_GetSideWallConfirmed(uint8_t cell_k, bool *has_left, bool *has_right
     for (i = 0U; i < 2U; i++) {
         const uint8_t bit = (uint8_t)(1U << i);
         if ((wv != 0U) && ((wh & bit) != 0U)) {
-            has[i] = true;                              // Cửa sổ có tường: trung bình 5 mẫu <= 100 -> có vách (thắng khi mâu thuẫn)
+            has[i] = true;                              // Cửa sổ có tường: 5 mẫu cuối TB <= 80 -> có vách (thắng khi mâu thuẫn)
         } else if ((ov != 0U) && ((oh & bit) != 0U)) {
-            has[i] = false;                             // Cửa sổ không tường: trung bình 5 mẫu > 100 -> không vách
+            has[i] = false;                             // Cửa sổ không tường: trung bình 5 mẫu > 80 -> không vách
         } else if (wv != 0U) {
-            has[i] = false;                             // Cửa sổ có tường đủ mẫu, chưa lần nào <= 100
+            has[i] = false;                             // Cửa sổ có tường đủ mẫu, 5 mẫu cuối TB > 80
         } else {
             has[i] = true;                              // Chỉ cửa sổ không tường đủ mẫu, chưa lần nào > 100
         }
@@ -1189,6 +1235,13 @@ static uint8_t q_chain_active         = 0U;     // 1: đang nối chuỗi run_qu
 static float   q_next_origin_mm       = 0.0f;   // Gốc quãng đường chính xác cho phần tử kế tiếp trong run_queue[]
 static float   q_next_ds_corr         = 0.0f;   // Lượng bù dọc chiếu từ sai số ngang cuối cung trước
 static float   q_next_lat_mm          = 0.0f;   // Lệch ngang cuối cung truyền sang đoạn chéo / cung kế tiếp (mm)
+// FrontFix (13/12/2026, pid.h FRONT_FIX_*): mốc mắt trước lúc bắt đầu cung kế (0 = không), tổng / số mẫu sai số, đã chốt
+static float   ff_ref_mm              = 0.0f;
+static float   ff_sum                 = 0.0f;
+static uint8_t ff_n                   = 0U;
+static uint8_t ff_done                = 0U;
+volatile uint16_t ff_fix_n = 0U, ff_skip_n = 0U;
+volatile float    ff_last_mm = 0.0f;
 
 typedef struct {
     uint8_t in_peak;
@@ -1209,6 +1262,8 @@ static void DiagPost_Reset(void)
 #endif
 
 // Bắt cực tiểu khoảng cách (đỉnh phản xạ) khi tia mắt bên quét ngang qua trụ góc 12x12 mm mỗi bước chéo 127.28 mm.
+// 13/12/2026: dùng tầm nhìn + góc chiếu riêng 2 bên (DIAG_POST_LOOK_L/R_MM, POST_EDGE_TAN_L/R) và bù trễ chuỗi IR_Tick
+// (DIAG_POST_IR_DELAY_S = 8.7 ms) theo vận tốc thật để tăng độ chính xác trước khi vào cung DS45 / DS135 / DD90.
 // Trả về lượng dịch move_start_mm (mm, đã nhân DIAG_POST_GAIN); không có trụ hoặc ngoài cửa sổ -> 0.
 static float DiagPost_Update(float s, float v_mms)
 {
@@ -1227,14 +1282,17 @@ static float DiagPost_Update(float s, float v_mms)
             if ((p->in_peak == 0U) || (d < p->d_min)) {
                 p->in_peak  = 1U;
                 p->d_min    = d;
-                p->u_at_min = u;
+                p->u_at_min = u - (v_mms * DIAG_POST_IR_DELAY_S);  // Bù trễ LED + IR_Tick ngay tại thời điểm đỉnh
             }
         } else if ((p->in_peak != 0U) && (d >= DIAG_POST_RELEASE_MM)) {
-            // Đã vừa lướt qua đỉnh trụ tại u_at_min: đối chiếu với vị trí lý thuyết (m + 0.5)*DIAG_STEP_MM - DIAG_POST_LOOK_MM
-            const float m_f = floorf(((p->u_at_min + DIAG_POST_LOOK_MM) / DIAG_STEP_MM));
-            const int16_t m = (int16_t)m_f;
-            const float u_exp = ((float)m + 0.5f) * DIAG_STEP_MM - DIAG_POST_LOOK_MM;
-            const float err = p->u_at_min - u_exp;
+            // Đã vừa lướt qua đỉnh trụ tại u_at_min: tính tầm nhìn riêng từng mắt có bù độ lệch ngang (d_min - 15.2)
+            const float look_base = (side == 0U) ? DIAG_POST_LOOK_L_MM : DIAG_POST_LOOK_R_MM;
+            const float tan_side  = (side == 0U) ? POST_EDGE_TAN_L     : POST_EDGE_TAN_R;
+            const float look_mm   = look_base + tan_side * (p->d_min - DIAG_POST_REF_MM);
+            const float m_f       = floorf((p->u_at_min + look_mm) / DIAG_STEP_MM);
+            const int16_t m       = (int16_t)m_f;
+            const float u_exp     = ((float)m + 0.5f) * DIAG_STEP_MM - look_mm;
+            const float err       = p->u_at_min - u_exp;
             if ((m >= 0) && (m != dp_done_step) && (fabsf(err) <= DIAG_POST_MAX_CORR_MM)) {
                 corr_sum += DIAG_POST_GAIN * err;
                 corr_n++;
@@ -1282,20 +1340,74 @@ void Wall_CenterRef_Default(void)
 {
     Wall_CenterRef_Set(SIDE_WALL_EDGE_MM, SIDE_WALL_EDGE_MM);
 }
-// Vách bên side (0 trái, 1 phải) đọc d: CHẮC khi <= WALL_CENTER_SOLID_MM liên tục ít nhất WALL_CENTER_STABLE_MM quãng đi
-static uint8_t wc_solid[2] = { 0U, 0U };
-static float   wc_from_mm[2] = { 0.0f, 0.0f };
-static uint8_t Wall_CenterSideStable(uint8_t side, float d)
+// Vách bên side (0 trái, 1 phải) đọc d: khóa nhanh sau WALL_CENTER_STABLE_FAST_MM (12 mm) khi ngoài cửa sổ cột VÀ
+// vách phẳng (d_max - d_min <= 5 mm); trong vùng cột hoặc vách đang xiên dùng ngưỡng dự phòng WALL_CENTER_STABLE_MM (30 mm)
+// để tuyệt đối không nhận nhầm xung cột 18-25 mm và không xung đột với PostCenter_Update.
+static uint8_t wc_solid[2]     = { 0U, 0U };
+static uint8_t wc_locked[2]    = { 0U, 0U };   // 1: đã xác nhận vách dọc chắc (giữ liền mạch khi đi qua khe/cột)
+static float   wc_from_mm[2]   = { 0.0f, 0.0f };
+static float   wc_flat_from[2] = { 0.0f, 0.0f };
+static float   wc_dmin[2]      = { 0.0f, 0.0f };
+static float   wc_dmax[2]      = { 0.0f, 0.0f };
+static float   wc_dprev[2]     = { 0.0f, 0.0f };
+static uint8_t wc_active       = 0U;           // 1: Wall_CenterOffset đang bám ít nhất 1 vách dọc chắc
+static uint8_t Wall_CenterSideStable(uint8_t side, float d, float s_grid, uint8_t use_phase_gate)
 {
+    const float dist = Robot_Distance();
     if (d > WALL_CENTER_SOLID_MM) {
-        wc_solid[side] = 0U;
+        wc_solid[side]  = 0U;
+        wc_locked[side] = 0U;
         return 0U;
     }
     if (wc_solid[side] == 0U) {
-        wc_solid[side]   = 1U;
-        wc_from_mm[side] = Robot_Distance();
+        wc_solid[side]     = 1U;
+        wc_locked[side]    = 0U;
+        wc_from_mm[side]   = dist;
+        wc_flat_from[side] = dist;
+        wc_dmin[side]      = d;
+        wc_dmax[side]      = d;
+        wc_dprev[side]     = d;
+        return 0U;
     }
-    return (uint8_t)((Robot_Distance() - wc_from_mm[side]) >= WALL_CENTER_STABLE_MM);
+    if (wc_locked[side] != 0U) {
+        wc_dprev[side] = d;
+        return 1U;
+    }
+    // Đang trên sườn lên/xuống dốc (|d - d_prev| > 2.5 mm) hoặc dải phẳng vượt 5 mm -> dời mốc đo đoạn phẳng
+    if (fabsf(d - wc_dprev[side]) > WALL_CENTER_STEP_MAX_MM) {
+        wc_flat_from[side] = dist;
+        wc_dmin[side]      = d;
+        wc_dmax[side]      = d;
+    } else {
+        if (d < wc_dmin[side]) wc_dmin[side] = d;
+        if (d > wc_dmax[side]) wc_dmax[side] = d;
+        if ((wc_dmax[side] - wc_dmin[side]) > WALL_CENTER_FLAT_MM) {
+            wc_flat_from[side] = dist;
+            wc_dmin[side]      = d;
+            wc_dmax[side]      = d;
+        }
+    }
+    wc_dprev[side] = d;
+
+    {
+        uint8_t in_post_win = 0U;
+        if (use_phase_gate != 0U) {
+            const int16_t k = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_EDGE_OFFSET_MM) / CURVE_CELL_MM);
+            if (k >= 0) {
+                const float s_ref = (float)k * CURVE_CELL_MM
+                                  + ((side == 0U) ? POST_EDGE_OFFSET_L_MM : POST_EDGE_OFFSET_R_MM);
+                if (fabsf(s_grid - s_ref) <= WALL_CENTER_POST_WIN_MM) {
+                    in_post_win = 1U;
+                }
+            }
+        }
+        if (((in_post_win == 0U) && ((dist - wc_flat_from[side]) >= WALL_CENTER_STABLE_FAST_MM)) ||
+            ((dist - wc_from_mm[side]) >= WALL_CENTER_STABLE_MM)) {
+            wc_locked[side] = 1U;
+            return 1U;
+        }
+    }
+    return 0U;
 }
 // Khâu I giữ hướng khi đi thẳng (pid.h HEADING_KI, 12/12/2026). e_deg: sai số hướng gồm góc cân giữa (độ, dương = cần
 // quay trái), v: vận tốc đặt (mm/s). Trả phần cộng vào lệnh lái (độ/s). Đứng yên (không tích) khi đang né, khi đứng/phanh
@@ -1307,27 +1419,58 @@ static float Straight_HeadI(float e_deg, float v)
     }
     return head_i_dps;
 }
+// Căn tâm theo đỉnh cột / cột tường ngang (PostCenter_Update, 13/12/2026, pid.h POST_CENTER_*):
+// Chụp riêng cực tiểu dL_min / dR_min trong cửa sổ quét quanh mỗi cột k khi KHÔNG có tường dọc chắc,
+// sau khi ra khỏi cửa sổ cột mới chốt lệnh dịch ngang nhẹ (xả mềm trong POST_CENTER_SPAN_MM = 110 mm).
+#if POST_CENTER_ENABLE
+static int16_t pc_cell        = -1;
+static int16_t pc_done_cell   = -1;
+static float   pc_dmin[2]     = { 999.0f, 999.0f };
+static uint8_t pc_seen[2]     = { 0U, 0U };
+static float   pc_lat_err_mm  = 0.0f;   // Lệch ngang ước lượng từ cột (mm, dương = lệch TRÁI)
+static float   pc_rem_mm      = 0.0f;   // Quãng xả mềm còn lại (mm)
+static float   pc_s_prev      = 0.0f;
+static uint8_t pc_s_init      = 0U;
+static void PostCenter_Reset(void)
+{
+    pc_cell      = -1;
+    pc_done_cell = -1;
+    pc_dmin[0]   = pc_dmin[1] = 999.0f;
+    pc_seen[0]   = pc_seen[1] = 0U;
+    pc_lat_err_mm = 0.0f;
+    pc_rem_mm    = 0.0f;
+    pc_s_init    = 0U;
+}
+#endif
+
 // Thôi cân giữa ô (cua, chạy chéo, đứng yên...): xóa bộ lọc + bộ đếm vách chắc (sang hành lang mới phải thấy vách lại từ đầu)
 static void Wall_CenterReset(void)
 {
     wall_center_e = 0.0f;
     wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
     wc_solid[0] = wc_solid[1] = 0U;
+    wc_locked[0] = wc_locked[1] = 0U;
+    wc_active = 0U;
+#if POST_CENTER_ENABLE
+    PostCenter_Reset();
+#endif
 }
 // Góc lái thêm (độ, dương = trái) để kéo xe về giữa ô theo vách bên. 11/12/2026: 1 vách kéo cả 2 chiều; 12/12/2026 vùng chết
-// liên tục 10 mm, kẹp 1 độ (MP->wall_ctr_max_deg);
-// hội tụ theo thời gian (pid.h WALL_CENTER_RATE_INV_S). wall_center_e = lệch ngang đã lọc (mm, dương = lệch TRÁI)
-static float Wall_CenterOffset(float v, float front_mm)
+// liên tục 10 mm, kẹp 1.95 độ (MP->wall_ctr_max_deg); 13/12/2026: khóa nhanh 12 mm ngoài vùng cột + kiểm độ phẳng <= 5 mm.
+// s_grid & use_phase_gate: truyền khi đi thẳng vuông góc để không nhận vách mới ngay trong cửa sổ cột.
+static float Wall_CenterOffset(float v, float front_mm, float s_grid, uint8_t use_phase_gate)
 {
     const float dl = IR_L_MM(), dr = IR_R_MM();          // Mép thân - vách trái / phải (mm, bảng mắt bên)
-    const uint8_t st_l = Wall_CenterSideStable(0U, dl);
-    const uint8_t st_r = Wall_CenterSideStable(1U, dr);
+    const uint8_t st_l = Wall_CenterSideStable(0U, dl, s_grid, use_phase_gate);
+    const uint8_t st_r = Wall_CenterSideStable(1U, dr, s_grid, use_phase_gate);
     float err_mm;
     if ((front_mm < WALL_CENTER_FRONT_MM) || (!st_l && !st_r)) {
         wall_center_e = 0.0f;
         wall_center_in_cell = WALL_CENTER_STATE_IN_CENTER;
+        wc_active = 0U;
         return 0.0f;
     }
+    wc_active = 1U;
     {
         const float el = wall_ctr_l_mm - dl;             // Dương = quá gần trái (lệch trái)
         const float er = dr - wall_ctr_r_mm;             // Dương = quá xa phải (lệch trái)
@@ -1340,6 +1483,10 @@ static float Wall_CenterOffset(float v, float front_mm)
         }
     }
     wall_center_e += (CONTROL_DT / (WALL_CENTER_TAU_S + CONTROL_DT)) * (err_mm - wall_center_e);
+#if POST_CENTER_ENABLE
+    pc_lat_err_mm = 0.0f;                                // Đã có tường dọc chắc -> tắt lệnh chỉnh tâm theo cột
+    pc_rem_mm     = 0.0f;
+#endif
     lat_est_mm = wall_center_e;                          // 12/12/2026: ước lượng lệch ngang cho lúc dừng (quay đầu)
     lat_est_ok = 1U;
     wall_center_in_cell = (fabsf(wall_center_e) <= WALL_CENTER_RETURN_MM) ? WALL_CENTER_STATE_IN_CENTER
@@ -1354,6 +1501,103 @@ static float Wall_CenterOffset(float v, float front_mm)
         return Clamp(asinf(sn) / DEG2RAD, MP->wall_ctr_max_deg) * k_v;
     }
 }
+
+#if POST_CENTER_ENABLE
+// Chỉnh tâm nhẹ theo đỉnh cột / cột tường ngang trên đoạn thẳng vuông góc khi KHÔNG có tường dọc chắc.
+// s_grid = traveled + straight_pe_off_mm (0 ở tâm ô bắt đầu, k*180 ở tâm ô k). Trả góc lái thêm (độ, dương = trái).
+static float PostCenter_Update(float v, float front_mm, float s_grid)
+{
+    if ((front_mm < WALL_CENTER_FRONT_MM) || (v <= 0.0f)) {
+        pc_lat_err_mm = 0.0f;
+        pc_rem_mm     = 0.0f;
+        pc_s_init     = 0U;
+        return 0.0f;
+    }
+    if (pc_s_init == 0U) {
+        pc_s_prev = s_grid;
+        pc_s_init = 1U;
+    }
+    const float ds = s_grid - pc_s_prev;
+    pc_s_prev = s_grid;
+    if ((ds < -5.0f) || (ds > 20.0f)) {
+        pc_lat_err_mm = 0.0f;
+        pc_rem_mm     = 0.0f;
+        return 0.0f;
+    }
+
+    // Xác định ô k có cột gần nhất quanh s_grid (cột của ô k nằm sau tâm ô k khoảng POST_EDGE_OFFSET_L/R_MM)
+    const int16_t k = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_EDGE_OFFSET_MM) / CURVE_CELL_MM);
+    if (k >= 0) {
+        const float s_ref_l = (float)k * CURVE_CELL_MM + POST_EDGE_OFFSET_L_MM;
+        const float s_ref_r = (float)k * CURVE_CELL_MM + POST_EDGE_OFFSET_R_MM;
+        const float win_end = fmaxf(s_ref_l, s_ref_r) + POST_CENTER_WIN_HALF_MM;
+        const float dl = IR_L_MM();
+        const float dr = IR_R_MM();
+
+        if (k != pc_cell) {
+            pc_cell    = k;
+            pc_dmin[0] = pc_dmin[1] = 999.0f;
+            pc_seen[0] = pc_seen[1] = 0U;
+        }
+        // Chụp riêng cực tiểu từng bên trong cửa sổ riêng của bên đó (khử lệch pha 8-21 mm giữa 2 mắt)
+        if (fabsf(s_grid - s_ref_l) <= POST_CENTER_WIN_HALF_MM) {
+            if ((dl <= POST_CENTER_DETECT_MM) && (dl < pc_dmin[0])) {
+                pc_dmin[0] = dl;
+                pc_seen[0] = 1U;
+            }
+        }
+        if (fabsf(s_grid - s_ref_r) <= POST_CENTER_WIN_HALF_MM) {
+            if ((dr <= POST_CENTER_DETECT_MM) && (dr < pc_dmin[1])) {
+                pc_dmin[1] = dr;
+                pc_seen[1] = 1U;
+            }
+        }
+        // Ra khỏi cửa sổ cột k (cả 2 bên đã đi qua đỉnh cột): chốt lệnh chỉnh ngang cho ô mở kế tiếp
+        if ((s_grid > win_end) && (k != pc_done_cell)) {
+            float e_post = 0.0f;
+            const uint8_t close_l = (uint8_t)(pc_seen[0] && (pc_dmin[0] < POST_CENTER_PUSH_MM));
+            const uint8_t close_r = (uint8_t)(pc_seen[1] && (pc_dmin[1] < POST_CENTER_PUSH_MM));
+            if (close_l && (!close_r || (pc_dmin[0] < pc_dmin[1]))) {
+                e_post = POST_CENTER_PUSH_MM - pc_dmin[0];             // Quá gần cột trái -> dương (lệch trái, bẻ phải)
+            } else if (close_r) {
+                e_post = -(POST_CENTER_PUSH_MM - pc_dmin[1]);          // Quá gần cột phải -> âm (lệch phải, bẻ trái)
+            } else if (pc_seen[0] && pc_seen[1]) {
+                // Cả 2 bên đều thấy cột nhưng chưa sát (<46): chỉ cân nếu chênh > POST_CENTER_PAIR_DB_MM (16 mm)
+                const float diff = pc_dmin[1] - pc_dmin[0];            // Dương = gần trái hơn phải (lệch trái)
+                if (diff > POST_CENTER_PAIR_DB_MM) {
+                    e_post = 0.5f * (diff - POST_CENTER_PAIR_DB_MM);
+                } else if (diff < -POST_CENTER_PAIR_DB_MM) {
+                    e_post = 0.5f * (diff + POST_CENTER_PAIR_DB_MM);
+                }
+            }
+            if (e_post != 0.0f) {
+                pc_lat_err_mm = Clamp(e_post, POST_CENTER_MAX_ERR_MM);
+                pc_rem_mm     = POST_CENTER_SPAN_MM;
+                lat_est_mm    = pc_lat_err_mm;
+                lat_est_ok    = 1U;
+            }
+            pc_done_cell = k;
+        }
+    }
+
+    // Xả mềm góc lái trong POST_CENTER_SPAN_MM sau cột để xe lướt êm về giữa ô mở
+    if ((pc_rem_mm <= 0.0f) || (pc_lat_err_mm == 0.0f)) {
+        return 0.0f;
+    }
+    if (ds > 0.0f) {
+        pc_rem_mm = fmaxf(0.0f, pc_rem_mm - ds);
+    }
+    {
+        const float decay = pc_rem_mm / POST_CENTER_SPAN_MM;
+        const float e_now = pc_lat_err_mm * decay;
+        const float v_eff = fmaxf(v, WALL_CENTER_V_MIN_MMS);
+        const float sn    = Clamp(-POST_CENTER_RATE_INV_S * e_now / v_eff, 0.25f);
+        const float k_v   = fminf(v / WALL_CENTER_FULL_MMS, 1.0f);
+        const float max_d = fminf(POST_CENTER_MAX_DEG, MP->wall_ctr_max_deg);
+        return Clamp(asinf(sn) / DEG2RAD, max_d) * k_v;
+    }
+}
+#endif
 // ===== ĐỨNG GIỮ HƯỚNG + TƯỜNG TRƯỚC (MOTION_HOLD, chạy trong ngắt TIM9 mỗi 2ms) =====
 // Đứng yên giữ hướng (xoay tay thì quay về). Có wall_guard:
 //   - mắt trước gần hơn WALL_STOP_MM: lùi chậm (vẫn giữ hướng) tới xa hơn WALL_TARGET_MM -> luôn xa hơn WALL_STOP_MM
@@ -2376,6 +2620,12 @@ static uint8_t Curve_Update(float front_mm, float front_appr, float *v_out, floa
                 y0 = (cv_dir > 0.0f) ? (d_out - d_ref) : (d_ref - d_out);
                 y0 = Clamp(y0, 12.0f);
             }
+#if (CURVE_Y0_FROM_LAT != 0)
+            else {
+                // 13/12/2026: không có vách lưng -> lệch ngang ước lượng trên đoạn tiếp cận (+ = trái, cùng chiều y0)
+                y0 = Clamp(lat_est_mm, CURVE_Y0_LAT_MAX_MM);
+            }
+#endif
             cv_x = cv_xr = cv_yr = 0.0f;
             cv_y = cv_elat = y0;
         }
@@ -2456,11 +2706,11 @@ static uint8_t Curve_Update(float front_mm, float front_appr, float *v_out, floa
     // 5. SỬA LỆCH NGANG (cộng vào hướng đích lái, không vào hướng mẫu): tiếp cận / dừng = cân giữa ô theo tường bên như đi
     //    thẳng; cung + đầu pha ra = về quỹ đạo mẫu theo odometry; pha ra đủ CURVE_EXIT_BLEND_MM = theo tường bên nếu có
     if (cv_phase == CV_APPROACH || cv_phase == CV_STOP) {
-        if (wall_center && v > 0.0f) lat_deg = Wall_CenterOffset(v, front_mm);
+        if (wall_center && v > 0.0f) lat_deg = Wall_CenterOffset(v, front_mm, 0.0f, 0U);
     } else {
         float c = 0.0f;
         lat_deg = Clamp(-CURVE_LAT_KP_DEG_PER_MM * cv_elat, CURVE_LAT_MAX_DEG);
-        if (cv_phase == CV_EXIT && s - cv_s_arc1 > CURVE_EXIT_BLEND_MM && wall_center && v > 0.0f) c = Wall_CenterOffset(v, front_mm);
+        if (cv_phase == CV_EXIT && s - cv_s_arc1 > CURVE_EXIT_BLEND_MM && wall_center && v > 0.0f) c = Wall_CenterOffset(v, front_mm, 0.0f, 0U);
         else Wall_CenterReset();
         if (c != 0.0f) lat_deg = c;
     }
@@ -2624,11 +2874,20 @@ static void Back_Update(float head_err)
 static float    av_c[2]    = { 99.0f, 99.0f };   // Khe mép thân - vách ở mũi theo mắt trái / phải (mm)
 static float    av_rate[2] = { 0.0f, 0.0f };     // dc/dt đã lọc (mm/s)
 static uint16_t av_seen[2] = { 0U, 0U };         // Số chu kỳ liên tục thấy vách
+// Khe né khi đi thẳng không chéo cho bên s (0 trái, 1 phải), xem AVOID_STRAIGHT_GAP_MM ở pid.h (12/12/2026)
+static float Avoid_StraightGap(uint8_t s)
+{
+    const float ref = (s == 0U) ? wall_ctr_l_mm : wall_ctr_r_mm;
+    const float g   = fminf(AVOID_STRAIGHT_GAP_MM, ref - WALL_CENTER_DEADBAND_MM - AVOID_STRAIGHT_CTR_MARGIN_MM);
+    return fmaxf(g, AVOID_GAP_MM);
+}
 // Trả tốc độ quay né (độ/s, dương = trái) cộng vào lệnh lái; đặt avoid_active. v: vận tốc tâm xe đo được,
-// head_err: hướng đích - hướng gyro
-static float Wall_Avoid(float v, float head_err)
+// head_err: hướng đích - hướng gyro. straight: 1 = đi thẳng không chéo (khe Avoid_StraightGap), 0 = pha vào / ra cung
+// (khe AVOID_CURVE_GAP_MM, hệ số x AVOID_CURVE_GAIN, 13/12/2026)
+static float Wall_Avoid(float v, float head_err, uint8_t straight)
 {
     float w = 0.0f;
+    const float kg = straight ? 1.0f : AVOID_CURVE_GAIN;
     if (!wall_avoid_enable || !wall_guard || (v < AVOID_MIN_MMS)) {
         av_seen[0] = av_seen[1] = 0U;
         return 0.0f;
@@ -2637,38 +2896,136 @@ static float Wall_Avoid(float v, float head_err)
         const float psi = -head_err * DEG2RAD;              // Dương: xe quay TRÁI so với hướng đích -> khép vào vách trái
         for (uint8_t s = 0U; s < 2U; s++) {
             float c = (s == 0U) ? IR_L_MM() : IR_R_MM();   // Khe mép thân - vách ở mũi (bảng mắt bên, mm)
+            const float gap = straight ? Avoid_StraightGap(s) : AVOID_CURVE_GAP_MM;
             float close, cp;
             if (c > WALL_SIDE_PRESENT_MM) {                 // Bên này không có vách
                 av_seen[s] = 0U;
                 continue;
             }
             // Mắt bão hòa (tới / quá điểm gần nhất của bảng, 10 mm): không biết gần hơn bao nhiêu -> coi như SÁT vách.
-            // Kẹp ở 10 mm thì lệnh né chỉ 15 x (15 - 10) = 75 độ/s < HEADING_MAX_DPS 90 của PD giữ hướng: mô phỏng
-            // xe lao 20-30 độ vào vách (hệ gyro lệch) đi xuyên vách. Coi 0 mm: 225 độ/s, thắng PD
+            // Kẹp ở 10 mm thì lệnh né (hệ số cũ 15) chỉ 15 x (15 - 10) = 75 độ/s < HEADING_MAX_DPS 90 của PD giữ hướng:
+            // mô phỏng xe lao 20-30 độ vào vách (hệ gyro lệch) đi xuyên vách. Coi 0 mm: 225 độ/s, thắng PD.
+            // 12/12/2026 hệ số 19.5: thẳng 19.5 x 30 = 585 (kẹp AVOID_MAX_DPS 390 và a_lat / v). 13/12/2026 cua: 23.4 x 23
+            // = 538 (kẹp 468 và a_lat / v)
             if (c <= IR_SIDE_NEAR_MM) c = 0.0f;
             if (av_seen[s] < AVOID_RATE_HOLD_MS / 2U) {        // Vách vừa hiện: bước nhảy khoảng cách không phải lao vào
                 av_rate[s] = 0.0f;
             } else {
-                av_rate[s] += (CONTROL_DT / (AVOID_RATE_TAU_S + CONTROL_DT)) * ((c - av_c[s]) / CONTROL_DT - av_rate[s]);
+                av_rate[s] += (CONTROL_DT / (AVOID_RATE_TAU_S / kg + CONTROL_DT)) * ((c - av_c[s]) / CONTROL_DT - av_rate[s]);
             }
             av_c[s] = c;
             if (av_seen[s] < 0xFFFFU) av_seen[s]++;
             close = v * sinf((s == 0U) ? psi : -psi);       // Tốc độ khép theo gyro (mm/s, dương = lại gần)
             if (av_seen[s] >= AVOID_SETTLE_MS / 2) close = fmaxf(close, fminf(-av_rate[s], 0.5f * v));
             cp = c - fmaxf(close, 0.0f) * AVOID_LOOK_S;
-            if (cp < AVOID_GAP_MM) {
-                const float a = AVOID_KP_DPS_PER_MM * (AVOID_GAP_MM - cp);
-                w += (s == 0U) ? -a : a;                    // Vách trái: quay phải
-                if (cp < wall_avoid_min_gap) wall_avoid_min_gap = cp;
+            {
+                // Thiếu khe: theo khe DỰ ĐOÁN so với AVOID_GAP_MM (như cũ), và (đi thẳng) theo khe ĐO so với khe né
+                // 30 mm. 12/12/2026: dùng khe dự đoán cho cả ngưỡng 30 thì mô phỏng 13 mê cung né x3.8 lần, lệch hướng
+                // max 2.8 -> 5.5 độ: tốc độ khép theo IR ngay sau cua / quay (kẹp 0.5 v) x 0.12 s = 20 mm dù khe đo 42-46
+                // Cua: khe dự đoán so với AVOID_CURVE_GAP_MM
+                const float def = straight ? fmaxf(gap - c, AVOID_GAP_MM - cp) : (gap - cp);
+                if (def > 0.0f) {
+                    const float a = AVOID_KP_DPS_PER_MM * kg * def;
+                    w += (s == 0U) ? -a : a;                // Vách trái: quay phải
+                    if (cp < wall_avoid_min_gap) wall_avoid_min_gap = cp;
+                }
             }
         }
     }
-    w = Clamp(w, fminf(AVOID_MAX_DPS, MP->a_lat_mms2 / v * RAD2DEG));
+    w = Clamp(w, fminf(AVOID_MAX_DPS * kg, MP->a_lat_mms2 / v * RAD2DEG));
     if (w != 0.0f) {
         avoid_active = 1U;
         wall_avoid_ticks++;
     }
     return w;
+}
+#if USE_SLIP_GUARD
+// ===== CHỐNG TRƯỢT BÁNH (ngắt TIM9 mỗi 2 ms, xem USE_SLIP_GUARD / SLIP_* ở pid.h, 12/12/2026) =====
+// Chỉ đặt slip_scale (ramp) và pid_i_freeze (PID_Compute); không ghi PWM, không đổi trạng thái HSM
+static void Traj_Observer_Step_2ms(void)
+{
+    static float    g_lag = 0.0f, g_f = 0.0f, e_f = 0.0f;   // Gyro qua tầng trễ / đã lọc; encoder đã lọc (độ/s)
+    static uint16_t hit = 0U, clean = 0U, settle = 0U;
+    static uint8_t  active = 0U;
+    const MotionMode m  = motion_mode;
+    const float      vc = 0.5f * (speed_left_mms + speed_right_mms);
+    const float      we = (speed_right_mms - speed_left_mms) / TRACK_WIDTH_MM * RAD2DEG;
+    g_lag += (CONTROL_DT / (SLIP_ENC_LAG_S + CONTROL_DT)) * (heading_rate_f - g_lag);
+    g_f   += (CONTROL_DT / (SLIP_TAU_S + CONTROL_DT)) * (g_lag - g_f);
+    e_f   += (CONTROL_DT / (SLIP_TAU_S + CONTROL_DT)) * (we - e_f);
+    if (m != MOTION_STRAIGHT) settle = 0U;
+    else if (settle < SLIP_SETTLE_MS / 2) settle++;
+    if ((settle < SLIP_SETTLE_MS / 2) || (fabsf(vc) < SLIP_V_MIN_MMS)) {
+        hit = clean = 0U;
+        active = 0U;
+    } else {
+        const uint8_t over = (uint8_t)(fabsf(e_f - g_f) > SLIP_DPS_MIN + SLIP_FRAC * fabsf(g_f));
+        if (!active) {
+            hit = over ? (uint16_t)(hit + 1U) : 0U;
+            if (hit >= SLIP_HOLD_MS / 2) {
+                active = 1U;
+                clean  = 0U;
+                slip_guard_events++;
+            }
+        } else {
+            clean = over ? 0U : (uint16_t)(clean + 1U);
+            if (clean >= SLIP_RELEASE_MS / 2) {
+                active = 0U;
+                hit    = 0U;
+            }
+        }
+    }
+    slip_scale   = active ? SLIP_ACCEL_SCALE : 1.0f;
+    pid_i_freeze = active;
+    if (active) slip_guard_ticks++;
+}
+#endif
+#if DIAG_FRONT_AVOID_ENABLE
+// Đẩy trụ chéo theo 2 mắt trước (pid.h DIAG_FRONT_*, 12/12/2026): góc bẻ (độ, dương = trái), 0 khi cả 2 mắt cùng thấy
+static float Diag_FrontAvoid(void)
+{
+    const float dfl = IR_FL_MM();
+    const float dfr = IR_FR_MM();
+    if ((dfl < DIAG_FRONT_WALL_MM) && (dfr < DIAG_FRONT_WALL_MM)) return 0.0f;    // Tường chắn cuối đoạn chéo
+    if (dfl < DIAG_FRONT_TRIG_MM) return -fminf(DIAG_FRONT_KP_DEG_MM * (DIAG_FRONT_TRIG_MM - dfl), DIAG_FRONT_MAX_DEG);
+    if (dfr < DIAG_FRONT_TRIG_MM) return  fminf(DIAG_FRONT_KP_DEG_MM * (DIAG_FRONT_TRIG_MM - dfr), DIAG_FRONT_MAX_DEG);
+    return 0.0f;
+}
+#endif
+// FrontFix (pid.h FRONT_FIX_*): gọi mỗi 2 ms trên đoạn thẳng vuông góc nối vào cung của run_queue[]. Trả lượng dời gốc
+// đoạn (cộng vào move_start_mm như PostEdge; âm = xe đã đi xa hơn encoder tưởng), 0 = chưa / không sửa
+static float FrontFix_Update(float traveled, float v_mms, float d_fl, float d_fr)
+{
+    float corr = 0.0f;
+    const float r_odo = move_target_mm - traveled;           // Còn lại tới đầu cung theo encoder
+    if ((ff_ref_mm <= 0.0f) || (ff_done != 0U)) {
+        return 0.0f;
+    }
+    if ((r_odo <= FRONT_FIX_WIN_MM) && (v_mms > FRONT_FIX_MIN_MMS) && (fabsf(d_fl - d_fr) <= FRONT_FIX_EYE_DIFF_MM) &&
+        (fabsf(Robot_Heading() - heading_target) <= FRONT_FIX_HEAD_DEG)) {
+        const float d_now = 0.5f * (d_fl + d_fr) - v_mms * FRONT_FIX_LAG_S;   // Bù trễ lọc IR (đang tiến lại gần)
+        const float e     = r_odo - (d_now - ff_ref_mm);                      // > 0: xe gần tường hơn encoder tưởng (trễ)
+        if (fabsf(e) <= FRONT_FIX_GATE_MM) {
+            ff_sum += e;
+            if (ff_n < 255U) ff_n++;
+        }
+    }
+    if (r_odo <= FRONT_FIX_APPLY_MM) {
+        ff_done = 1U;
+        if (ff_n >= FRONT_FIX_MIN_N) {
+            const float e_avg = ff_sum / (float)ff_n;
+            if (fabsf(e_avg) <= FRONT_FIX_MAX_CORR_MM) {
+                corr       = -FRONT_FIX_GAIN * e_avg;
+                ff_last_mm = corr;
+                ff_fix_n++;
+            } else {
+                ff_skip_n++;
+            }
+        } else {
+            ff_skip_n++;
+        }
+    }
+    return corr;
 }
 static void Motion_Update(void)
 {
@@ -2798,6 +3155,16 @@ static void Motion_Update(void)
             }
             // Theo dõi vách bên ô k theo quãng (bộ giải đọc ở điểm đọc; 12/12/2026 cửa sổ 140 -> 105 mm, không còn cột đơn lẻ)
             SideWallHold_Update(traveled + straight_pe_off_mm);
+            if (straight_chain_next != 0U) {
+                // 13/12/2026: đoạn nối vào cung của run_queue[] -> sửa điểm bắt đầu cung theo tường trước (FrontFix)
+                const float ff_corr = FrontFix_Update(traveled, v_meas_avg, d_fl, d_fr);
+                if (ff_corr != 0.0f) {
+                    move_start_mm    += ff_corr;
+                    q_next_origin_mm += ff_corr;
+                    traveled         -= ff_corr;
+                    SideWallHold_Shift(ff_corr);
+                }
+            }
         }
         float remaining = move_target_mm - traveled;
         if (straight_chain_next != 0U) {
@@ -2859,7 +3226,11 @@ static void Motion_Update(void)
                 // odometry (triệt lệch motor trái/phải khi tăng tốc gắt) kết hợp bẻ nhẹ tránh trụ khi quá sát
                 Wall_CenterReset();
                 if (v > 0.0f) {
+#if DIAG_FRONT_AVOID_ENABLE
+                    const float p_deg = Diag_PillarAvoid() + Diag_FrontAvoid();   // + mắt trước (mặc định tắt)
+#else
                     const float p_deg = Diag_PillarAvoid();
+#endif
                     if (p_deg != 0.0f) {
                         straight_diag_lat_mm = Clamp(straight_diag_lat_mm - 0.15f * p_deg, 15.0f);
                     }
@@ -2880,9 +3251,15 @@ static void Motion_Update(void)
                 if (traveled >= 0.0f) {
                     Wall_FrameUpdate(v_meas_avg, front_mm);
                 }
-                // Cân giữa ô theo tường bên: cũng chỉ cộng vào lệnh lái, hướng đích gyro giữ nguyên
+                // Cân giữa ô theo tường bên (khóa nhanh 12 mm ngoài cửa sổ cột + phẳng <= 5 mm; dự phòng theo đỉnh cột khi mở)
                 if (wall_center && v > 0.0f) {
-                    const float c_deg = Wall_CenterOffset(v, front_mm);
+                    const float s_grid = traveled + straight_pe_off_mm;
+                    float c_deg = Wall_CenterOffset(v, front_mm, s_grid, (uint8_t)(traveled >= 0.0f));
+#if POST_CENTER_ENABLE
+                    if ((wc_active == 0U) && (traveled >= 0.0f)) {
+                        c_deg = PostCenter_Update(v, front_mm, s_grid);
+                    }
+#endif
                     st_wall_deg += c_deg;
                     w_pd += MP->heading_kp * c_deg;
                 } else {
@@ -2892,7 +3269,7 @@ static void Motion_Update(void)
                 w_dps = Clamp(w_pd, HEADING_MAX_DPS);
                 // Né tường tức thời theo mắt bên: cộng NGOÀI giới hạn PD
                 if (move_wall && v > 0.0f) {
-                    w_dps += Wall_Avoid(v_meas_avg, head_err);
+                    w_dps += Wall_Avoid(v_meas_avg, head_err, 1U);   // Khe 30 mm (AVOID_STRAIGHT_GAP_MM)
                 }
             }
             if (v >= 200.0f) {
@@ -2902,7 +3279,7 @@ static void Motion_Update(void)
     } else if (motion_mode == MOTION_CURVE) {
         // v, w đã tính ở trên (Curve_Update). Ngoài đoạn cung: né theo mắt bên và kẹp tổng theo bám ngang
         if (cv_phase != CV_ARC && v > 0.0f) {
-            w_dps += Wall_Avoid(0.5f * (speed_left_mms + speed_right_mms), heading_target - Robot_Heading());
+            w_dps += Wall_Avoid(0.5f * (speed_left_mms + speed_right_mms), heading_target - Robot_Heading(), 0U);
             if (v >= 200.0f) {
                 w_dps = Clamp(w_dps, MP->a_lat_mms2 / v * RAD2DEG);
             }
@@ -3783,8 +4160,10 @@ void Motion_QueueResetISR(void)
     q_next_origin_mm    = 0.0f;
     q_next_ds_corr      = 0.0f;
     q_next_lat_mm       = 0.0f;
+    ff_ref_mm           = 0.0f;
 }
-uint32_t Motion_LoadQueueStraight(float dist_mm, float v_max_mms, float v_end_mms, uint8_t is_diag, float diag_edge_off_mm, uint8_t stop_at_end)
+uint32_t Motion_LoadQueueStraight(float dist_mm, float v_max_mms, float v_end_mms, uint8_t is_diag, float diag_edge_off_mm, uint8_t stop_at_end,
+                                  float front_ref_mm)
 {
     const float spd = fmaxf(fabsf(v_max_mms), 1.0f);
     float pe_off = 0.5f * CURVE_CELL_MM - diag_edge_off_mm;
@@ -3806,6 +4185,10 @@ uint32_t Motion_LoadQueueStraight(float dist_mm, float v_max_mms, float v_end_mm
     q_next_lat_mm          = 0.0f;
     cv_q_arc               = 0U;
     cv_q_done              = 0U;
+    ff_ref_mm              = ((is_diag == 0U) && (stop_at_end == 0U)) ? front_ref_mm : 0.0f;   // FrontFix (13/12/2026)
+    ff_sum                 = 0.0f;
+    ff_n                   = 0U;
+    ff_done                = 0U;
     if (stop_at_end == 0U) {
         move_slow_mm = move_target_mm;
         move_slow_v  = fmaxf(v_end_mms, 50.0f);
@@ -3826,6 +4209,11 @@ uint32_t Motion_LoadQueueArc(CurveType_t type, int8_t dir, float v_turn_mms)
     const float l_arc = 2.0f * sp->l_t_mm + sp->l_c_mm;
     const float vt = (v_turn_mms > 0.0f) ? v_turn_mms : Curve_SpecSpeed(type, mp_sel);
     float y0 = 0.0f;
+#if CURVE_ELAT_CARRY_ENABLE
+    const float y_carry = CURVE_ELAT_CARRY_K * q_next_lat_mm;   // Lệch ngang cuối cung trước (0 nếu đoạn trước là đường thẳng)
+#else
+    const float y_carry = 0.0f;
+#endif
     Curve_Params();
     cv_q_arc         = 1U;
     cv_q_type        = (uint8_t)type;
@@ -3844,13 +4232,16 @@ uint32_t Motion_LoadQueueArc(CurveType_t type, int8_t dir, float v_turn_mms)
     cv_v_cap         = vt;
     Curve_QueueSelectTab(type, vt);
     if ((type == CURVE_DS45) || (type == CURVE_DS135) || (type == CURVE_DD90)) {
-        y0 = Clamp(straight_diag_lat_mm, 10.0f);
+        // Sau đoạn chéo: straight_diag_lat_mm (y_carry = 0); ngay sau cung: y_carry (straight_diag_lat_mm đã = 0)
+        y0 = Clamp(straight_diag_lat_mm + y_carry, 10.0f);
     } else {
         const float d_out = (cv_dir > 0.0f) ? IR_R_MM() : IR_L_MM();
         if ((d_out <= 60.0f) && (IR_F_MM() > WALL_CENTER_FRONT_MM)) {   // 12/12/2026: mắt trước theo mm
             const float d_ref = (cv_dir > 0.0f) ? wall_ctr_r_mm : wall_ctr_l_mm;
             y0 = (cv_dir > 0.0f) ? (d_out - d_ref) : (d_ref - d_out);
             y0 = Clamp(y0, 12.0f);
+        } else {
+            y0 = Clamp(y_carry, 10.0f);                     // 13/12/2026: không có vách lưng -> lệch cuối cung trước
         }
     }
     cv_phase         = CV_ARC;

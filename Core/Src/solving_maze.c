@@ -202,7 +202,7 @@ static bool Cell_IsTarget(uint8_t x, uint8_t y, MazePhase ph)
     return t;
 }
 
-/* Mode được gỡ lỗi kiểu xóa 5 ô ghi gần nhất + dò tiếp: MODE 1 và MODE 3 (dò map). 12/12/2026 người dùng: "chức năng
+/* Mode được gỡ lỗi kiểu xóa MAZE_RECOVER_CELLS ô ghi gần nhất + dò tiếp: MODE 1 và MODE 3 (dò map). 12/12/2026 người dùng: "chức năng
  * cơ bản mode 3 và mode 1 phải đồng bộ giống nhau" (trước chỉ MODE 1, MODE 3 gặp lỗi là dừng ERROR) */
 static bool Mode_CanRecover(void)
 {
@@ -212,7 +212,7 @@ static bool Mode_CanRecover(void)
 static bool Phase_ReadOnlyMap(MazePhase ph)
 {
     /* MODE 2 (chạy nhanh tới đích + quay về): chỉ chạy theo bản đồ cố định, KHÔNG ghi tường mới / sửa map,
-     * KHÔNG ghi rec_cells và KHÔNG tự xóa 5 ô khi lỗi như MODE 1 */
+     * KHÔNG ghi rec_cells và KHÔNG tự xóa MAZE_RECOVER_CELLS ô khi lỗi như MODE 1 / 3 */
     return (ph == MAZE_PHASE_SPEED_RUN) || (ph == MAZE_PHASE_RETURN);
 }
 
@@ -229,6 +229,18 @@ static void Map_SetEdge(uint8_t x, uint8_t y, uint8_t d, bool wall, bool force)
         const int16_t ny = (int16_t)y + (int16_t)dir_dy[d];
         const uint8_t old_a = maze_map[x][y];
         bool          changed = false;
+        /* 13/12/2026: biên ngoài mê cung (và tường Đông ô xuất phát theo luật thi) là bất biến — tuyệt đối không
+         * cho cảm biến xóa mất Wall_Bit khi force = true (tránh lưu Flash bản đồ bị Map_Consistent từ chối) */
+        if (!Cell_Inside(nx, ny))
+        {
+            wall = true;
+        }
+#if (MAZE_START_EAST_WALL != 0)
+        if (((x == 0U) && (y == 0U) && (d == DIR_E)) || ((x == 1U) && (y == 0U) && (d == DIR_W)))
+        {
+            wall = true;
+        }
+#endif
         maze_map[x][y] |= Known_Bit(d);
         if (wall)
         {
@@ -1175,8 +1187,11 @@ static void RunQueue_FinalizeSpeeds(void)
         RunSeg_t *seg = &run_queue[i];
         if (seg->kind == (uint8_t)RSEG_ARC)
         {
-            /* Nếu 2 cung nối trực tiếp không có đoạn thẳng ở giữa (pre+post = 0), kẹp tốc độ cung trước <= cung sau */
-            if ((i + 1 < (int16_t)rq_len) && (run_queue[i + 1].kind == (uint8_t)RSEG_ARC) && (v_req > 0.0f))
+            /* Kẹp tốc độ cung <= tốc độ đoạn phía sau còn cho phép (v_req): cung sau nối thẳng (pre + post = 0) hoặc đoạn
+             * thẳng phía sau quá ngắn để hãm kịp. Bảng tốc độ cung RUN đối xứng (vào = ra) nên kẹp vào cũng kẹp luôn ra.
+             * 13/12/2026: trước chỉ kẹp khi đoạn sau là cung -> sót đoạn thẳng 1.31 mm (đệm SD135 / DS135): DS135 -> SS180
+             * ra cung 610 mm/s nhưng SS180 chỉ vào được 450 (hãm 1.31 mm chỉ xuống 463); SS90 -> SD135: 630 vào 610 */
+            if ((i + 1 < (int16_t)rq_len) && (v_req > 0.0f))
             {
                 seg->v_max_mms = fminf(seg->v_max_mms, v_req);
             }
@@ -1195,6 +1210,24 @@ static void RunQueue_FinalizeSpeeds(void)
             v_req = fminf(seg->v_max_mms, v_allow);
         }
     }
+}
+
+/* 13/12/2026: mốc mắt trước cho đoạn thẳng ngay trước cung (pid.c FRONT_FIX_*). Chỉ cung đi trong ô (x, y) và ô bên cạnh
+ * (SS90 / SS180 / SD135) và tường trước ô (x, y) theo hướng d đã biết là CÓ: số đọc mũi - tường lúc bắt đầu cung
+ * = FRONT_FIX_EDGE_MM - pre_mm. SD45 / cung rộng đi thẳng sang ô trước: tường trước xa ngoài bảng mắt trước -> 0 */
+static uint8_t RunQueue_FrontRef(CurveType_t ct, const CurveSpec_t *sp, uint8_t x, uint8_t y, uint8_t d, float straight_mm)
+{
+    uint8_t ref = 0U;
+#if (FRONT_FIX_ENABLE != 0)
+    if (((ct == CURVE_SS90) || (ct == CURVE_SS180) || (ct == CURVE_SD135)) && (straight_mm >= FRONT_FIX_MIN_STRAIGHT_MM) &&
+        Map_IsKnown(x, y, d) && Map_HasWall(x, y, d))
+    {
+        ref = (uint8_t)(FRONT_FIX_EDGE_MM - sp->pre_mm + 0.5f);
+    }
+#else
+    (void)ct; (void)sp; (void)x; (void)y; (void)d; (void)straight_mm;
+#endif
+    return ref;
 }
 
 /* Biến chuỗi động tác act_seq[0..act_n-1] (từ u_start = (0,1,DIR_N,ORTHO) tới biên vào ô đích) thành run_queue[] */
@@ -1253,6 +1286,7 @@ static bool RunQueue_EmitFromActs(const uint8_t *act_seq, uint16_t act_n)
                     .cell_x           = acc_cx,
                     .cell_y           = acc_cy,
                     .heading_cardinal = acc_ch,
+                    .front_ref_mm     = (acc_diag != 0U) ? 0U : RunQueue_FrontRef(ct, sp, ux, uy, ud, acc_dist),
                     .dist_mm          = acc_dist,
                     .edge_off_mm      = acc_edge_off,
                     .v_max_mms        = MAZE_RUN_SPEED_MMS,
@@ -2425,7 +2459,7 @@ static void Decide(void)
         if ((d == DIR_NONE) && (!Phase_ReadOnlyMap(maze_phase)) && Mode_CanRecover() &&
             (g_robot.recover_count < MAZE_RECOVER_MAX))
         {
-            /* MODE 1 / 3 không còn đường: xóa tường 5 ô ghi gần nhất, đọc lại quanh xe, tính lại (solving_maze.h) */
+            /* MODE 1 / 3 không còn đường: xóa tường MAZE_RECOVER_CELLS ô ghi gần nhất, đọc lại quanh xe, tính lại (solving_maze.h) */
             char     line[128];
             uint16_t p;
             g_robot.recover_count++;
@@ -2478,7 +2512,7 @@ void Maze_OnEnterDecide(uint8_t res)
     Motion_SetProfile((maze_phase == MAZE_PHASE_SPEED_RUN) ? MPROF_RUN : MPROF_SEARCH);
     if (res == MRES_RECOVER)
     {
-        /* Tách riêng biệt dò map và MODE 2: chỉ MODE 1 / 3 (dò map, 12/12/2026 đồng bộ) mới tự xóa 5 ô ghi gần nhất và
+        /* Tách riêng biệt dò map và MODE 2: chỉ MODE 1 / 3 (dò map, 12/12/2026 đồng bộ) mới tự xóa MAZE_RECOVER_CELLS ô ghi gần nhất và
          * dò tiếp. MODE 2 bản đồ cố định: không bao giờ xóa map, gặp lỗi thì dừng và báo lỗi luôn */
         if (Phase_ReadOnlyMap(maze_phase) || (!Mode_CanRecover()))
         {
@@ -2488,7 +2522,7 @@ void Maze_OnEnterDecide(uint8_t res)
             Robot_RequestError(ERR_MOTION_ABORT);
             return;
         }
-        /* MODE 1 / 3 lỗi chuyển động (bộ phân xử đã gỡ, xe đã đứng): chốt ô theo quãng đã đi, xóa tường 5 ô ghi gần nhất,
+        /* MODE 1 / 3 lỗi chuyển động (bộ phân xử đã gỡ, xe đã đứng): chốt ô theo quãng đã đi, xóa tường MAZE_RECOVER_CELLS ô ghi gần nhất,
          * quay về đúng hướng lưới nếu lệch, rồi quyết định lại */
         char     line[128];
         uint16_t p;
@@ -2541,10 +2575,36 @@ void Maze_OnEnterDecide(uint8_t res)
             maze_stats.wall_stops++;
             if (!at_goal_wall)
             {
-                HW_Print("LOI MODE 2: gap tuong truoc bat ngo (khong co trong ban do)\r\n");
+                char           line[128];
+                uint16_t       p;
+                const uint16_t idx  = g_robot.rq_idx;
+                const float    trav = HW_Traveled();
+                const float    df   = HW_FrontMM();
+                p = Str_Put(line, 0U, "LOI MODE 2: gap tuong truoc bat ngo (rq ");
+                p = Str_PutU16(line, p, idx);
+                p = Str_Put(line, p, "/");
+                p = Str_PutU16(line, p, rq_len);
+                if (idx < rq_len)
+                {
+                    const RunSeg_t *seg = &run_queue[idx];
+                    const float     dst = seg->dist_mm;
+                    p = Str_Put(line, p, (seg->kind == (uint8_t)RSEG_ARC) ? " ARC o (" : (seg->is_diag ? " DIAG o (" : " STRAIGHT o ("));
+                    p = Str_PutU16(line, p, (uint16_t)seg->cell_x);
+                    p = Str_Put(line, p, ",");
+                    p = Str_PutU16(line, p, (uint16_t)seg->cell_y);
+                    p = Str_Put(line, p, ") s=");
+                    p = Str_PutU16(line, p, (trav > 0.0f) ? (uint16_t)(trav + 0.5f) : 0U);
+                    p = Str_Put(line, p, "/");
+                    p = Str_PutU16(line, p, (dst > 0.0f) ? (uint16_t)(dst + 0.5f) : 0U);
+                    p = Str_Put(line, p, "mm");
+                }
+                p = Str_Put(line, p, " dF=");
+                p = Str_PutU16(line, p, (df > 0.0f) ? (uint16_t)(df + 0.5f) : 0U);
+                p = Str_Put(line, p, "mm)");
+                Str_SendLine(line, p);
                 act = ACT_STOP;
                 maze_report = MAZE_STATE_ERROR;
-                Robot_RequestError(ERR_MOTION_ABORT);
+                Robot_RequestError(ERR_MODE2_WALL);
                 return;
             }
         }
@@ -2564,10 +2624,25 @@ void Maze_OnEnterDecide(uint8_t res)
         if (!Straight_Done(res))
         {
             /* MODE 2 gặp tường trước bất ngờ không có trên bản đồ cố định: dừng báo lỗi ngay thay vì lặp lại lệnh đi thẳng */
-            HW_Print("LOI MODE 2: gap tuong truoc bat ngo (khong co trong ban do)\r\n");
+            char        line[128];
+            uint16_t    p;
+            const float trav = HW_Traveled();
+            const float df   = HW_FrontMM();
+            p = Str_Put(line, 0U, "LOI MODE 2: gap tuong truoc bat ngo (o (");
+            p = Str_PutU16(line, p, (uint16_t)rob_x);
+            p = Str_Put(line, p, ",");
+            p = Str_PutU16(line, p, (uint16_t)rob_y);
+            p = Str_Put(line, p, ") h=");
+            p = Str_PutU16(line, p, (uint16_t)rob_h);
+            p = Str_Put(line, p, " s=");
+            p = Str_PutU16(line, p, (trav > 0.0f) ? (uint16_t)(trav + 0.5f) : 0U);
+            p = Str_Put(line, p, "mm dF=");
+            p = Str_PutU16(line, p, (df > 0.0f) ? (uint16_t)(df + 0.5f) : 0U);
+            p = Str_Put(line, p, "mm)");
+            Str_SendLine(line, p);
             act = ACT_STOP;
             maze_report = MAZE_STATE_ERROR;
-            Robot_RequestError(ERR_MOTION_ABORT);
+            Robot_RequestError(ERR_MODE2_WALL);
             return;
         }
         break;
@@ -2808,7 +2883,13 @@ void Maze_ExportMap(uint8_t out[MAZE_CELLS])
     {
         for (y = 0U; y < MAZE_SIZE; y++)
         {
-            out[((uint16_t)x * MAZE_SIZE) + y] = maze_map[x][y];
+            uint8_t c = maze_map[x][y];
+            /* Phòng thủ trước khi ghi Flash: luôn đảm bảo biên ngoài bật đủ Known_Bit + Wall_Bit */
+            if (y == (MAZE_SIZE - 1U)) { c |= (uint8_t)(Known_Bit(DIR_N) | Wall_Bit(DIR_N)); }
+            if (x == (MAZE_SIZE - 1U)) { c |= (uint8_t)(Known_Bit(DIR_E) | Wall_Bit(DIR_E)); }
+            if (y == 0U)               { c |= (uint8_t)(Known_Bit(DIR_S) | Wall_Bit(DIR_S)); }
+            if (x == 0U)               { c |= (uint8_t)(Known_Bit(DIR_W) | Wall_Bit(DIR_W)); }
+            out[((uint16_t)x * MAZE_SIZE) + y] = c;
         }
     }
 }

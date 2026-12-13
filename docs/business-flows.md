@@ -100,7 +100,7 @@ stateDiagram-v2
     ST_PIVOT_UTURN_180 --> ST_RUN_DECIDE : EVT_MOTION_DONE
     ST_ALIGN_FRONT_WALL --> ST_RUN_DECIDE : EVT_MOTION_DONE / quá 6 s
     ST_ALIGN_BACK_PUSH --> ST_ALIGN_BACK_ZERO : EVT_PHASE_DONE (áp phẳng, BACK_REZERO_GYRO)
-    ST_ALIGN_BACK_ZERO --> ST_ALIGN_BACK_FWD : EVT_GYRO_ZERO_DONE
+    ST_ALIGN_BACK_ZERO --> ST_RUN_DECIDE : EVT_GYRO_ZERO_DONE (11/12/2026: quyết định ngay ở -54 mm, không tiến ra tâm ô)
     ST_ALIGN_BACK_PUSH --> ST_ALIGN_BACK_FWD : MRES_NO_WALL / MRES_WALL_FAIL
     ST_ALIGN_BACK_FWD --> ST_RUN_DECIDE : EVT_MOTION_DONE / EVT_FRONT_WALL_STOP
     ST_RUN_CHECKPOINT --> ST_RUN_DECIDE : CMD_MAIN_STEP_DONE (lưu Flash)
@@ -130,8 +130,8 @@ Quy trình tầng Vỏ cha (kiểm tra trước khi vào switch lá ở `Robot_D
 | `ST_UI_VALIDATE` | `MM_Mode_Validate(ui_count)` kiểm tra phần cứng + Flash; hợp lệ thì đặt `run_mode`, MODE 3 kêu dài `MM_Beep_Confirm()`, chờ còi im → | `ST_PREP_WAIT_SAFE` / `ST_ERR_LOG_SAVE` |
 | `ST_PREP_WAIT_SAFE` / `ZERO_GYRO` | Chờ bỏ tay (`MM_HandOnLeftEye() == 0`), hết `FAULT_LIFTED | FAULT_IMU_UNCALIB`, xe đứng yên liên tục 500 ms (`HSM_PREP_SAFE_TICKS`), báo `"CHO CHAY"` mỗi 3 s (`START_WAIT_REPORT_MS`); đạt → `Gyro_Zero_ISR_Begin` → xong thì `Motion_SetOriginISR()` | `ST_RUN_DECIDE` (`MRES_NONE`) |
 | `ST_RUN_DECIDE` | Lượt mới: gọi `MM_Mode_Start(run_mode)`; sau tạm dừng: `Maze_OnResume()`; sau đó `Maze_OnEnterDecide(last_motion_result)` tính flood fill & gửi `CMD_REQ_*` | Các nhóm chuyển động / `CHECKPOINT` / `GOAL_BEEP` / `FINISH` |
-| `ST_STRAIGHT_*` / `ST_CURVE_*` | Ngắt chạy `Motion_PID_Step_2ms` (kèm `Wall_FrameSlew`, `PostEdge_Update` có pha tâm ô, `Wall_CenterOffset` có vùng chết; riêng đoạn chéo `is_diag=1` dùng `straight_diag_lat_mm` + `Diag_PillarAvoid` + `DiagPost_Update`). Khi `rq_active=1` (MODE 2 `run_queue[]`), `Arbiter_DispatchQueueSeg()` tự chuyển `ST_STRAIGHT_CRUISE ↔ ST_CURVE_ARC` ngay trong ngắt TIM9 (0 ms trễ); khi `rq_active=0`, luồng chính gọi `Maze_SenseWalls_OnStraight()` | `ST_CURVE_*` / `ST_STRAIGHT_BRAKE` / `ST_RUN_DECIDE` |
-| `ST_PIVOT_*` / `ST_ALIGN_*` | Quay tại chỗ 90°/180°, căn tường trước (`Motion_LoadAlignFront`), hoặc áp lưng tường sau (`BACK_PUSH` → `BACK_ZERO` → `BACK_FWD`), timeout nhóm `ALIGN` = 6 s | `ST_RUN_DECIDE` |
+| `ST_STRAIGHT_*` / `ST_CURVE_*` | Ngắt chạy `Motion_PID_Step_2ms` (kèm `Wall_FrameSlew`, `PostEdge_Update` có pha tâm ô, `SideWallHold_Update` chốt vách bên ô k, `Wall_CenterOffset` vùng chết liên tục 10 mm, `Straight_HeadI`; riêng đoạn chéo `is_diag=1` dùng `straight_diag_lat_mm` + `Diag_PillarAvoid` + `DiagPost_Update`). Khi `rq_active=1` (MODE 2 `run_queue[]`), `Arbiter_DispatchQueueSeg()` tự chuyển `ST_STRAIGHT_CRUISE ↔ ST_CURVE_ARC` ngay trong ngắt TIM9 (0 ms trễ); khi `rq_active=0`, luồng chính gọi `Maze_SenseWalls_OnStraight()` | `ST_CURVE_*` / `ST_STRAIGHT_BRAKE` / `ST_RUN_DECIDE` |
+| `ST_PIVOT_*` / `ST_ALIGN_*` | Quay tại chỗ 90°/180°, căn tường trước (`Motion_LoadAlignFront`), hoặc áp lưng tường sau (`BACK_PUSH` → `BACK_ZERO` → quyết định ngay; chỉ nhánh hỏng mới qua `BACK_FWD`), timeout nhóm `ALIGN` = 6 s | `ST_RUN_DECIDE` |
 | `ST_RUN_CHECKPOINT` / `GOAL_BEEP` / `FINISH` | `CHECKPOINT` lưu Flash `FLASH_SAVE_GOAL`; `GOAL_BEEP` kêu `MM_Beep_Goal()` rồi `Maze_StartReturn()`; `FINISH` lưu `EXPLORED` (MODE 1/3), tự gửi map khi `FEAT_MAZE_LOG` bật → | `ST_RUN_DECIDE` / `ST_IDLE_READY` |
 | `ST_PAUSE_*` | `Maze_OnPauseRecordPose`, in tọa độ + số liệu va chạm, lưu Flash `FLASH_SAVE_LIFTED` (bỏ qua ở MODE 2), chờ đặt phẳng & đứng yên 3 s (`MM_Still_Holding_ISR`), `Motion_SetOriginISR()` | `ST_RUN_DECIDE` |
 | `ST_ERR_*` | In `"LOI: ..."`, gọi `Trace_Dump()` in 64 bản ghi `#TRACE_BEGIN..END` (chỉ khi `APP_MAZE_LOG = 1` & `FEAT_MAZE_LOG` bật, mọi lỗi trừ `ERR_UI_INVALID`), lưu Flash `ERROR` (bỏ qua ở MODE 2) & tự gửi map nếu `FEAT_MAZE_LOG` bật, kêu 3 bíp lỗi `MM_Beep_Error()` | `ST_IDLE_READY` |
@@ -219,8 +219,12 @@ flowchart TD
     A0 -->|"ACT_ALIGN_FRONT"| AF["Pivot_Start quay 180 độ"]
     SD --> B
     PV -->|"không back-align"| B
-    A0 -->|"ACT_NONE / CHECKPOINT / ALIGN_BACK"| B
-    B["Decide ở tâm ô rob_x rob_y, hướng rob_h: đọc 3 hướng (HW_FrontIR > 700 ghi đè; bên <= 80 mm nếu chưa biết)"] --> E{"Ô hiện tại là đích của giai đoạn?"}
+    A0 -->|"ACT_NONE / CHECKPOINT / ALIGN_BACK (thành công: at_back_wall) / BACK_TO_CENTER"| B
+    B["Decide ở tâm ô rob_x rob_y (hoặc áp đuôi tường sau), hướng rob_h: tường trước HW_FrontMM < 51 mm ghi đè; vách bên <= 80 mm chỉ khi at_back_wall"] --> SP{"save_pending (vừa đi xuyên ô đích)?"}
+    SP -->|"có, dò map"| SP1["ACT_CHECKPOINT -> CMD_REQ_CHECKPOINT (lưu Flash GOAL)"]
+    SP -->|"không"| BW{"at_back_wall và bước kế không phải đi thẳng?"}
+    BW -->|"có"| BW1["ACT_BACK_TO_CENTER: tiến BACK_FWD_MM 54 mm ra tâm ô"]
+    BW -->|"không"| E{"Ô hiện tại là đích của giai đoạn?"}
     E -->|"có"| F["Phase_Advance"]
     F -->|"vừa xong SEARCH_GOAL"| F1["ACT_CHECKPOINT -> CMD_REQ_CHECKPOINT (lưu Flash)"]
     F -->|"khác"| G
@@ -228,25 +232,31 @@ flowchart TD
     G -->|"có, ở 0 0 và chưa nhìn Bắc"| G1["Turn_Toward Bắc"]
     G -->|"có, còn lại"| G2["ACT_STOP -> CMD_REQ_GOAL_BEEP (MODE 2) hoặc CMD_REQ_FINISH"]
     G -->|"không"| H["Flood_Fill, Plan_BestDir"]
-    H -->|"không có hướng"| H1["ACT_STOP -> Robot_RequestError(ERR_NO_PATH)"]
-    H -->|"đi thẳng"| H2["Straight_Start n = Plan_StraightCells (trừ 10 mm nếu dừng trước tường đã biết) -> CMD_REQ_STRAIGHT"]
-    H -->|"trái / phải / quay đầu"| H3["Turn_Toward: quay đầu chọn phía rộng (Uturn_Deg), quay tại chỗ"]
+    H -->|"không có hướng, MODE 1 / 3"| H0["Map_ForgetRecent: xóa tường MAZE_RECOVER_CELLS (2) ô ghi gần nhất, đọc lại, tính lại"]
+    H -->|"không có hướng, MODE 2 / hết lượt gỡ"| H1["ACT_STOP -> Robot_RequestError(ERR_NO_PATH)"]
+    H -->|"đi thẳng"| H2["Straight_Start n = Plan_StraightCells (trừ 10 mm nếu dừng trước tường đã biết; từ tường sau: start_off_mm 54) -> CMD_REQ_STRAIGHT"]
+    H -->|"trái / phải / quay đầu"| H3["Turn_Toward: quay đầu chọn phía rộng (Uturn_Deg theo Motion_GetLateralMM), quay tại chỗ; dò map: QUAY 90 DU PHONG"]
     H3 -->|"chỉ khi MAZE_ALIGN_ON_FRONT_WALL!=0 (đã tắt 01/12) + tường trước"| H4["CMD_REQ_ALIGN_FRONT rồi PIVOT_180"]
 ```
 
-Trong lượt chạy bình thường, `ST_RUN_DECIDE` chỉ xảy ra khi xe **đã dừng** ở tâm ô: lúc xuất phát, sau quay đầu (và căn
-lưng nếu có), sau khi chạm đích, sau khi cua bị chặn hoặc không kịp cua (`CHAIN_REFUSED`), sau khi xe bị tường trước chặn
-(`MRES_FRONT_WALL`), hoặc sau khi chạy tiếp từ tạm dừng. Đầu `Maze_OnEnterDecide` luôn gọi `Motion_SetProfile()` chọn
+Trong lượt chạy bình thường, `ST_RUN_DECIDE` chỉ xảy ra khi xe **đã dừng** ở tâm ô (hoặc áp đuôi tường sau ở −54 mm sau
+lùi ép tường thành công, `at_back_wall`, từ 11/12/2026): lúc xuất phát, sau quay đầu (và căn lưng nếu có), sau khi cua bị
+chặn hoặc không kịp cua (`CHAIN_REFUSED`), sau khi xe bị tường trước chặn (`MRES_FRONT_WALL`), sau khi chạy tiếp từ tạm
+dừng, hoặc ở MODE 2 khi chạm đích. Khi dò map, từ 12/12/2026 (`MAZE_EXPLORE_NO_STOP_TURN` = 1) xe **không dừng ở ô đích**:
+`Straight_Replan` đổi giai đoạn ngay lúc đọc ô đích (`Explore_PassGoal`), lần lưu Flash `GOAL` hoãn tới lần dừng kế tiếp
+(`save_pending`, bước 1a của `Decide`). Đầu `Maze_OnEnterDecide` luôn gọi `Motion_SetProfile()` chọn
 `MPROF_RUN` nếu đang `MAZE_PHASE_SPEED_RUN`, ngược lại `MPROF_SEARCH` (01/12/2026) trước khi tính điểm hãm hay gửi lệnh mới.
 Từ 04/12/2026:
 - Tìm đường dùng **Dijkstra 3D có trọng số** (`MAZE_WEIGHTED_PATH = 1`, `1024` trạng thái `(x, y, hướng)`, bảng chi phí đoạn thẳng lõm `straight_cost_tab[16]` + phạt cua `MAZE_W_TURN_NORM = 26` / `MAZE_W_TURN_WIDE = 16` / `MAZE_W_UTURN = 80`, cache qua `(plan_dirty, plan_ph, plan_opt)`) để ưu tiên hành lang thẳng dài và cua rộng thay vì chỉ đếm số ô như BFS 2D.
 - Ở `MODE 2` (`Phase_ReadOnlyMap`: `SPEED_RUN` và `RETURN`), `Decide` **không ghi tường mới** từ cảm biến vào `maze_map`, đường đã được tính sẵn từ lúc `Maze_StartSpeedRun()` / `Maze_StartReturn()`, và `Maze_OnEnterDecide(MRES_RECOVER)` **chặn phục hồi** (dừng ngay với `ERR_MOTION_ABORT` thay vì cố quay/chạy tiếp).
-Rẽ 90° tại chỗ chỉ còn ở các trường hợp xe đang đứng sẵn ở ô góc như vậy.
+- **Gỡ lỗi MODE 1 / MODE 3** (MODE 3 đồng bộ từ 12/12/2026, `Mode_CanRecover`): lỗi chuyển động (lệch hướng, quá giờ) được bộ phân xử gỡ (`Try_Recover` → `MRES_RECOVER`, in `MODE n LOI: ...`), bộ giải chốt ô, xóa tường `MAZE_RECOVER_CELLS` (**2**, người dùng đổi từ 5) ô ghi gần nhất rồi dò tiếp; "không còn đường" cũng xóa rồi tính lại. Tối đa `MAZE_RECOVER_MAX` (3) lần / lượt, quá thì `ST_ERR_LOG_SAVE`.
+
+Rẽ 90° tại chỗ chỉ còn ở các trường hợp xe đang đứng sẵn ở ô góc như vậy; khi dò map mỗi lần như thế in `QUAY 90 DU PHONG lan N`.
 
 ### 5.3 `Maze_SenseWalls_OnStraight` – đi thẳng, đọc tường, tính lại, nối cua
 
-Mỗi đoạn thẳng có gốc là tâm ô bắt đầu (`st_x0`, `st_y0`, hướng `st_h`); tâm ô thứ k cách gốc k × 180 mm (trừ `MAZE_STOP_SHORT_MM` = 10 mm nếu ô đích cuối cùng có tường trước đã biết — `Straight_Send`, 01/12/2026). Từ 03/12/2026,
-điểm đọc tường là **`MAZE_SENSE_BEFORE_MM = 105,0 mm`** trước tâm ô (mở rộng từ `91,5 mm` để tăng cửa sổ nối cua lên `35,0 mm` và tăng quãng phanh tới `105 mm`). Riêng ở `MODE 2` (`Phase_ReadOnlyMap`, từ 04/12/2026), `Maze_SenseWalls_OnStraight` bỏ qua `Straight_SenseCell()` và chỉ gọi `Straight_Replan()` để nối cua theo bản đồ đã nạp.
+Mỗi đoạn thẳng có gốc là tâm ô bắt đầu (`st_x0`, `st_y0`, hướng `st_h`); tâm ô thứ k cách gốc k × 180 mm (trừ `MAZE_STOP_SHORT_MM` = 10 mm nếu ô đích cuối cùng có tường trước đã biết — `Straight_Send`, 01/12/2026). Từ 13/12/2026,
+điểm đọc tường là **`MAZE_SENSE_BEFORE_MM = 115 mm`** trước tâm ô (lịch sử 91,5 → 105 → 130 → 115; ở 130 ô thứ 2 sau cua hay bị ghi vách ảo vì tia mắt bên còn quá gần cột phía sau). Cửa sổ nối cua `115 − 81,8 + 6 = 39,2 mm`. Vách bên ô k được bộ theo dõi trong ngắt (`SideWallHold_*`, `pid.c`) chốt trước điểm đọc: cửa sổ có tường 125 → 115 mm lấy trung bình 5 mẫu mới nhất, cửa sổ không tường 180 → 115 mm, mâu thuẫn → có tường (chi tiết: [maze-run.md](maze-run.md) mục 4). Riêng ở `MODE 2` (`Phase_ReadOnlyMap`, từ 04/12/2026), `Maze_SenseWalls_OnStraight` bỏ qua `Straight_SenseCell()` và chỉ gọi `Straight_Replan()` để nối cua theo bản đồ đã nạp.
 
 ```mermaid
 flowchart TD
@@ -257,8 +267,8 @@ flowchart TD
     B -->|"không"| F
     C --> F["traveled = HW_Traveled()"]
     C1 --> F
-    F --> G{"st_sensed < st_cells và traveled >= (k + 1) x 180 - 105.0?"}
-    G -->|"có"| H["Straight_SenseCell k (bỏ qua ở MODE 2): ghi trái/phải (<= 80 mm), trước xa (> 400)"]
+    F --> G{"st_sensed < st_cells và traveled >= (k + 1) x 180 - 115?"}
+    G -->|"có"| H["Straight_SenseCell k (bỏ qua ở MODE 2): trái/phải theo Motion_GetSideWallConfirmed (dự phòng số đọc chưa IIR, <= 80 mm), trước HW_FrontMM < 200 mm"]
     H --> I["Straight_Replan k (Dijkstra 3D có cache)"]
     I --> G
     G -->|"không"| J["Chờ ngắt HSM phát EVT_PHASE_DONE / EVT_MOTION_DONE -> ST_RUN_DECIDE"]
@@ -269,56 +279,60 @@ flowchart TD
 ```mermaid
 flowchart TD
     A["Plan_EnsureDist (Dijkstra 3D, chỉ tính lại khi plan_dirty)"] --> B{"Ô k là đích?"}
-    B -->|"có"| STOPK["want = k: dừng ở tâm ô k"]
+    B -->|"có, dò map (MAZE_EXPLORE_NO_STOP_TURN)"| PG["Explore_PassGoal: tính tiếp như ô thường; sau đó Phase_Advance, save_pending"]
+    PG --> C
+    B -->|"có, MODE 2 / tắt cờ"| STOPK["want = k: dừng ở tâm ô k"]
     B -->|"không"| C["d = Plan_BestDir tại ô k, hướng st_h"]
     C -->|"d = st_h"| D["want = k + Plan_StraightCells"]
-    C -->|"d = trái hoặc phải"| E["Straight_ChainTurn k, d -> HW_ChainCurve (CMD_REQ_CURVE)"]
+    C -->|"d = trái hoặc phải"| E["Straight_ChainTurn k, d -> HW_ChainCurve (CMD_REQ_CURVE; emg nếu k = 1 ngay sau cua, force khi dò map)"]
     E -->|"HSM: CHAIN_ACCEPTED"| E1["st_curving = true, sang ST_CURVE_ENTRY, thoát"]
-    E -->|"HSM: CHAIN_REFUSED (quá nhanh/muộn hoặc tắt FEAT_SMOOTH_CURVE)"| E2["HSM tự chốt đích = tâm ô góc; Main gỡ st_curving"]
+    E -->|"HSM: CHAIN_REFUSED (lệnh trễ, quá nhanh khi không force, hoặc tắt FEAT_SMOOTH_CURVE)"| E2["HSM tự chốt đích = tâm ô góc; Main gỡ st_curving"]
     C -->|"quay đầu / không có hướng"| STOPK
     D --> F["Cập nhật st_cells = want, Straight_SetSlow k, want -> Straight_Send (HW_Straight)"]
     STOPK --> F
 ```
 
-`Straight_SetSlow(k, want)` – **điểm hãm** (lý do: quyết định cua đưa ra ở điểm đọc ô góc `MAZE_SENSE_BEFORE_MM = 105,0 mm`, tạo cửa sổ **35,0 mm** = `105,0 − D 76,0 + 6,0 mm` bắt mềm đầu cung `CURVE_CHAIN_MIN_MM`, nên xe phải tới điểm đọc đó ở đúng tốc độ vào cua `Smooth_Turn_Speed()` theo hồ sơ đang chọn — không quá tốc độ giai đoạn; gọi tắt là v_vao bên dưới):
+`Straight_SetSlow(k, want)` – **điểm hãm**. Từ 12/12/2026 điểm hãm là **đầu cung** của ô góc (`HW_CurveD()` = `Curve_NormalD()` = 81,8 mm trước tâm ô góc), không còn là điểm đọc: xe tới điểm đọc (115 mm) còn nhanh hơn tốc độ vào cua, sau khi quyết định rẽ mới hãm trong ~33 mm; `Motion_ChainCurve` kiểm đúng đường hãm này. Tốc độ vào cua `Smooth_Turn_Speed()` theo hồ sơ đang chọn — không quá tốc độ giai đoạn; gọi tắt là v_vao bên dưới:
 1. Tìm ô j đầu tiên trong k+1..want "có thể phải rẽ ở đó":
    - j = want (ô cuối kế hoạch) và kế hoạch ở ô đó là rẽ trái/phải (`Plan_CornerTurnDir`), hoặc
    - đang khám phá và ô j **chưa biết tường trước** (`Cell_Undecided`). Tường bên chưa biết không tính: với tìm đường lạc quan, thấy thêm vách bên không thể làm đi thẳng kém đi; chỉ tường trước mới buộc rẽ / quay đầu.
 2. Không có ô nào: coi j = want (ô dừng).
 3. j − k < `MAZE_FAST_MIN_CELLS` (2) và xe không nhanh hơn v_vao + 5 mm/s → đặt điểm hãm `slow_mm = 0, slow_v = v_vao`:
    giữ đều v_vao từ bây giờ (không tăng tốc rồi hãm lại trong 1 ô).
-4. Ngược lại, nếu tìm được ô j → điểm hãm tại điểm đọc ô j (`j × 180 − 105,0 mm`) với v_vao; nếu không → bỏ điểm hãm (chỉ hãm
+4. Ngược lại, nếu tìm được ô j → điểm hãm tại đầu cung ô j (`j × 180 − 81,8 mm`) với v_vao; nếu không → bỏ điểm hãm (chỉ hãm
    dừng ở đích đoạn theo quãng còn lại).
 
-Hệ quả (cập nhật 01–04/12/2026): khi dò vùng chưa biết, xe chạy đều ở tốc độ vào cua của `MPROF_SEARCH`; chỉ nhanh hơn (tới `MAZE_SEARCH_SPEED_MMS` **800** / `MAZE_RUN_SPEED_MMS` **2000** / `MAZE_RETURN_SPEED_MMS` **800 mm/s**) trên các đoạn thẳng đã biết dài ≥ 2 ô. Từ điểm đọc `105,0 mm`, khả năng hãm dừng ở hồ sơ `MPROF_SEARCH` (hãm `3000 mm/s²`) đạt tới `√(2 × 3000 × 105) ≈ 794 mm/s` (tăng từ 741 mm/s ở 91,5 mm). Khi chạy nhanh **2000 mm/s** (`MPROF_RUN`, hãm `3500 mm/s²`, đã xác nhận nằm trong vùng bám phanh thực tế `4430–4560 mm/s²` của lốp ngày 05/12/2026), các ô rẽ đã biết có điểm hãm từ ~3 ô trước.
+Hệ quả (cập nhật 01–04/12/2026): khi dò vùng chưa biết, xe chạy đều ở tốc độ vào cua của `MPROF_SEARCH`; chỉ nhanh hơn (tới `MAZE_SEARCH_SPEED_MMS` **800** / `MAZE_RUN_SPEED_MMS` **2000** / `MAZE_RETURN_SPEED_MMS` **800 mm/s**) trên các đoạn thẳng đã biết dài ≥ 2 ô. Ô phải dừng (ngõ cụt) còn `115 − 10 = 105 mm` từ điểm đọc để hãm (ở ~584 mm/s cần ~64 mm với `MPROF_SEARCH` hãm `3400 mm/s²`). Khi chạy nhanh **2000 mm/s** (`MPROF_RUN`, hãm `4500 mm/s²`, trong vùng bám phanh thực tế `4430–4560 mm/s²` đo ngày 05/12/2026), các ô rẽ đã biết có điểm hãm từ ~3 ô trước. Dò map (`MAZE_EXPLORE_FORCE_CURVE` = 1) không từ chối nối cua vì quá nhanh: hãm hết mức, không kịp thì vào cung nhanh hơn bảng (đếm `curve_force_fast_n`).
 
 ### 5.4 Cua cong nối tiếp và hồ sơ tốc độ (`Motion_ChainCurve`, `Curve_Update`, `MPROF_*`)
 
 ```mermaid
 flowchart LR
-    A["Đi thẳng, tới điểm đọc ô góc: trục cách tâm ô góc 105.0 mm"] --> B["Motion_ChainCurve: kiểm tra còn >= -6.0 mm tới đầu cung và hãm kịp về v đầu cung (MP->decel_mms2)"]
+    A["Đi thẳng, tới điểm đọc ô góc: trục cách tâm ô góc 115 mm"] --> B["Motion_ChainCurve: kiểm tra còn >= -6.0 mm tới đầu cung và hãm kịp về v đầu cung (MP->decel_mms2; dò map force_arc bỏ qua kiểm tốc độ)"]
     B --> C["ST_CURVE_ENTRY: PostEdge_Update (nếu s < arc0 - 8 mm), hãm về v đầu cung, kiểm tra mắt bên phía rẽ tại 91.5 mm (<= 80 mm)"]
     C -->|"phía rẽ có tường"| C1["EVT_CURVE_BLOCKED -> ST_STRAIGHT_BRAKE tới tâm ô góc, MRES_CURVE_BLOCKED"]
-    C --> D["ST_CURVE_ARC: khởi tạo y0 từ vách lưng (<= 60 mm), cung L 130 mm (D = 76.0 mm), độ cong pi/L sin2, v theo bảng hồ sơ"]
+    C --> D["ST_CURVE_ARC: khởi tạo y0 từ vách lưng (<= 60 mm), cung L 140 mm (D = 81.8 mm), độ cong pi/L sin2, v theo bảng hồ sơ"]
     D --> E["Hết cung: EVT_PHASE_DONE -> Motion_LoadChainExit trong TIM9 (chiếu ds_exit vào gốc đoạn mới)"]
-    E --> F["ST_STRAIGHT_CRUISE hướng mới, gốc = tâm ô góc, traveled ~ D = 76.0 mm, giữ v cuối cung"]
-    F --> G["Luồng chính: Straight_FromCorner, đọc ô sau cua ở traveled 75.0 mm (ngay sau khi ra cung)"]
+    E --> F["ST_STRAIGHT_CRUISE hướng mới, gốc = tâm ô góc, traveled ~ D = 81.8 mm, giữ v cuối cung"]
+    F --> G["Luồng chính: Straight_FromCorner, đọc ngay ô sau cua (đã qua điểm đọc) bằng số đọc chưa IIR"]
+    G -->|"phải rẽ ngay ở ô 1"| H["Cua khẩn cấp (emg_arc, CURVE_EMG_*): bắt đầu ngay điểm ra cung, chân vào 98.2 / ra 81.8 mm"]
 ```
 
-Hình học (hằng `CURVE_*`, cập nhật 03/12/2026): rút `CURVE_ARC_LEN_MM` từ 140 xuống **L = 130,0 mm**; đầu cung cách tâm ô góc **D = 76,0 mm** (trước 81,8 mm); bán kính nhỏ nhất **R_min = 41,4 mm** ở giữa cung; ở đó bánh trong **+0,082 v**, khoảng thẳng giữa hai cua liên tiếp (`k = 1`) tăng từ 16,4 lên **28,1 mm**. Ngoài ra:
-- **Khởi tạo lệch ngang đầu cung `y0`** (`Curve_Update` lúc chuyển `CV_APPROACH → CV_ARC`): nếu có vách lưng ô góc `d_out <= 60 mm`, khởi tạo `y0` (kẹp `±12 mm`) để bộ bám ngang trong cung kéo xe về đúng tâm hành lang ra.
+Hình học (hằng `CURVE_*`, cập nhật 11/12/2026): người dùng đưa `CURVE_ARC_LEN_MM` từ 130 trở lại **L = 140 mm** (quỹ đạo cua bản `testflastspeed` `993ac19`, cua dò map 130 bị lệch / ra cua sát tường); đầu cung cách tâm ô góc **D = 81,8 mm**; bán kính nhỏ nhất **R_min = 44,6 mm** ở giữa cung, bánh trong **+0,15 v**. Ngoài ra:
+- **Khởi tạo lệch ngang đầu cung `y0`** (`Curve_Update` lúc chuyển `CV_APPROACH → CV_ARC`): nếu có vách lưng ô góc `d_out <= 60 mm`, khởi tạo `y0` (kẹp `±12 mm`) để bộ bám ngang trong cung kéo xe về đúng tâm hành lang ra. Không có vách lưng thì `y0 = 0`; cờ `CURVE_Y0_FROM_LAT` (13/12/2026, **mặc định 0**) khi bật sẽ lấy `y0` từ lệch ngang ước lượng `lat_est_mm` (kẹp 10 mm) — giữ để thử A/B trên xe.
+- **Cua khẩn cấp (`CURVE_EMG_ENABLE` = 1, 12/12/2026)**: cua thường ra cung ở 98,2 mm trước tâm ô kế tiếp, đã qua điểm đọc của ô đó. Nếu phải rẽ ngay ở ô kế tiếp, `Motion_ChainCurve(..., emg = 1, ...)` chạy cung C² lệch (`L1` 96,7 / `L2` 57,2 mm, `R_min` 49,0 mm, tính 1 lần bởi `Curve_EmgGeom`) bắt đầu ngay điểm ra cung trước và ra như cua thường, nên có thể nối bậc thang trái – phải liên tục. Nhận lệnh trễ tới `CURVE_EMG_LATE_MM` (15 mm) sau đầu cung.
 - **Chiếu lệch dọc khi ra cung `ds_exit`** (`Curve_ChainExitParams`): dịch `move_start_mm` theo `Clamp(cv_dir × (cv_y − cv_yr), ±15 mm)` để chuỗi cua liên tiếp (zíc-zắc / chữ U) không tích lũy sai số ngang sang dọc, và gọi `PostEdge_Reset()` cho hành lang mới.
-- **Đồng bộ cạnh cột trong pha tiếp cận**: khi `post_edge_enable != 0` và `s < cv_s_arc0 − 8 mm`, `CV_APPROACH` chạy `PostEdge_Update()` dịch `cv_start`; khi `post_edge_enable == 0` (cua đơn test), dùng dự phòng `CURVE_EDGE_POS_MM = 175,2 mm` (cửa sổ `CURVE_EDGE_MAX_CORR_MM = 20 mm`).
+- **Đồng bộ cạnh cột trong pha tiếp cận**: khi `post_edge_enable != 0` và `s < cv_s_arc0 − 8 mm`, `CV_APPROACH` chạy `PostEdge_Update()` dịch `cv_start`; khi `post_edge_enable == 0` (cua đơn test), dùng dự phòng `CURVE_EDGE_POS_MM = 156 mm` (12/12/2026, cùng mốc `POST_EDGE_OFFSET_MM` 24; cửa sổ `CURVE_EDGE_MAX_CORR_MM = 20 mm`).
 
-**3 hồ sơ tốc độ (`MPROF_BASE / SEARCH / RUN`, 01/12/2026)**: mỗi hồ sơ dựng 1 bảng 71 điểm `cv_vprof_tab[3][71]` riêng (`Curve_Profile`, tự tính lại theo `CURVE_ARC_LEN_MM = 130 mm` trong `Motor_Init`):
+**3 hồ sơ tốc độ (`MPROF_BASE / SEARCH / RUN`)**: mỗi hồ sơ dựng 1 bảng 71 điểm `cv_vprof_tab[3][71]` riêng (`Curve_Profile`, tự tính theo `CURVE_ARC_LEN_MM = 140 mm` trong `Motor_Init`). Số liệu theo `pid.h` hiện tại (13/12/2026):
 
-| Hồ sơ | Hãm / Ramp (mm/s²) | `wheel_max` / `a_lat` / `a_wheel` / `exit_accel` | Vào cua / Giữa cung ở `L = 140` (mô phỏng 01/12; ở `L = 130` `Curve_Profile` tự tính lại theo `R_min = 41,4 mm`) |
+| Hồ sơ | Hãm / Ramp tâm / Ramp lái (mm/s²) | `wheel_max` / `a_lat` / `a_wheel` / `exit_accel` | Cua 90° thường (`L = 140`) |
 | :--- | :--- | :--- | :--- |
-| `MPROF_BASE` (test, `Curve_Test`) | 1000 / 2000 | 450 / 3000 / 1500 / 1000 | 334,6 / 242,9 mm/s |
-| `MPROF_SEARCH` (dò map & quay về) | 3000 / 3750 | 1400 / 4000 / 3000 / 3000 | 480 / 396 mm/s |
-| `MPROF_RUN` (chạy nhanh tới đích) | 3500 / 4375 | 1600 / 4500 / 3500 / 3500 | 518 / 428 mm/s |
+| `MPROF_BASE` (test, `Curve_Test`) | 1000 / 3500 / 3500 | 450 / 3000 / 1500 / 1000 | vào 335 / giữa 243 mm/s |
+| `MPROF_SEARCH` (dò map & quay về) | 3400 / 3800 / 3800 | 450 / 3000 / 1500 / 1000 (11/12/2026, như BASE) | vào 339 / giữa 243 / ra 335 mm/s, khóa `MP_SEARCH_CURVE_VMAX_MMS` 400 |
+| `MPROF_RUN` (chạy nhanh tới đích) | 4500 / 5000 / 8000 | 2200 / 4000 / 4500 / 4500 (11/12/2026) | mỗi loại cua 1 bảng riêng + khóa `MP_RUN_VMAX_*`: SS90 630, SS180 590, SD45 900, SD135 610, DD90 560, cung rộng 820 mm/s |
 
-Điều kiện nhận nối cua (`Motion_ChainCurve` trong ngắt TIM9, cập nhật 03/12/2026): `FEAT_SMOOTH_CURVE` bật; khoảng còn tới đầu cung `room` ≥ `CURVE_CHAIN_MIN_MM` (**−6,0 mm** — bắt mềm đầu cung, ở 6 mm đầu cung sin² góc mẫu < 0,04° và lệch < 0,01 mm); vận tốc đặt hiện tại ≤ √(ve² + 2 × `MP->decel_mms2` × max(room, 0)) + 20 mm/s (`CURVE_CHAIN_V_TOL_MMS`). Không đạt → trả 0 (`g_robot.chain_status = CHAIN_REFUSED`), `Robot_DecideNextState` cập nhật đích thẳng về tâm ô góc để dừng rồi quay tại chỗ.
+Điều kiện nhận nối cua (`Motion_ChainCurve(dir, corner_mm, exit_mm, wide, emg, force)` trong ngắt TIM9): `FEAT_SMOOTH_CURVE` bật; khoảng còn tới đầu cung `room` ≥ `CURVE_CHAIN_MIN_MM` (**−6,0 mm** — bắt mềm đầu cung; cua khẩn cấp nhận trễ tới `CURVE_EMG_LATE_MM` 15 mm); vận tốc đặt hiện tại ≤ √(ve² + 2 × `MP->decel_mms2` × max(room, 0)) + 20 mm/s (`CURVE_CHAIN_V_TOL_MMS`) — điều kiện tốc độ này **bỏ qua khi `force = 1`** (dò map, `MAZE_EXPLORE_FORCE_CURVE`). Không đạt → trả 0 (`g_robot.chain_status = CHAIN_REFUSED`), `Robot_DecideNextState` cập nhật đích thẳng về tâm ô góc để dừng rồi quay tại chỗ.
 
 Các kết thúc của cua nối tiếp và cách HSM / bộ giải xử lý:
 
@@ -338,39 +352,47 @@ chuyển động, nên kể cả khi xe dừng ngay sau khi ra cung, quãng đã
 
 Cùng `Curve_Update` nhưng bắt đầu và kết thúc đứng yên: `Motion_LoadCurve` (hoặc `Smooth_Turn_Begin` khi `APP_MAZE == 0`):
 tiếp cận 1 ô (không quá vận tốc đầu cung), cung theo bảng vận tốc của hồ sơ đang chọn (giới hạn thêm bởi `v_max`), pha `ST_CURVE_EXIT` (giữ
-vận tốc cuối cung tới khi lệch hướng < 2° và lệch ngang < 3 mm, rồi tăng trần tốc độ theo `MP->exit_accel_mms2` — 1000 / 3000 / 3500 mm/s²; sau 60 mm cân giữa ô
+vận tốc cuối cung tới khi lệch hướng < 2° và lệch ngang < 3 mm, rồi tăng trần tốc độ theo `MP->exit_accel_mms2` — 1000 / 1000 / 4500 mm/s²; sau 60 mm cân giữa ô
 theo tường bên), hãm 2 bậc (`Stop_Profile`) dừng ở tâm ô sau cua. Nếu `FEAT_SMOOTH_CURVE` tắt khi ở `ST_RUN_DECIDE`, HSM tự hạ cấp xuống `ST_PIVOT_TURN_90`.
 Lưu ý các bài test cũ `Smooth_Turn_Test` và `Rectangle_Test` hiện bị tắt bởi `APP_OLD_TESTS = 0` trong `app_config.h`.
 
 ### 5.6 Quay đầu ở ngõ cụt (tắt căn tường trước & chọn phía rộng từ 01/12/2026)
 
-Ở điểm đọc ô k, kế hoạch quay đầu → đích = ô k (nếu tường trước ô k đã biết, `Straight_Send` trừ `MAZE_STOP_SHORT_MM` 10 mm; xe hãm trong `91,5 mm`) → `MRES_DONE` hoặc
+Ở điểm đọc ô k, kế hoạch quay đầu → đích = ô k (nếu tường trước ô k đã biết, `Straight_Send` trừ `MAZE_STOP_SHORT_MM` 10 mm; xe hãm trong `105 mm`) → `MRES_DONE` hoặc
 `MRES_FRONT_WALL` (tường trước gần) → `ST_RUN_DECIDE` → `Turn_Toward(lui)`:
-1. **Căn tường trước (đã tắt từ 01/12/2026 — `MAZE_ALIGN_ON_FRONT_WALL` = 0 và `FEAT_FRONT_WALL_ALIGN` bỏ khỏi `FEAT_DEFAULT`)**: khi bật lại `MAZE_ALIGN_ON_FRONT_WALL != 0` và tường trước đã biết hoặc `HW_FrontIR()` > `MAZE_FRONT_NEAR_IR` (700) → `ST_ALIGN_FRONT_WALL` (bỏ qua nếu tắt `FEAT_FRONT_WALL_ALIGN`) → quay đầu `ST_PIVOT_UTURN_180`.
-2. **Chọn chiều quay đầu về phía rộng hơn (mới 01/12/2026, `MAZE_UTURN_PICK_SIDE` = 1)**: `Uturn_Deg()` so `HW_LeftMM()` và `HW_RightMM()` (`>=` quay trái `+180°`, ngược lại quay phải `-180°`). Do góc mũi xe quét bán kính 80,6 mm trong hành lang nửa rộng 84 mm (chỉ hở ~3,4 mm), quay về phía rộng hơn biến lệch ngang thành khoảng hở thêm.
+1. **Căn tường trước (đã tắt từ 01/12/2026 — `MAZE_ALIGN_ON_FRONT_WALL` = 0 và `FEAT_FRONT_WALL_ALIGN` bỏ khỏi `FEAT_DEFAULT`)**: khi bật lại `MAZE_ALIGN_ON_FRONT_WALL != 0` và tường trước đã biết hoặc `HW_FrontMM()` < `MAZE_FRONT_NEAR_MM` (51 mm) → `ST_ALIGN_FRONT_WALL` (bỏ qua nếu tắt `FEAT_FRONT_WALL_ALIGN`) → quay đầu `ST_PIVOT_UTURN_180`.
+2. **Chọn chiều quay đầu về phía rộng hơn (`MAZE_UTURN_PICK_SIDE` = 1)**: từ 12/12/2026 `Uturn_Deg()` ưu tiên lệch ngang ước lượng lúc chạy (`HW_LateralMM` → `Motion_GetLateralMM`, giữ qua lúc dừng): \|lệch\| ≥ `MAZE_UTURN_LAT_MIN_MM` (1 mm) thì lệch trái → quay phải `-180°`, lệch phải → quay trái `+180°`. Lý do: đứng ở ngõ cụt, chùm tia mắt bên trúng cả tường trước (mô phỏng đọc 33 / 34 mm, chọn sai 5/7 lần). Không có ước lượng thì so `HW_LeftMM()` và `HW_RightMM()` như cũ (`>=` quay trái). Do góc mũi xe quét bán kính 80,6 mm trong hành lang nửa rộng 84 mm (chỉ hở ~3,4 mm), quay về phía rộng hơn biến lệch ngang thành khoảng hở thêm.
 3. **Lùi chạm tường sau (`MAZE_BACK_ALIGN_ON_UTURN` = 1, từ 30/11/2026)**: sau khi `ST_PIVOT_UTURN_180` hoàn tất, nếu sau lưng là tường đã
    biết trong bản đồ (`Map_HasWall`), `Maze_OnEnterDecide` gửi `CMD_REQ_ALIGN_BACK` (`MAZE_STATE_BACK_ALIGN`) để xe lùi
-   áp lưng vào tường sau (`ST_ALIGN_BACK_PUSH` → `ST_ALIGN_BACK_ZERO` → `ST_ALIGN_BACK_FWD`) giúp sửa vuông góc cơ học,
-   zero gyro và đưa trục bánh về đúng tâm ô trước khi đi tiếp (bỏ qua nếu tắt `FEAT_BACK_WALL_ALIGN`; quá giờ 6 s không
-   phải lỗi cứng).
+   áp lưng vào tường sau (`ST_ALIGN_BACK_PUSH` → `ST_ALIGN_BACK_ZERO`) giúp sửa vuông góc cơ học và zero gyro (bỏ qua nếu
+   tắt `FEAT_BACK_WALL_ALIGN`; quá giờ 6 s không phải lỗi cứng). Từ 11/12/2026 xe **không tiến 54 mm về tâm ô** sau khi áp
+   thành công: `Decide` chạy ngay tại −54 mm (`at_back_wall`, mắt bên nhìn giữa lòng vách ô nên đọc được vách bên); đi
+   thẳng được thì đi luôn từ tường (`start_off_mm` = `BACK_FWD_MM`), không thì `ACT_BACK_TO_CENTER` tiến ra tâm ô rồi quyết
+   định lại. Lùi ép định kỳ sau N lần rẽ (`MAZE_ALIGN_EVERY_TURNS`) tắt từ 11/12/2026.
 
-### 5.7 Né tường tức thời (`Wall_Avoid`, `pid.c` – 30/11/2026, đổi sang mm 01/12/2026)
+### 5.7 Né tường tức thời (`Wall_Avoid`, `pid.c` – 30/11/2026, đổi sang mm 01/12/2026, khe 30 / 23 mm từ 12–13/12/2026)
 
-Để ngăn va tường do lệch ngang tích lũy khi chạy nhanh, `Wall_Avoid(v, head_err)` chạy mỗi 2 ms trong `Motion_Update()`
+Để ngăn va tường do lệch ngang tích lũy khi chạy nhanh, `Wall_Avoid(v, head_err, straight)` chạy mỗi 2 ms trong `Motion_Update()`
 ở pha `MOTION_STRAIGHT` (và pha tiếp cận/thoát ngoài cung của `MOTION_CURVE`) khi `wall_avoid_enable = 1` (`FEAT_WALL_AVOID`),
 `wall_guard = 1` và `v >= AVOID_MIN_MMS` (100 mm/s):
 - **Từ 01/12/2026 dùng mm trực tiếp**: với mỗi mắt hông, đọc `c = IR_L_MM()` / `IR_R_MM()` (mép thân – vách, mm); bỏ qua bên `> WALL_SIDE_PRESENT_MM` (`80 mm`). Nếu mắt bão hòa `c <= IR_SIDE_NEAR_MM` (`10 mm`), đặt `c = 0` để lệnh né thắng giới hạn `90 °/s` của PD (giữ `10 mm` chỉ cho 75 °/s).
-- Tốc độ khép vào vách: `close = v * sin(±psi)` (theo góc lệch hướng gyro). Trong `AVOID_RATE_HOLD_MS` (**20 ms** đầu khi vách mới xuất hiện, tránh bước nhảy 80 → 44 mm gây né giả) giữ `av_rate = 0`; sau đó lọc `AVOID_RATE_TAU_S` (0,02 s) và sau `AVOID_SETTLE_MS` (40 ms) lấy `max(close, min(-av_rate, 0,5 * v))`.
-- Dự đoán khe sau `AVOID_LOOK_S` (0,12 s): `cp = c - max(close, 0) * 0,12`. Nếu `cp < AVOID_GAP_MM` (15 mm), cộng thêm tốc độ
-  quay ra xa `w = AVOID_KP_DPS_PER_MM * (15 - cp)` (`15 °/s` mỗi mm thiếu khe), cộng dồn hai bên.
-- Tổng `w` được cộng **ngoài** giới hạn `HEADING_MAX_DPS` của PD giữ hướng, nhưng kẹp trong `min(AVOID_MAX_DPS (300 °/s), MP->a_lat_mms2 / v * RAD2DEG)` (theo hồ sơ tốc độ `MP`, 01/12/2026). Khi đang né (`avoid_active = 1`), khâu tạo lệnh bánh ở `Motor_Control_Step` tăng giới hạn gia tốc phần lái từ `Ramp_Limit()` lên `AVOID_DIFF_ACCEL_MMS2` (`6000 mm/s²`).
+- Tốc độ khép vào vách: `close = v * sin(±psi)` (theo góc lệch hướng gyro). Trong `AVOID_RATE_HOLD_MS` (**20 ms** đầu khi vách mới xuất hiện, tránh bước nhảy 80 → 44 mm gây né giả) giữ `av_rate = 0`; sau đó lọc `AVOID_RATE_TAU_S` (**0,015 s**) và sau `AVOID_SETTLE_MS` (40 ms) lấy `max(close, min(-av_rate, 0,5 * v))`.
+- Dự đoán khe sau `AVOID_LOOK_S` (0,12 s): `cp = c - max(close, 0) * 0,12`. Ngưỡng né:
+  - **Đi thẳng không chéo** (`straight = 1`, 12/12/2026): khe **đo được** `c` < `Avoid_StraightGap(s)` = `min(AVOID_STRAIGHT_GAP_MM 30, wall_ctr_x − WALL_CENTER_DEADBAND_MM − AVOID_STRAIGHT_CTR_MARGIN_MM 4)`, không dưới 15 mm (mốc giữa ô 44 → đúng 30 mm, luôn chừa 4 mm chỉ có cân giữa ô lái); khe dự đoán vẫn so `AVOID_GAP_MM` 15 mm. Dùng khe dự đoán cho 30 mm làm mô phỏng né gấp 3,8 lần và lệch hướng tối đa 2,8 → 5,5°, nên chỉ dùng khe đo được.
+  - **Pha vào / ra cung** (`MOTION_CURVE` ngoài đoạn cung, 13/12/2026): khe dự đoán < `AVOID_CURVE_GAP_MM` (**23 mm**); KP / MAX / DIFF_ACCEL × `AVOID_CURVE_GAIN` (1,2), `AVOID_RATE_TAU_S` / 1,2.
+  - Lệnh quay ra xa `w = AVOID_KP_DPS_PER_MM * (ngưỡng - khe)` (**19,5 °/s** mỗi mm thiếu, 12/12/2026 ×1,3), liên tục từ 0 tại ngưỡng, cộng dồn hai bên.
+- Tổng `w` được cộng **ngoài** giới hạn `HEADING_MAX_DPS` của PD giữ hướng, nhưng kẹp trong `min(AVOID_MAX_DPS (390 °/s), MP->a_lat_mms2 / v * RAD2DEG)` (theo hồ sơ tốc độ `MP`). Khi đang né (`avoid_active = 1`), phần lái của ramp đổi nhanh tới `AVOID_DIFF_ACCEL_MMS2` (**7800 mm/s²**, 9360 ở pha vào / ra cua).
+- **Trong đoạn cung hàng đợi MODE 2** dùng cơ chế riêng `CurveQ_Avoid` (`CQ_AVOID_*`, 11/12/2026): ngưỡng mỗi loại cua × mỗi 1/10 cung × mỗi mắt = số đọc nhỏ nhất khi chạy đúng quỹ đạo (`cq_avoid_nom[]`, đo trên mô phỏng) − 5 mm, kẹp 30 mm, tắt dưới 12 mm; đọc gần hơn thì lái ra 0,6 °/mm, tối đa 5°.
+- **Đi chéo**: `Diag_PillarAvoid` như cũ; đẩy trụ theo mắt trước `Diag_FrontAvoid` (`DIAG_FRONT_AVOID_ENABLE`) có code nhưng **mặc định tắt**.
 
-### 5.8 Sửa hệ hướng gyro mượt (`Wall_FrameSlew`), đồng bộ cạnh cột (`PostEdge`), cân giữa ô có vùng chết, hãm 2 bậc & sửa rung `ST_STRAIGHT_BRAKE` (cập nhật 01–03/12/2026)
+### 5.8 Sửa hệ hướng gyro mượt (`Wall_FrameSlew`), đồng bộ cạnh mất tường (`PostEdge`), cân giữa ô, khâu I giữ hướng, hãm 2 bậc & sửa rung `ST_STRAIGHT_BRAKE` (cập nhật 01–13/12/2026)
 
-- **Sửa hệ hướng gyro theo vách bên + xả mượt (`Wall_FrameUpdate` & `Wall_FrameSlew`)**: khi `wall_frame_enable = 1` (`MOTION_HSM`), xe chạy thẳng với `v >= 100 mm/s`, `front <= 1000`, `|beta| <= 10°`, và bám liên tục 1 vách `<= 70 mm` trên cửa sổ `150 mm` (`≥ 30` mẫu): `Wall_FrameUpdate` hồi quy tuyến tính; nếu `RMS <= 2,0 mm` và `|e_deg| <= 4,0°`, từ **03/12/2026** không trừ thẳng vào `yaw_angle` mà cộng `corr = -0,5 × e_deg / yaw_scale` vào `wf_pending_deg` để `Wall_FrameSlew()` xả dần tối đa `WALL_FRAME_SLEW_DEG` (**0,12° / 2 ms**) vào `yaw_angle` mỗi chu kỳ (tránh tạo bước nhảy 40 °/s cho vòng lái).
-- **Đồng bộ vị trí dọc theo cạnh mất tường cột (`PostEdge_Reset` / `PostEdge_Update`, mới 03/12/2026)**: bật mặc định trong HSM (`post_edge_enable = MOTION_HSM`), chạy ở cả `MOTION_STRAIGHT` và `CV_APPROACH` (trước `cv_s_arc0 − 8 mm`). Khi một bên thấy vách ổn định `>= POST_EDGE_MIN_WALL_MM` (**40 mm**) trong `<= POST_EDGE_PLATEAU_MAX_MM` (**58 mm**), rồi trung vị 3 mẫu ADC thô tụt `< POST_EDGE_DROP_RATIO` (**50 %**) nền `ir_base` trong vòng `POST_EDGE_DROP_SPAN_MM` (**50 mm**) ở `v >= 80 mm/s`: tính vị trí thật `s_true = k×180 + POST_EDGE_OFFSET_MM (4,5) − tan(20°)×(d_base − d_ref)`; nếu `|err| <= POST_EDGE_MAX_CORR_MM` (**20 mm**) và chưa sửa ô `k`, dịch `move_start_mm` hoặc `cv_start` (không ghi đè `dist_left_mm/dist_right_mm`).
-- **Cân giữa ô chỉ đẩy + vùng chết/trễ & kẹp bám ngang tổng (03/12/2026)**: `Wall_CenterOffset()` duy trì trạng thái `wall_center_in_cell` (`WALL_CENTER_STATE_IN_CENTER = 1` chạy thuần MPU6500 + Encoder; `WALL_CENTER_STATE_CORRECT = 0` IR kéo về). Khi chỉ có 1 vách (hoặc vách kia `> 68 mm`), **chỉ đẩy ra khi quá gần** (`wall_ctr_*_mm − d > WALL_CENTER_DEADBAND_MM` **10 mm**), không kéo vào khoảng trống cột; khi kéo về trong `±WALL_CENTER_RETURN_MM` (**3 mm**) thì trả lại `IN_CENTER`. Đã bỏ khâu tỉ lệ `WALL_SIDE_MM` cũ trong `Motion_Update` và kẹp **tổng vận tốc góc lái `w_dps`** (PD + `Wall_Avoid`) theo `MP->a_lat_mms2 / v × 180/π` khi `v >= 200 mm/s`.
-- **Hãm 2 bậc khi dừng (`Stop_Profile`, `MP_STOP_TAIL_MMS` = 200 mm/s)**: ở đích đoạn thẳng và cuối pha ra cua, xe hãm mạnh theo `MP->decel_mms2` (3000 / 3500 mm/s²) tới `200 mm/s` rồi ~20 mm cuối chuyển sang `MOVE_DECEL_MMS2` (1000 mm/s²).
+- **Sửa hệ hướng gyro theo vách bên + xả mượt (`Wall_FrameUpdate` & `Wall_FrameSlew`)**: khi `wall_frame_enable = 1` (`MOTION_HSM`), xe chạy thẳng với `v >= 100 mm/s`, mắt trước xa hơn `WALL_CENTER_FRONT_MM` (71 mm), `|beta| <= 10°`, và bám liên tục 1 vách `<= 70 mm` trên cửa sổ `150 mm` (`≥ 30` mẫu): `Wall_FrameUpdate` hồi quy tuyến tính; nếu `RMS <= 2,0 mm` và `|e_deg| <= 4,0°`, từ **03/12/2026** không trừ thẳng vào `yaw_angle` mà cộng `corr = -0,5 × e_deg / yaw_scale` vào `wf_pending_deg` để `Wall_FrameSlew()` xả dần tối đa `WALL_FRAME_SLEW_DEG` (**0,12° / 2 ms**) vào `yaw_angle` mỗi chu kỳ (tránh tạo bước nhảy 40 °/s cho vòng lái). Từ 11/12/2026 phép hồi quy cộng thêm `SIDE_EYE_LOOK_MM × sin(beta)` (cánh tay đòn của mắt): thiếu phần này, quá độ lái làm phép khớp sai 0,7–1,15° (mô phỏng chochi lượt về bị đâm).
+- **Đồng bộ vị trí dọc theo cạnh mất tường (`PostEdge_Reset` / `PostEdge_Update`)**: bật mặc định trong HSM (`post_edge_enable = MOTION_HSM`, cờ biên dịch `POST_EDGE_ENABLE` = 1), chạy ở cả `MOTION_STRAIGHT` và `CV_APPROACH` (trước `cv_s_arc0 − 8 mm`). Từ 12/12/2026 (theo 2 log `Wall_Scan`, 16 cạnh) chỉ bắt cạnh **có tường → không tường**: một bên thấy vách ổn định `>= POST_EDGE_MIN_WALL_MM` (**30 mm**) trong `<= POST_EDGE_PLATEAU_MAX_MM` (**68 mm**); rời mặt bằng (`< POST_EDGE_PLATEAU_FRAC` 75 % nền `ir_base`) rồi tụt qua `POST_EDGE_DROP_FRAC` (**50 %**) trong `POST_EDGE_DROP_SPAN_MM` (**25 mm**) ở `v >= 80 mm/s`; lệch ngang lúc đó \|`d_base` − mốc giữa ô\| ≤ `POST_EDGE_MAX_LAT_MM` (**30 mm**, 13/12/2026). Vị trí thật `s_true = k×180 + POST_EDGE_OFFSET_MM (24) − 0,364×(d_base − mốc giữa ô)` (trục sau tâm ô k 24 mm = tâm ô kế − 156 mm). Chỉ áp khi trong `POST_EDGE_OPEN_SPAN_MM` (40 mm) sau điểm tụt mắt đọc > `SIDE_WALL_DETECT_MM` (mở thật, không phải chỗ nối vách); nếu `|err| <= POST_EDGE_MAX_CORR_MM` (**20 mm**) và chưa sửa ô `k`, dịch `move_start_mm` hoặc `cv_start` (không ghi đè `dist_left_mm/dist_right_mm`) và dịch cùng các cửa sổ vách ô k (`SideWallHold_Shift`).
+- **Cân giữa ô (`Wall_CenterOffset`, viết lại 11–12/2026)**: mỗi bên chỉ dùng khi vách **chắc** (≤ `WALL_CENTER_SOLID_MM` 68 mm liên tục `WALL_CENTER_STABLE_MM` 30 mm quãng đi, `Wall_CenterSideStable`; vách vừa hiện / mép vách / khe cột không dùng). 2 vách chắc: lệch = trung bình 2 bên; 1 vách: theo bên đó **cả 2 chiều** (đẩy ra khi gần, kéo vào khi xa, phía kéo vào kẹp `WALL_CENTER_PULL_MAX_MM` 20 mm). Vùng chết **liên tục** `WALL_CENTER_DEADBAND_MM` 10 mm: \|lệch\| ≤ 10 không lái, xa hơn chỉ kéo phần vượt. Luật hội tụ theo thời gian: góc lái thêm `asin(WALL_CENTER_RATE_INV_S × lệch / v)` (RATE **15,6 1/s**), kẹp `MP->wall_ctr_max_deg` (**1,95°**; lọc `WALL_CENTER_TAU_S` 0,015 s). `wall_center_in_cell` chỉ còn là cờ báo (`IN_CENTER` khi \|lệch\| ≤ 10 mm). Kẹp **tổng vận tốc góc lái `w_dps`** (PD + `Wall_Avoid`) theo `MP->a_lat_mms2 / v × 180/π` khi `v >= 200 mm/s` giữ nguyên.
+- **Khâu I giữ hướng khi đi thẳng (`Straight_HeadI`, `HEADING_KI` 150, 12/12/2026)**: yêu cầu lệch hướng thật trên đường thẳng < 1°. Mô phỏng: lệch > 1° chủ yếu lúc tăng tốc / phanh (2 bánh bám trễ khác nhau tạo tốc độ quay kéo dài ~20–25 °/s, PD chỉ có P để lại lệch tĩnh 1–1,3°). Khâu I tích sai số hướng **gồm** góc cân giữa, kẹp 40 °/s, đứng yên khi đang né hoặc \|sai số\| > 3°, về 0 khi rời chế độ đi thẳng.
+- **Ước lượng lệch ngang `lat_est_mm` (`Motion_GetLateralMM`, 12/12/2026)**: lệch của xe so với giữa hành lang (mm, + = lệch trái) từ bộ cân giữa ô + trôi theo sai số hướng, giữ qua lúc dừng tới lệnh quay / cua / lùi kế tiếp; bộ giải dùng để chọn chiều quay đầu.
+- **Hãm 2 bậc khi dừng (`Stop_Profile`, `MP_STOP_TAIL_MMS` = 200 mm/s)**: ở đích đoạn thẳng và cuối pha ra cua, xe hãm mạnh theo `MP->decel_mms2` (3400 / 4500 mm/s²) tới `200 mm/s` rồi ~20 mm cuối chuyển sang `MOVE_DECEL_MMS2` (1000 mm/s²).
 - **Dừng sớm trước tường trước đã biết (`MAZE_STOP_SHORT_MM` = 10 mm)**: khi `Straight_Send()` gửi đoạn thẳng có `st_cells > 0` tới ô có tường trước đã biết, đích giảm 10 mm để giữ khoảng hở quay tại chỗ (~3 mm danh định thành ~13 mm; sau quay đầu, `Back_Align` kéo xe về đúng tâm ô).
 - **Sửa lỗi rung đứng yên và treo trong `ST_STRAIGHT_BRAKE`**: (1) chế độ hãm ngay (`straight_brake = 1`) tắt giữ hướng khi tốc độ tâm ≤ `STRAIGHT_BRAKE_HOLD_MMS` (**50 mm/s**); (2) chế độ hãm tới đích (`straight_in_brake = 1`) chốt `straight_hit = 1` ngay khi `|remaining| < 2 mm`, chỉ sửa lại nếu trôi ≥ `MOVE_RETRY_MM` (**10 mm**); (3) thêm giới hạn `HSM_BRAKE_TIMEOUT_TICKS` (**2500 ms**) cho cả trạng thái `ST_STRAIGHT_BRAKE`.
 
@@ -384,8 +406,8 @@ quá giờ chuyển `ST_RUN_DECIDE` với `MRES_FAILED`).
 `Hold_Update` chạy mỗi 2 ms với thứ tự ưu tiên:
 
 1. Giới hạn thời gian nội bộ: có tường (hoặc `ws_force`) mà chưa xong quá `WALL_ALIGN_MAX_MS` (2500 ms) → hỏng (`WS_FAIL`).
-2. Quá gần (`front` > `WALL_STOP_IR` **3500**, ~2,6 cm mũi–tường) → lùi `WALL_CREEP_MMS` (30 mm/s) tới dưới **3000**.
-3. Đang tiến tới tường → tiến 30 mm/s, dừng khi `front + rate × 0,04 ≥ 3000` (~3,1 cm); quá `WALL_APPROACH_MAX_MM` (200 mm) → hỏng.
+2. Quá gần (mắt trước gần hơn `front_mm = min(dFL, dFR)` < `WALL_STOP_MM` **22 mm**) → lùi `WALL_CREEP_MMS` (30 mm/s) tới xa hơn `WALL_TARGET_MM` **25,5 mm**. (Từ 12/12/2026 các mốc tính bằng mm mũi – tường; trước là IR 3500 / 3000.)
+3. Đang tiến tới tường → tiến 30 mm/s, dừng khi `front_mm − tốc_độ_tiến_lại_gần × 0,04 ≤ 25,5 mm`; quá `WALL_APPROACH_MAX_MM` (200 mm) → hỏng.
 4. Đang quay chỉnh (`WS_TURN`) → quay ≥ 40 °/s, chốt dừng khi gần đích hoặc đã vượt; đứng yên 100 ms → đo lại.
 5. Giữ hướng: lệch > 2° thì quay về (40–180 °/s), < 0,7° thì phanh.
 6. Đứng yên: máy trạng thái `ws`.
@@ -393,7 +415,7 @@ quá giờ chuyển `ST_RUN_DECIDE` với `MRES_FAILED`).
 ```mermaid
 stateDiagram-v2
     [*] --> WS_IDLE
-    WS_IDLE --> WS_MEAS : đứng yên 100 ms, cả 2 mắt >= 800, khoảng cách đúng
+    WS_IDLE --> WS_MEAS : đứng yên 100 ms, cả 2 mắt <= 85 mm, khoảng cách đúng
     WS_IDLE --> WS_FAIL : không thấy tường và ws_force
     WS_MEAS --> WS_TURN : quay thử 4 độ để đo g, hoặc quay chỉnh -r/g
     WS_TURN --> WS_MEAS : đứng yên, đo lại
@@ -418,7 +440,7 @@ giữ), `heading_target` = `ws_href` — tức hệ hướng tuyệt đối đư
 ## 6b. Căn vuông góc tường sau (`MOTION_BACK`, `Back_Update`, từ 30/11/2026)
 
 Khi quay đầu ở ngõ cụt xong và có tường sau (`MAZE_BACK_ALIGN_ON_UTURN = 1`), HSM vào chuỗi `ST_ALIGN_BACK_PUSH` →
-`ST_ALIGN_BACK_ZERO` → `ST_ALIGN_BACK_FWD` (có phiên bản test là `Back_Align_Test`, mục 9 `pid.c`):
+`ST_ALIGN_BACK_ZERO` → `ST_RUN_DECIDE` (từ 11/12/2026; `ST_ALIGN_BACK_FWD` chỉ còn ở nhánh không có tường / không áp phẳng; bản test là `Back_Align_Test` trong `hw_tests_motion.inc`):
 
 ```mermaid
 stateDiagram-v2
@@ -442,8 +464,8 @@ Chi tiết các sửa lỗi thực tế trong `Back_Update` ngày 30/11/2026:
   thêm 3,4–9,8° sau khi cả 2 góc đuôi đã chạm tường.
 - **Chốt hướng & zero gyro**: khi `BA_SETTLE` xong (`80 ms`), `Motion_AlignBackSnap()` đặt lại `yaw_angle` và `heading_target`
   theo `ba_href` nếu góc xoay lúc ép và độ lệch gyro đều ≤ `BACK_MAX_ROT_DEG` = 15° **và** từ 01/12/2026 `|gyro_err_deg| >= BACK_SNAP_MIN_DEG` (**1,5°**, lệch nhỏ tin gyro để tránh cú ép hơi trượt làm lệch ngược); nếu `BACK_REZERO_GYRO = 1`, HSM sang
-  `ST_ALIGN_BACK_ZERO` đo lại zero gyro khi đang tì vào tường rồi sang `ST_ALIGN_BACK_FWD` chạy tới `BACK_FWD_MM` (54 mm, ở
-  `BACK_FWD_MMS` 200 mm/s) về tâm ô. Nếu `MRES_NO_WALL`, xe tiến đúng `Motion_BackReturnDist()` về vị trí cũ. Lưu ý:
+  `ST_ALIGN_BACK_ZERO` đo lại zero gyro khi đang tì vào tường rồi về thẳng `ST_RUN_DECIDE` (11/12/2026): bộ giải quyết định
+  ngay ở −54 mm và đi thẳng luôn từ tường, hoặc tiến `BACK_FWD_MM` (54 mm, `BACK_FWD_MMS` 200 mm/s) ra tâm ô nếu bước kế là quay. Nhánh không áp phẳng được (`MRES_WALL_FAIL`) vẫn qua `ST_ALIGN_BACK_FWD` về tâm ô. Nếu `MRES_NO_WALL`, xe tiến đúng `Motion_BackReturnDist()` về vị trí cũ. Lưu ý:
   `BACK_AXLE_TO_TAIL_MM = 30 mm` hiện mới ước lượng, chưa đo lại trực tiếp trên xe.
 
 ## 7. An toàn: các nguồn khóa động cơ
@@ -519,6 +541,7 @@ flowchart TD
 | Chọn xong mà chưa chạy được (xe bị khóa an toàn, tay còn che mắt trái, gyro chưa tin) | `GRP_STBY_PREPARE` (`ST_PREP_WAIT_SAFE`) | Chờ; quá `HSM_PREP_TIMEOUT_TICKS` (20 s) → `To_Error(ERR_PREP_TIMEOUT)` | `"CHO CHAY: …"` mỗi 3 s, rồi `"LOI: cho xuat phat qua 20s"`, 3 tiếng lỗi |
 | MODE 2 không có đường lúc bắt đầu | `ST_RUN_DECIDE` (`MM_Mode_Start(MODE_2) == 0`) | `Robot_RequestError(ERR_NO_PATH)` → `ST_ERR_LOG_SAVE` | `"MODE 2: map khong co duong toi dich"`, `"LOI: khong con duong"`, gửi bản đồ, 3 tiếng lỗi |
 | Không còn đường tới đích | `Decide` (`Plan_BestDir` = `DIR_NONE`) | `Robot_RequestError(ERR_NO_PATH)` → `ST_ERR_LOG_SAVE` | `"LOI: khong con duong"`, lưu Flash ERROR, gửi bản đồ, 3 tiếng lỗi |
+| MODE 2 gặp tường trước không có trong bản đồ (13/12/2026) | `Maze_OnEnterDecide` (`MRES_FRONT_WALL` khi chạy hàng đợi hoặc ngoài tường thật của ô đích) | `Robot_RequestError(ERR_MODE2_WALL)` (mã 7; trước là `ERR_MOTION_ABORT`) → `ST_ERR_LOG_SAVE` | `"LOI MODE 2: gap tuong truoc bat ngo (rq i/n STRAIGHT o (x,y) s=../..mm dF=..mm)"`, `"LOI: MODE 2 gap tuong chan duong bat ngo"`, 3 tiếng lỗi |
 | Quay tại chỗ vượt góc đích quá 30°, hoặc cua lệch hướng mẫu quá 30° | `Motion_Update` (`MRES_ABORT` → `FAULT_MOTION_ABORT`, không xét khi đi thẳng từ 25/10/2026) | Vận tốc đặt 0; HSM → `To_Error(ERR_MOTION_ABORT)` | `"LOI: lech huong"`, lưu Flash ERROR, gửi bản đồ, 3 tiếng lỗi |
 | Đi thẳng lệch hướng nhiều | Không còn hủy theo lệch hướng; có `Wall_Avoid` hỗ trợ né sớm | Chỉ dừng nếu quá giờ đoạn thẳng hoặc `Collision_Update` (khi bật `FEAT_COLLISION_DETECT`) | Như trên (nếu quá giờ) |
 | Đoạn thẳng hoặc phanh quá giờ | `HSM`: `ST_STRAIGHT_CRUISE` quá `leaf_timeout_ticks` (`3000 + 2000*dist/min(v, 600)`), hoặc `ST_STRAIGHT_BRAKE` quá `HSM_BRAKE_TIMEOUT_TICKS` (**2500 ms**, 01/12/2026) | `FAULT_MOTION_TIMEOUT` → `To_Error(ERR_MOTION_TIMEOUT)` | `"LOI: chuyen dong qua gio"`, `Trace_Dump()` (`#TRACE_*`), lưu Flash ERROR, gửi bản đồ, 3 tiếng lỗi |

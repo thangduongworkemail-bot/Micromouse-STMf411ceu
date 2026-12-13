@@ -22,8 +22,8 @@ cập nhật tiếp ngày 30/11/2026. Số liệu ở mục 8 là của mô hìn
 | `PWM_MAX` | **3000** = `PWM_PERIOD` (full áp pin 8,3 V từ 04/12/2026; trước đó 2168 = 3000 × 6 / 8,3) | Bỏ giới hạn 6 V (`MOTOR_RATED_V = MOTOR_SUPPLY_V`) để khai thác tối đa công suất động cơ; bài đo Lần 5–10 và `Max_Accel_Brake_Test` chạy ở mức này |
 | `PWM_PERIOD` | `PWM_ARR` + 1 = 3000 | Giữ tách riêng khỏi `PWM_MAX` để kiểu chạy / phanh luôn đúng |
 | Đo vận tốc (`Motor_Speed_Control` / `Motor_Sensors_Update`) | Quãng đường `SPEED_WIN_TICKS` = 10 chu kỳ (20 ms) / thời gian, rồi lọc `SPEED_LPF_ALPHA` 0,3 | Với 140 đếm / vòng, 1 đếm trong 2 ms ≈ **328 mm/s** và trên cửa sổ 20 ms là **~33 mm/s** (giảm 1/2 nhiễu lượng tử so với `70` đếm = 66 mm/s ở cửa sổ 20 ms) |
-| `PID_TypeDef.Ks_rev` & `Ff_Duty` (cập nhật 11/12/2026) | `Ks_rev` dùng khi `setpoint < 0` (`0` = dùng `Ks`; `pid_speed_left.Ks_rev` đã hạ `425,0 → 0,0` sau Lần 11 kê bánh, chờ kiểm lại trên sàn) | Bù ma sát chiều lùi bánh trái khi cần; `motor_char.c` hỗ trợ `Ff_Duty` chiều lùi, thêm `Char_ApplySweepFF()` nạp `Ks/Kf` không tải từ bài 2 trước khi chạy bài 4, và xuất `#CH_PARAM,KSR_L/R` |
-| `app_config.h`, `test_override_isr` & `main.c` (cập nhật 11/12/2026) | Cấu hình hiện hành: **`APP_MAZE = 0`**, **`APP_TESTS = 1`** (`APP_TEST_MOTOR_CHAR = 1`, `main.c` đang gọi `Motor_Char_Sequence(CHAR_RUN_STAND)` + `Motor_Char_Poll()`). `Motor_Char_Sequence` tự bật `test_override_isr = 1` (kiểm qua `TEST_OVR_ACTIVE()`) và gọi `MPU6500_Setup()` nếu `imu_ready == 0` | Muốn chạy bài đo `motor_char` chỉ cần đảm bảo `APP_TEST_MOTOR_CHAR = 1` và gọi `Motor_Char_Sequence(...)` + `Motor_Char_Poll()` trong [main.c](../Core/Src/main.c) (xem thêm [hw-tests-guide.md](hw-tests-guide.md)) |
+| `PID_TypeDef.Ks_rev` & `Ff_Duty` (cập nhật 11/12/2026) | `Ks_rev` dùng khi `setpoint < 0` (`0` = dùng `Ks`; `pid_speed_left.Ks_rev` đã hạ `425,0 → 0,0` sau Lần 11 kê bánh; Lần 12 trên sàn xác nhận giữ 0) | Bù ma sát chiều lùi bánh trái khi cần; `motor_char.c` hỗ trợ `Ff_Duty` chiều lùi, thêm `Char_ApplySweepFF()` nạp `Ks/Kf` không tải từ bài 2 trước khi chạy bài 4, và xuất `#CH_PARAM,KSR_L/R` |
+| `app_config.h`, `test_override_isr` & `main.c` (cập nhật 13/12/2026) | Cấu hình hiện hành: **`APP_MAZE = 1`**, **`APP_TESTS = 0`** (bản thi đấu, `main.c` chạy `Robot_MainExecute()`; bài đo động cơ không được biên dịch). Để đo: build bản test `APP_MAZE = 0` (mặc định `APP_TESTS = 1`, `APP_TEST_MOTOR_CHAR = 1`) và gọi `Motor_Char_Sequence(CHAR_RUN_STAND)` + `Motor_Char_Poll()`. `Motor_Char_Sequence` tự bật `test_override_isr = 1` (kiểm qua `TEST_OVR_ACTIVE()`) và gọi `MPU6500_Setup()` nếu `imu_ready == 0` | Muốn chạy bài đo `motor_char` chỉ cần đảm bảo `APP_TEST_MOTOR_CHAR = 1` và gọi `Motor_Char_Sequence(...)` + `Motor_Char_Poll()` trong [main.c](../Core/Src/main.c) (xem thêm [hw-tests-guide.md](hw-tests-guide.md)) |
 | `main.c`: `CDC_WriteWait()` | In khối lớn qua USB không mất dòng | `CDC_Print` bỏ dòng khi máy tính đọc chậm 20 ms, và `CDC_Transmit_FS` gửi trễ từ bộ đệm của người gọi: hàm mới chờ gói trước xong rồi mới chép vào bộ đệm riêng |
 | `usbd_cdc_if.c` (khối USER CODE) | `cdc_rx_count` | Đếm byte máy tính gửi xuống: gửi 1 ký tự = xin in lại |
 | `pid.c` & `hw_tests.c` | `Motor_EncoderCounts()`, `HwTest_BufAcquire(HWT_OWNER_MOTOR_CHAR, ...)` | Log dùng đúng số đếm `Motor_Speed_Tick` vừa đọc; từ `63c237b` (11/12/2026) dùng vùng đệm RAM chung `hwt_buf` trong `hw_tests.c` (thay `Spin_BorrowBuffer` cũ), vẫn giữ đủ 4650 mẫu cho cả 5 bài |
@@ -141,7 +141,7 @@ Chương trình (log 2 ms):
 - **Bài 4 (cập nhật cho sàn 1 m ngày 04/12/2026):** bước 1, 2 là `CHAR_STEP_FLOOR_MMS1` / `_MMS2` = **350 / 750 mm/s** (trước 400 / 900 mm/s).
   - **Duty riêng mỗi bánh:** duty = feedforward `Ks + Kf·v` (nếu đã chạy bài 2 trước đó, `Char_ApplySweepFF()` nạp sẵn `Ks/Kf` không tải vào `pid.c` trước khi chạy bài 4). Vẫn là bước hở vòng, không có phản hồi, nên tau đo được là của động cơ + xe.
   - **Thời gian và quãng:** mỗi bước tối đa `CHAR_STEP_HOLD_MS` = **900 ms**, dừng sớm khi đi được `CHAR_STEP_DIST_MM` (**350 mm**, trước 500 mm); phanh 0,4 / 0,5 s.
-- **An toàn (bài 4):** đi tổng quá `CHAR_FLOOR_MAX_MM` (**850 mm**, trước 1200 mm), hoặc mắt trước vượt `CHAR_WALL_STOP_IR`, thì phanh và hủy.
+- **An toàn (bài 4):** đi tổng quá `CHAR_FLOOR_MAX_MM` (**850 mm**, trước 1200 mm), hoặc mắt trước gần hơn `CHAR_WALL_STOP_MM` (**70 mm** mũi xe – tường theo `IR_F_MM`, 12/12/2026; trước là ngưỡng IR), thì phanh và hủy.
 
 In ra cho mỗi bước, mỗi bánh:
 - thời điểm có đếm đầu tiên;
@@ -203,7 +203,7 @@ Cấu trúc bản in:
 - **Đầu bản in:** `#CH_ALL,<số bài>,<mẫu đã dùng>,<sức chứa>,<tests>` (`tests` ví dụ `0x07` cho `CHAR_RUN_STAND`).
 - **Mỗi bài một khối:**
   - `#CH_BEGIN,<bài>,<tên>`;
-  - các dòng `#CH_PARAM,<tên>,<giá trị>`: hằng số firmware và hệ số PID **lúc đo bài đó** (từ 01/12/2026 gồm thêm **`KSR_L` và `KSR_R`** cho `Ks_rev`, cả `St_DumpAll` trong `pid.c` cũng xuất 2 dòng này); `GAINS_SUGGESTED` 0 / 1 / 2 = hệ số `pid.c` / đề xuất với tau bài 4 / tau bài 3;
+  - các dòng `#CH_PARAM,<tên>,<giá trị>`: hằng số firmware và hệ số PID **lúc đo bài đó** (từ 01/12/2026 gồm thêm **`KSR_L` và `KSR_R`** cho `Ks_rev`, cả `St_DumpAll` trong `hw_tests_motion.inc` cũng xuất 2 dòng này; từ 12/12/2026 thêm `USE_VEL_OBSERVER` (cả `motor_char.c`), `USE_SLIP_GUARD` và `DIAG_FRONT_AVOID` để so A/B); `GAINS_SUGGESTED` 0 / 1 / 2 = hệ số `pid.c` / đề xuất với tau bài 4 / tau bài 3;
   - các dòng `#CH_SEG,<đoạn>,<loại>,<cờ>,<a>,<b>,<chu kỳ>`;
   - tóm tắt;
   - `CH_COLS`, rồi các mẫu `CH,...`;
@@ -251,17 +251,17 @@ Ngày 30/11/2026, hệ số PID trong `pid.c` đã chuyển sang **bộ chạy s
 | Thông số | Lấy từ | Ghi chú |
 | :--- | :--- | :--- |
 | `ENCODER_CPR` | Bài 1 | |
-| `WHEEL_DIAMETER_L` / `_R` | `Straight_Test` + thước | Đường kính hiệu dụng của bánh mới chưa đo; đang giữ số của bánh cũ |
+| `WHEEL_DIAMETER_L` / `_R` | `Wall_Scan_4Cells_Test` (khoảng cách 2 cạnh tường đã biết) hoặc `Straight_Test` + thước | Đã đo 12/12/2026: **28,30 mm** cả 2 bánh (quãng encoder 381,6 mm ứng với 360 mm thật); trước giữ số bánh cũ 29,24 / 29,03 |
 | Ks, Kf, Ka, Kp, Ki (`pid.c`) | Đề xuất in sau bài 5 (Ks, Kf có tải), kiểm lại bằng một lượt nữa | |
 | `MAX_SPEED_MMS`, `CURVE_WHEEL_MAX_MMS` | Vận tốc ở `PWM_MAX` trên sàn (bài 4 bước 100 % nếu đủ dài, hoặc bài 5 với mức cao) | Chừa phần PWM cho PID và sửa hướng (`STRAIGHT_PWM_HEADROOM`) |
 | `MAX_ACCEL_MMS2`, `CURVE_A_WHEEL_MAX_MMS2` | Gia tốc lớn nhất trên sàn (bài 4) | Chừa dư; gia tốc kế ≪ encoder là bánh trượt |
 | `MOVE_DECEL_MMS2` | Gia tốc hãm trên sàn (bài 4) | Hãm bằng PID nên dùng nhỏ hơn hãm hẳn (phanh 2 chân cao) |
 | `CURVE_A_LAT_MAX_MMS2` | Không đo được bằng các bài này | Cần bài cua tăng dần vận tốc tới khi trượt |
-| Tốc độ mê cung (`MAZE_*_SPEED_MMS`) | Sau khi có các số trên | Kiểm lại quãng hãm trước tường (`WALL_SLOW_IR`) |
+| Tốc độ mê cung (`MAZE_*_SPEED_MMS`) | Sau khi có các số trên | Kiểm lại quãng hãm trước tường (`WALL_SLOW_MM` 140 mm) |
 
 ## 7. Độ chính xác và giới hạn
 
-- **Encoder `TI12` 140 đếm / vòng (từ 01/12/2026; trước là `TI1` 70 đếm / vòng):** 1 đếm = **0,656 / 0,651 mm**. Vận tốc trên cửa sổ 20 ms có độ phân giải **~33 mm/s**, 40 ms: **~16 mm/s** (tốt gấp đôi so với 70 đếm/vòng).
+- **Encoder `TI12` 140 đếm / vòng (từ 01/12/2026; trước là `TI1` 70 đếm / vòng):** 1 đếm = **0,635 mm** (đường kính bánh 28,30 mm hiệu chuẩn 12/12/2026 theo `Wall_Scan_4Cells_Test`; trước 0,656 / 0,651 mm). Vận tốc trên cửa sổ 20 ms có độ phân giải **~32 mm/s**, 40 ms: **~16 mm/s** (tốt gấp đôi so với 70 đếm/vòng).
   Gia tốc từ hiệu 2 vận tốc cửa sổ 20 ms giảm một nửa nhiễu lượng tử (~1640 mm/s²; cửa sổ 40 ms: ~410 mm/s²). Jerk từ encoder phần lớn vẫn là nhiễu: chỉ đáng tin khi vượt hẳn dải nhiễu in trên đồ thị.
 - **Bộ lọc ngõ vào (`TI12`, 01/12/2026):** `MX_TIM2_Init` đặt `IC1Filter = 5, IC2Filter = 5`; `MX_TIM3_Init` đặt `IC1Filter = 5, IC2Filter = 0`. Lần chạy `09:59` (`char_20261201_095921.txt`) xác nhận số đếm tăng gấp đôi và tốc độ cực đại trùng khớp với lần đo `TI1`.
 - **Encoder không thấy trượt bánh.** Gia tốc kế thấy gia tốc thân xe nhưng có rung động cơ, có lệch offset và trục chip

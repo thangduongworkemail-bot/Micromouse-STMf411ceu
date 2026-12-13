@@ -122,12 +122,12 @@ Ghi chú về các mũi tên hai chiều giữa module:
 ### 3.1 `main.c` / `main.h` / `app_config.h`
 - Code CubeMX: `SystemClock_Config`, `MX_*_Init` cho GPIO, DMA, ADC1, I2C1, TIM1–TIM5, TIM9, USART1, USB.
 - `app_config.h` (cập nhật 11/12/2026, mọi công tắc bọc `#ifndef` để ghi đè bằng `-D`):
-  - `APP_MAZE` (mặc định `0`), `APP_TESTS` (mặc định `!APP_MAZE`: `0` khi thi đấu → 0 B RAM cho test).
+  - `APP_MAZE` (trong file hiện đặt `1` — bản thi đấu, 13/12/2026), `APP_TESTS` (mặc định `!APP_MAZE`: `0` khi thi đấu → 0 B RAM cho test).
   - 3 nhóm con mặc định `= APP_TESTS`: `APP_TEST_MOTOR_CHAR` (`motor_char.c`), `APP_TEST_GYRO_CAL` (`Gyro_Spin_Calibrate` + `MPU6500_Test`), `APP_TEST_MOTION` (`hw_tests_motion.inc`).
   - `APP_OLD_TESTS` (`0`, cần `APP_TEST_MOTION = 1`) và `APP_MAZE_LOG` (`0`: `trace_buf` 2 KB + `cl_log` 1,2 KB). Có `#error` chặn tổ hợp mâu thuẫn.
 - Khối `USER CODE` của `main.c` (`#include "hw_tests.h"`):
   - Hàm in & giao tiếp: `CDC_Print`, `CDC_WaitHost`, `CDC_WriteWait`, `cdc_rx_count`, `UART_Print`, `UART_WaitStart`, `UART_TryRead`.
-  - Khi `APP_MAZE && !APP_TESTS`: `while(1)` chỉ chạy `Robot_MainExecute()`. Khi `APP_MAZE == 0`: gọi `MPU6500_Setup()` trước `while(1)` rồi chạy bài test người dùng chọn (hiện đang bật `Motor_Char_Sequence(CHAR_RUN_STAND)` + `Motor_Char_Poll()`).
+  - Khi `APP_MAZE && !APP_TESTS`: `while(1)` chỉ chạy `Robot_MainExecute()`. Khi `APP_MAZE == 0`: gọi `MPU6500_Setup()` trước `while(1)` rồi chạy bài test người dùng chọn. Hiện tại (13/12/2026) `main.c` chạy `Robot_MainExecute()` (còn dòng `IR_Settle_Test` để sẵn ở dạng chú thích).
   - Ngắt TIM9: nhánh mượn ngắt `TEST_OVR_ACTIVE()` bọc `#if APP_TESTS`, `Motor_Char_Tick()` bọc `#if APP_TEST_MOTOR_CHAR`.
 - `main.h`: `CONTROL_DT` = 0,002 s và prototype các hàm in/đọc.
 
@@ -138,12 +138,13 @@ Ghi chú về các mũi tên hai chiều giữa module:
 - **Log mê cung tùy chọn (`APP_MAZE_LOG` + `FEAT_MAZE_LOG`, 11/12/2026):** `Trace_Log()` / `Trace_Dump()` (`trace_buf[128]`, 2 KB) chỉ biên dịch khi `APP_MAZE_LOG = 1` và chỉ chạy khi bật `FEAT_MAZE_LOG`. Ở `ST_IDLE_READY`, gửi `'L'` qua UART để bật/tắt `FEAT_MAZE_LOG` (`MAZE_LOG=ON/OFF`); gửi ký tự khác (`'M'`) vẫn gửi bản đồ. Tự động gọi `Maze_SendMap()` ở `ST_RUN_FINISH` và `ST_ERR_LOG_SAVE` chỉ chạy khi bật `FEAT_MAZE_LOG`.
 - `Robot_MainExecute` (luồng chính): xử lý boot/IMU calib, UI chọn mode, hook `Maze_*`, tạm dừng/hồi phục và lưu Flash (bỏ qua `MM_Save_Map()` khi `run_mode == MODE_2` ở `ST_PAUSE_SAVE` / `ST_ERR_LOG_SAVE`).
 
-### 3.2 `pid.c` / `pid.h` – động cơ và chuyển động (cập nhật 11/12/2026)
-- Sau refactor `63c237b`, `pid.c` rút gọn còn **~3306 dòng** thuần driver (toàn bộ bài test tách sang `hw_tests_motion.inc` được `#include` cuối file khi `APP_TEST_MOTION` hoặc `APP_TEST_GYRO_CAL` bật); bỏ `Spin_BorrowBuffer()`, móc ghi log trong ngắt trở thành macro rỗng khi tắt test (`HWT_ST_REC`, `HWT_WALLSCAN_LOG`, `HWT_MAXPERF_STEP`, `HWT_SPIN_REC`).
+### 3.2 `pid.c` / `pid.h` – động cơ và chuyển động (cập nhật 13/12/2026)
+- Sau refactor `63c237b`, `pid.c` rút gọn còn ~3306 dòng (13/12/2026: **~4020 dòng** sau các cơ chế mới bên dưới) thuần driver (toàn bộ bài test tách sang `hw_tests_motion.inc` được `#include` cuối file khi `APP_TEST_MOTION` hoặc `APP_TEST_GYRO_CAL` bật); bỏ `Spin_BorrowBuffer()`, móc ghi log trong ngắt trở thành macro rỗng khi tắt test (`HWT_ST_REC`, `HWT_WALLSCAN_LOG`, `HWT_MAXPERF_STEP`, `HWT_SPIN_REC`).
 - Xuất PWM cầu H chạy/phanh full 8,3 V (`PWM_MAX = 3000`), đọc encoder `TI12` (`ENCODER_CPR = 140`, cửa sổ 10 ms khi `MPROF_RUN` và `v > 600 mm/s`).
 - PID vận tốc từng bánh có feedforward (`Ks_rev`, `ff_extra`, `ROT_*`):
-  - Bộ gain sàn mặc định (`MPROF_BASE` / `MPROF_SEARCH`, Lần 8/10 + chỉnh Lần 11): trái `Ks = 350,0`, **`Ks_rev = 0,0`** (hạ từ `425,0` ngày 11/12 sau Lần 11 kê bánh hết kẹt chiều lùi — chờ kiểm trên sàn `CHAR_RUN_FLOOR`), `Kf = 0,509`, `Ka = 0,292`, `Kp = 5,09`, `Ki = 6,21`; phải `Ks = 270,0`, `Kf = 0,505`, `Ka = 0,223`, `Kp = 5,05`, `Ki = 8,02`.
-  - Bộ gain riêng cho MODE 2 (`MPROF_RUN`): `Kf = 0,548 / 0,545`, `Ka = 0,260 / 0,200`, `Kp = 5,80 / 5,80`, `Ki = 5,00 / 6,50`, PD giữ hướng `28,0 / 0,80`, bù trễ pha cung `MP_RUN_CURVE_LEAD_S = 5 ms`, cân giữa ô tối đa `2,5°`.
+  - Bộ gain sàn mặc định (`MPROF_BASE` / `MPROF_SEARCH`, Lần 8/10 + chỉnh Lần 11): trái `Ks = 350,0`, **`Ks_rev = 0,0`** (hạ từ `425,0` ngày 11/12 sau Lần 11 kê bánh hết kẹt chiều lùi; Lần 12 trên sàn xác nhận giữ 0), `Kf = 0,509`, `Ka = 0,292`, `Kp = 5,09`, `Ki = 6,21`; phải `Ks = 270,0`, `Kf = 0,505`, `Ka = 0,223`, `Kp = 5,05`, `Ki = 8,02`.
+  - Bộ gain riêng cho MODE 2 (`MPROF_RUN`): `Kf = 0,548 / 0,545`, `Ka = 0,260 / 0,200`, `Kp = 5,80 / 5,80`, `Ki = 5,00 / 6,50`, PD giữ hướng `28,0 / 0,80`, bù trễ pha cung `MP_RUN_CURVE_LEAD_S = 5 ms`, cân giữa ô tối đa `1,95°`; ramp tâm xe 5000 / phần lái 8000 mm/s², hãm 4500 mm/s², mỗi loại cua 1 bảng vận tốc + khóa `MP_RUN_VMAX_*` (11/12/2026).
+- Cơ chế mới 11–13/12/2026 (đều **chưa chạy trên xe thật**, trừ `ROT_FRICTION_PWM` 300 + cung L 140 đã chạy tốt): đường kính bánh 28,30 mm; mốc mắt trước theo mm (`WALL_*_MM`); cân giữa ô viết lại (vách chắc, 2 chiều, vùng chết liên tục) + khâu I giữ hướng `Straight_HeadI`; `Wall_Avoid` khe đo 30 mm khi đi thẳng / khe dự đoán 23 mm × 1,2 ở pha vào-ra cua; `PostEdge` luật mới; cửa sổ vách bên `SideWallHold_*` (125–115 / 180–115 mm); ước lượng lệch ngang `Motion_GetLateralMM`; cua khẩn cấp (`CURVE_EMG_*`); cung MODE 2 kết thúc theo gyro (`CQ_GYRO_*`) và né trong cung (`CQ_AVOID_*`); lùi ép tường quyết định ngay ở −54 mm (`start_off_mm`). Có code nhưng mặc định tắt: `USE_VEL_OBSERVER`, `USE_SLIP_GUARD`, `DIAG_FRONT_AVOID_ENABLE`, `CURVE_ELAT_CARRY_ENABLE`, `CURVE_Y0_FROM_LAT`.
 - Hồ sơ `MPROF_BASE / SEARCH / RUN`, bộ 7+1 cung cua tổng quát $C^2$ (`CurveSpec_t`, `Curve_EvalC2`, tái sử dụng `cv_vprof_wide` / `cv_vprof`), chạy thẳng chéo $45^\circ$ (`straight_diag_mode`, `straight_diag_lat_mm`, `Diag_PillarAvoid`, `DiagPost_Update`), căn pha `PostEdge_Update` (`straight_pe_off_mm`), API hàng đợi HSM (`Motion_QueueResetISR`, `Motion_LoadQueueStraight`, `Motion_LoadQueueArc`).
 
 ### 3.2b `motor_char.c` / `motor_char.h` – bài đo động cơ (`#if APP_TEST_MOTOR_CHAR`)
@@ -169,19 +170,21 @@ Ghi chú về các mũi tên hai chiều giữa module:
   trong 10 ms, vận tốc bị mất trong cửa sổ 40 ms; xác nhận → trả 1, `Lift_Update` gọi `Lift_Lock(IMU_STATE_CRASHED)`.
 - Cờ `collision_detected`, `Collision_Detected`, `Collision_GetEvent`, `Collision_Clear`; `print_collision`. Bộ đệm log hiệu chỉnh `cl_log` (1,2 KB) và `Collision_LogReady` / `Collision_LogPrint` chỉ biên dịch khi `APP_MAZE_LOG = 1` (khi `= 0` thành stub trả `0` / rỗng, tiết kiệm RAM). Tham số `COLLISION_*` chưa hiệu chỉnh trên xe nên `FEAT_COLLISION_DETECT` mặc định tắt trong `FEAT_DEFAULT` (30/11/2026).
 
-### 3.4 `adc.c` / `adc.h` – cảm biến IR (cập nhật LED mới & bảng mm 01/12/2026)
-- `ADC_IR_Start`: bật ADC1 + DMA2 Stream0 vòng tròn **trước**, rồi mới bật TIM4 kích chuyển đổi.
-- `ADC_IR_EmittersOn`: bật LED phát PA8, PA9, PA10.
-- Bảng quy đổi thang chuẩn & mm: `IR_FL_ToRef` (17 điểm từ 01/12/2026, `IR_FL_SAT` = 3840, IRFL → thang IRFR); `IR_L_ToRef` (19 điểm dùng chung dữ liệu `ir_side_l/r`, IRL → thang IRR); quy đổi khoảng cách mép thân – tường cho mắt bên `IR_L_RawToMM` / `IR_R_RawToMM` / `IR_L_MM` / `IR_R_MM` (19 điểm 10–100 mm, `IR_SIDE_NEAR_MM` 10 / `IR_SIDE_FAR_MM` 250); quy đổi khoảng cách mũi xe – tường cho mắt trước `IR_F_RawToMM` / `IR_F_MM` (24 điểm `ir_front_ir/mm` 25–150 mm, `IR_FRONT_NEAR_MM` 25 / `IR_FRONT_FAR_MM` 400).
-- `IR_Tick` (gọi trong ngắt 2 ms): trung vị 3 mẫu + lọc thông thấp `IR_FILT_K` = 0,3. Các hàm đọc
+### 3.4 `adc.c` / `adc.h` – cảm biến IR (cập nhật 13/12/2026)
+- `ADC_IR_Start`: bật ADC1 + DMA2 Stream0 vòng tròn **trước** (vùng `adc_dma[ADC_IR_OVS_N × 4]`, `ADC_IR_OVS_N` = 10 lượt quét = 2 ms ở TIM4 5 kHz; 13/12/2026), rồi mới bật TIM4 kích chuyển đổi.
+- `ADC_IR_EmittersOn` / `ADC_IR_EmittersOFF`: bật / tắt LED phát PA8, PA9, PA10 (khi chạy LED luôn bật; `OFF` chỉ cho `IR_Settle_Test`).
+- Bảng đo IR ↔ mm: mắt trước mỗi mắt 1 bảng 27 điểm 10–140 mm (`ir_front_fl`, `ir_front_fr`; `IR_FL_MM`, `IR_FR_MM`, `IR_F_MM` = min, `IR_F_RawToMM` cho giá trị thang IRFR; `IR_FRONT_NEAR_MM` 10 / `IR_FRONT_FAR_MM` 400); mắt bên mỗi mắt 1 bảng (nhập lại 12/12/2026: trái 19 điểm 10–100 mm, phải 23 điểm 10–120 mm; `IR_L/R_RawToMM`, `IR_L/R_MM`; `IR_SIDE_NEAR_MM` 10 / `IR_SIDE_FAR_MM` 250). `IR_FL_ToRef` (`IR_FL_SAT` 3850) và `IR_L_ToRef` quy đổi qua 2 bảng mm.
+- Số đọc chưa qua IIR: `IR_L/R_MedRaw`, `IR_L/R_MedMM` cho `SideWallHold` và bộ giải (tên giữ nguyên; 12/12/2026 là trung vị 3 mẫu, từ 13/12/2026 là trung bình khối 2 ms = `adc_value[1]` / `[2]`). `PostEdge_Update` đọc `adc_value[]` rồi tự lấy trung vị 3.
+- `IR_Tick` (gọi trong ngắt 2 ms, 13/12/2026): mỗi kênh lấy trung bình 10 mẫu của khối DMA 2 ms, bỏ mẫu lớn nhất và nhỏ nhất → `adc_value[]`, rồi lọc thông thấp `IR_FILT_K` = **0,6** (trước: 1 mẫu / 2 ms, trung vị 3 + `IR_FILT_K` 0,3, trễ ~7–8 ms; nay ~2,5–3 ms). `ADC_IR_LatestSet()` trả lượt quét vừa xong trong `adc_dma[]` theo bộ đếm DMA (cho `IR_Settle_Test`). Các hàm đọc
   `IR_FL_Filt`, `IR_FR_Filt`, `IR_L_Filt`, `IR_R_Filt` và quy đổi mm `IR_L_MM`, `IR_R_MM`, `IR_F_MM`.
 - Debug: `print_LED` (từ 01/12/2026 in thêm cột `dL`, `dR`, `dF` theo mm).
 
-### 3.5 `solving_maze.c` / `solving_maze.h` – giải mê cung (`#if APP_MAZE`, cập nhật 09/12/2026)
+### 3.5 `solving_maze.c` / `solving_maze.h` – giải mê cung (`#if APP_MAZE`, cập nhật 13/12/2026)
 - Lớp thuật toán (không gọi phần cứng): bản đồ `maze_map[16][16]`, `Map_SetEdge`, `Flood_Fill` (**Dijkstra 3D** trên `1024` trạng thái `(x, y, hướng)` cho dò map & lượt về), **Edge-Graph Dijkstra** `Edge_Dijkstra_Plan()` (`MAZE_EDGE_DIJKSTRA = 1`, `3072` trạng thái cạnh có hướng `(x, y, d, mode)` với bảng chi phí thời gian vật lý `Ed_BuildCostTable()`, đơn vị `0,5 ms`) và trình biên dịch trượt cửa sổ `Path_CompileDiagonal()` (`MAZE_EDGE_DIJKSTRA = 0`, dự phòng) biên dịch thành hàng đợi `RunSeg_t run_queue[128]` (`RUN_QUEUE_MAX = 128`) kèm duyệt ngược vận tốc `RunQueue_FinalizeSpeeds()` khi bắt đầu `Maze_StartSpeedRun()` (`MAZE_DIAG_SPEEDRUN = 1`).
-- Khóa chỉ-đọc bản đồ ở MODE 2 (`Phase_ReadOnlyMap` cho `SPEED_RUN` và `RETURN`): không sửa `maze_map` / `rec_cells`, bỏ qua `Straight_SenseCell()`, và nếu gặp tường trước bất ngờ không có trong bản đồ chỉ đọc (`MRES_FRONT_WALL` ngoài tường thật của ô đích cuối cùng) thì dừng an toàn với `ERR_MOTION_ABORT` thay vì lặp vô tận.
+- Khóa chỉ-đọc bản đồ ở MODE 2 (`Phase_ReadOnlyMap` cho `SPEED_RUN` và `RETURN`): không sửa `maze_map` / `rec_cells`, bỏ qua `Straight_SenseCell()`, và nếu gặp tường trước bất ngờ không có trong bản đồ chỉ đọc (`MRES_FRONT_WALL` ngoài tường thật của ô đích cuối cùng) thì dừng an toàn với `ERR_MODE2_WALL` (13/12/2026; trước là `ERR_MOTION_ABORT`) thay vì lặp vô tận, in dòng `LOI MODE 2: gap tuong truoc bat ngo (...)` kèm đoạn hàng đợi / ô, quãng đã đi và `dF`.
 - Lớp phần cứng & API hàng đợi: các hàm `HW_*` gửi goal/lệnh vào `g_robot` (`CMD_REQ_RUN_QUEUE` khi `rq_ready == true`); công khai `Maze_GetRunQueueLen()` và `Maze_GetRunSeg(idx)` cho `Arbiter_DispatchQueueSeg()` trong `robot_hsm.c`.
-- Hook cho HSM: `Maze_OnEnterDecide` (đặt `MPROF_RUN` khi `MAZE_PHASE_SPEED_RUN`, ngược lại `MPROF_SEARCH`, xử lý `ACT_RUN_QUEUE`), `Maze_SenseWalls_OnStraight`, `Maze_OnPauseRecordPose` (chốt lại ô từ `run_queue[g_robot.rq_idx]` nếu bị ngắt giữa hàng đợi), `Maze_OnResume`, `Maze_StartReturn`.
+- Dò map (MODE 1 / 3, 11–13/12/2026): điểm đọc `MAZE_SENSE_BEFORE_MM` **115 mm**, vách bên theo cửa sổ `HW_SideWallHold`, mắt trước theo mm (`HW_FrontMM`, `MAZE_FRONT_FAR/NEAR_MM` 200 / 51); không dừng ở ô đích (`MAZE_EXPLORE_NO_STOP_TURN`, `Explore_PassGoal`, `save_pending`); luôn nối cua (`MAZE_EXPLORE_FORCE_CURVE`); quay đầu theo lệch ngang ước lượng; gỡ lỗi MODE 1 và MODE 3 xóa `MAZE_RECOVER_CELLS` = 2 ô; lùi ép định kỳ tắt (`MAZE_ALIGN_EVERY_TURNS` 0). `MAZE_SMALL_TEST` = 1 (đích (2,1) mê cung nhỏ) — **phải đặt 0 khi thi**.
+- Hook cho HSM: `Maze_OnEnterDecide` (đặt `MPROF_RUN` khi `MAZE_PHASE_SPEED_RUN`, ngược lại `MPROF_SEARCH`, xử lý `ACT_RUN_QUEUE`, `at_back_wall` / `ACT_BACK_TO_CENTER`), `Maze_SenseWalls_OnStraight`, `Maze_OnPauseRecordPose` (chốt lại ô từ `run_queue[g_robot.rq_idx]` nếu bị ngắt giữa hàng đợi), `Maze_OnResume`, `Maze_StartReturn`.
 
 ### 3.6 `mode_manager.c` / `mode_manager.h` – dịch vụ chế độ và còi (`#if APP_MAZE`)
 - Từ 30/11/2026, toàn bộ máy trạng thái (`ModeManager_Update`) và hàm phát hiện nhấc xe (`Check_Robot_Picked_Up`, cấu
@@ -193,8 +196,8 @@ Ghi chú về các mũi tên hai chiều giữa module:
   - Hỗ trợ kiểm tra an toàn / đứng yên trong ISR: `MM_EncSlip_ISR` (từ 08/12/2026 chỉ báo mất tải khi tốc độ đặt không giảm và PWM đẩy cùng chiều — tránh báo nhầm khi phanh `4500 mm/s²`), `MM_Still_Restart_ISR`, `MM_Still_Holding_ISR`.
   - In thông tin UART: `MM_Print`, `MM_PrintBootInfo`, `MM_DirName`, `MM_ModeName`.
 
-### 3.7 `flash_storage.c` / `flash_storage.h` – lưu bản đồ (`#if APP_MAZE`, v2)
-- Sector 7 (0x08060000, 128 KB) chứa **455 ô `FlashMapData` v2 (288 byte)** lưu kèm mốc LED giữa ô (`FLASH_MAP_LEDCAL`), ghi nối tiếp có CRC-32; vẫn đọc tương thích ngược bản ghi v1 (280 byte).
+### 3.7 `flash_storage.c` / `flash_storage.h` – lưu bản đồ (`#if APP_MAZE`, v4)
+- Sector 7 (0x08060000, 128 KB) chứa **442 ô `FlashMapData` v4 (296 byte)** lưu kèm mốc LED giữa ô (`FLASH_MAP_LEDCAL`), ghi nối tiếp có CRC-32; các trường v4 của FCAL (`led_open_*`, `front_ctr_*`) luôn ghi 0 từ 12/12/2026; vẫn đọc tương thích ngược v2 (288 byte) và v1 (280 byte) qua `Load_Old`.
 - `Flash_LoadMap`, `Flash_SaveMap`, `Flash_EraseMap`, `Flash_ResultName`. Chi tiết: [storage-flash.md](storage-flash.md).
 
 ### 3.8 `maze/maze_viewer.py` – ứng dụng máy tính
@@ -329,6 +332,6 @@ flowchart TD
 - Bảo toàn quy tắc **single writer** của Single-Arbiter HSM: không tự ý bật `motor_output_enable`, gọi `Motor_SetPWM` hay
   điều khiển `Motion_*` từ ngoài `robot_hsm.c` trong cấu hình `APP_MAZE == 1`.
 - Luồng chính phải quay vòng nhanh khi xe đang chạy: quyết định cua cong được đưa ra ở điểm đọc tường, khoảng
-  **35,0 mm** (`MAZE_SENSE_BEFORE_MM` 105,0 mm − `D` 76,0 mm + 6,0 mm bắt mềm đầu cung `CURVE_CHAIN_MIN_MM`, mở rộng từ 9,7 mm kể từ 03/12/2026) trước giới hạn vào cung (xem [business-flows.md](business-flows.md), mục 5).
+  **39,2 mm** (`MAZE_SENSE_BEFORE_MM` 115 mm − `D` 81,8 mm + 6,0 mm bắt mềm đầu cung `CURVE_CHAIN_MIN_MM`, 13/12/2026; ~67 ms ở ~584 mm/s) trước giới hạn vào cung (xem [business-flows.md](business-flows.md), mục 5).
   Không thêm `HAL_Delay` hoặc in UART vào vòng lặp khi đang chạy.
 - Chỉ ghi Flash khi xe đứng yên và đã phanh (xem [storage-flash.md](storage-flash.md)).

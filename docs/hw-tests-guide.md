@@ -64,6 +64,7 @@ Ví dụ khối WHILE cho một lần đo đi thẳng:
 | `Maze_FullExplore_Loop_Test(v)` | MOTION | cả hai | trong while | — | HC-05 | 1 ký tự UART hoặc che mắt IR trái; `q` để dừng |
 | `Gyro_Spin_Calibrate(turns)` | GYRO_CAL | `APP_MAZE` 0 | trước while | — | HC-05 | 1 ký tự UART |
 | `MPU6500_Test(temp_s)` | GYRO_CAL | `APP_MAZE` 0 | trước while | — | USB (văn bản) | chạy ngay |
+| `IR_Settle_Test(d_max_us, step_us, reps)` | `APP_TESTS` | `APP_MAZE` 0 (nên) | trong while | — | HC-05 | 1 ký tự UART |
 | `Motor_Char_Sequence(CHAR_RUN_*)` | MOTOR_CHAR | `APP_MAZE` 0 | trước while | `Motor_Char_Poll()` | USB (bài 1–5) | tự chạy sau 5 s mỗi bài |
 | `PID_Test(raw)`, `Rectangle_Test(l, w)` | OLD | `APP_MAZE` 0 | trước while | — | USB | chạy ngay |
 | `Smooth_Turn_Test(dir, cells, v, log)` | OLD | `APP_MAZE` 0 | trước while | — | HC-05 | chạy ngay |
@@ -124,10 +125,11 @@ Xe bị nhấc lên / bê đi thì IMU khoá động cơ; mỗi lần chạy ch�
 
 ### 3.8 `Max_Accel_Brake_Test()` — tăng tốc 4 m/s + phanh
 - Sàn trống ≥ 2.2 m. Kích hoạt như Wall_Scan. 5 ô tăng tốc lên `MAX_PERF_TARGET_MMS` (4 m/s), 3 ô phanh về 0, PID MODE 2 + giữ hướng MPU6500. Có ngắt an toàn ở 2.2 m.
+- Từ 11/12/2026 pha phanh hạ vận tốc tâm theo `MP->decel_mms2` của `MPROF_RUN` (4500 mm/s²) và phần lái theo `MP->diff_ramp_mms2` (8000), dòng `#INFO` in cả `ramp_mms2` và `decel_mms2`.
 - In qua HC-05: `#MAX_PERF_BEGIN`, `#INFO,...` (v đỉnh, quãng phanh, `within_3cells`, gia tốc TB, `result`), CSV mỗi 2 ms, `#MAX_PERF_END`. Không in lại được.
 
 ### 3.9 `Maze_FullExplore_Loop_Test(speed_mms)` — dò toàn map, lặp vô hạn
-- Đặt xe ở tâm ô bất kỳ trong mê cung. Kích hoạt như Wall_Scan. Dùng thông số MODE 1 (`MPROF_SEARCH`, áp tường sau mỗi 15 lần rẽ, quên 5 ô khi lỗi). Dò xong 100 % ô liên thông: 2 bíp, quay đầu (+ Back_Align nếu có tường), lấy vị trí hiện tại làm gốc mới rồi dò tiếp.
+- Đặt xe ở tâm ô bất kỳ trong mê cung. Kích hoạt như Wall_Scan. Dùng thông số MODE 1 (`MPROF_SEARCH`, điểm đọc `FE_SENSE_BEFORE_MM` 115 mm, tường trước theo mm `FE_FRONT_FAR_MM` / `FE_FRONT_NEAR_MM` 200 / 51 mm; lùi ép định kỳ `FE_ALIGN_EVERY_TURNS` = 0 tắt từ 11/12/2026; quên `FE_RECOVER_CELLS` 2 ô khi lỗi; 13/12/2026 đồng bộ với `MAZE_FRONT_NEAR_MM` / `MAZE_RECOVER_CELLS` của bộ giải). Dò xong 100 % ô liên thông: 2 bíp, quay đầu (+ Back_Align nếu có tường), lấy vị trí hiện tại làm gốc mới rồi dò tiếp.
 - Gửi `q` qua HC-05 để dừng an toàn (`#FULL_EXPLORE_STOPPED`). `speed_mms` ≤ 0 → 800 mm/s.
 - Bản đồ của bài này nằm trong vùng đệm test, **không** ghi Flash.
 
@@ -147,6 +149,12 @@ Xe bị nhấc lên / bê đi thì IMU khoá động cơ; mỗi lần chạy ch�
 
 ### 3.13 Bài cũ (`APP_OLD_TESTS` 1)
 Viết cho động cơ cũ, giữ lại để tham khảo: `PID_Test(print_raw)` (+ `print_SpeedPID()` trong while), `Rectangle_Test(length, width)` (đi hình chữ nhật quay phải, in USB), `Smooth_Turn_Test(dir, cells, v_max, print_log)` (1 cua 90° từ tâm ô, in HC-05).
+
+### 3.13b `IR_Settle_Test(d_max_us, step_us, reps)` — thời gian ổn định mắt IR (12/12/2026, `hw_tests.c`)
+- Đo thời gian ổn định mắt thu sau khi bật / tắt LED phát: quét độ trễ đổi LED → ADC lấy mẫu từ 0 tới `d_max_us` (bước `step_us`, mỗi điểm `reps` lần; 0 = mặc định 1000 / 10 / 32, `d_max` tối đa 1000).
+- Xe đứng yên, đặt vật cản trước các mắt **không bão hòa** (mắt trước < ~3800: tường trước ~8–10 cm). Chờ 1 ký tự UART rồi đo ~40 s, in CSV + tóm tắt qua HC-05. Gọi trong `while(1)` để đo lại ở vị trí khác; nên dùng bản test (`APP_MAZE` 0).
+- Kết quả đã dùng để quyết định: phép trừ nền 2 nhịp (tắt LED đo nền) **bị bỏ theo yêu cầu người dùng**, LED phát luôn bật. Mắt thu ổn định sau 0,35–0,6 ms: là cơ sở cho bộ lọc IR lấy nhiều mẫu 13/12/2026 (trễ ~2,5–3 ms).
+- 13/12/2026: bài đọc lượt quét vừa xong bằng `ADC_IR_LatestSet()` (theo bộ đếm DMA), vì `adc_value[]` nay là trung bình khối 2 ms do `IR_Tick` ghi trong ngắt (ngắt đang tắt khi đo nên không cập nhật).
 
 ### 3.14 In liên tục
 - `print_LED()`: 4 giá trị ADC IR + mm của mắt bên, qua HC-05, có `HAL_Delay(20)` mỗi lần. Dùng khi đo lại bảng IR.
