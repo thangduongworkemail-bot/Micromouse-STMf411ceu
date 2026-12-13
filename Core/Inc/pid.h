@@ -1321,6 +1321,8 @@ void     Motion_LoadBrakeFromCurve(uint8_t now);
 uint8_t  Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm, uint8_t wide, uint8_t emg, uint8_t force);
                                                                      // dir +1 trái, -1 phải; wide: cung rộng; emg: cua khẩn
                                                                      // cấp ngay sau cua; force: không từ chối vì quá nhanh
+void     Motion_GetCurveDiag(uint8_t *ref_why, uint8_t *ref_emg, float *ref_room_mm,
+                             uint8_t *blk_emg, float *blk_ir_mm);    // Chẩn đoán lý do từ chối / chặn cua nối (13/12/2026)
 uint8_t  Motion_LoadCurve(int8_t dir, float approach_mm, float exit_mm, float v_turn_mms, float v_max_mms);
 void     Motion_LoadChainExit(void);
 void     Motion_LoadPivot(float deg);           // Dương = trái

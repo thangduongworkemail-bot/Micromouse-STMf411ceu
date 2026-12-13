@@ -354,6 +354,7 @@ float     Maze_GetSpeedRunSpeed(void);
 bool      Maze_StartSpeedRun(void);    /* MODE 2: xe ở (0,0) hướng Bắc, chạy nhanh tới đích. false: chưa có đường */
 void      Maze_StartReturn(void);      /* Đang ở đích: quay 180 rồi chạy đường ngắn nhất về (0,0) */
 void      Maze_GetPose(uint8_t *x, uint8_t *y, uint8_t *h);   /* Ô + hướng hiện tại (0 Bắc 1 Đông 2 Nam 3 Tây) */
+bool      Maze_AtBackWall(void);       /* Xe đang áp đuôi tường sau của ô hiện tại (trục cách tâm ô BACK_FWD_MM) */
 /* Điều phối từ HSM (luồng chính, xem đầu file) */
 void      Maze_OnEnterDecide(uint8_t last_motion_result);     /* MRES_* (robot_hsm.h) */
 void      Maze_SenseWalls_OnStraight(void);

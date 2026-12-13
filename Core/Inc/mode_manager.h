@@ -70,7 +70,8 @@
 #define GOAL_BEEP_GAP_MS         500U
 #define ERROR_BEEP_MS            BUZZ_ON_MS /* Lỗi ("tít tít tít"): chọn mode không hợp lệ, kẹt / lệch hướng lúc chạy... */
 #define ERROR_BEEP_GAP_MS        150U      /* Nghỉ giữa 2 bíp lỗi (3 bíp dồn dập, khác nhịp 300ms lúc đếm che) */
-/* Tốc độ chạy nhanh MODE 2 chọn ở bước 2 bằng mắt IR trái (sau tiếng bíp chốt cấu hình MODE 2) */
+/* Tốc độ chạy nhanh MODE 2 chọn ở bước 2 bằng mắt IR trái (sau tiếng bíp chốt cấu hình MODE 2, cửa sổ UI_WINDOW_MS = 3s) */
+#define MODE2_SPEED_DEFAULT_MMS  1000.0f   /* Không che IR trái trong 3s: mặc định 1.0 m/s */
 #define MODE2_SPEED_1_MMS        1500.0f   /* Che IR trái 1 lần: 1.5 m/s */
 #define MODE2_SPEED_2_MMS        2000.0f   /* Che IR trái 2 lần: 2.0 m/s */
 #define MODE2_SPEED_3_MMS        2500.0f   /* Che IR trái 3 lần: 2.5 m/s */

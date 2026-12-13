@@ -279,8 +279,9 @@ uint8_t MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms)
         const uint8_t req = ((mode2_algo >= MAZE_M2_ALGO_DIJKSTRA) && (mode2_algo <= MAZE_M2_ALGO_FLOOD3D))
                                 ? mode2_algo
                                 : MAZE_M2_ALGO_DIJKSTRA;
+        const float spd = (mode2_speed_mms > 0.0f) ? mode2_speed_mms : MODE2_SPEED_DEFAULT_MMS;
         Maze_SetSpeedRunAlgo(req);
-        Maze_SetSpeedRunSpeed(mode2_speed_mms);
+        Maze_SetSpeedRunSpeed(spd);
         ok = (uint8_t)Maze_StartSpeedRun();
         if (ok != 0U) {
             const uint8_t used = Maze_GetSpeedRunAlgoUsed();

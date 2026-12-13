@@ -154,6 +154,23 @@ static float    st_slow_v = 0.0f;
 static bool     st_curving = false;   /* Đang cua (tiếp cận / cung), chưa sang đoạn thẳng sau cua */
 static bool     save_pending = false;   /* 12/12/2026: dò map đi xuyên ô đích, chưa lưu Flash (MAZE_EXPLORE_NO_STOP_TURN) */
 static uint16_t pivot90_fallback = 0U;  /* 12/12/2026: số lần dò map vẫn phải quay 90 độ tại chỗ (dừng ngoài kế hoạch) */
+/* Chẩn đoán nguyên nhân QUAY 90 DU PHONG trong dò map (13/12/2026) */
+#define P90_NONE        0U              /* Đầu lượt (ô xuất phát) */
+#define P90_CBLOCK      1U              /* Mắt bên thấy tường phía rẽ ngay trước cung (MRES_CURVE_BLOCKED) */
+#define P90_FWALL       2U              /* Mắt trước phanh khẩn cấp (MRES_FRONT_WALL) */
+#define P90_REFUSED     3U              /* Bộ phân xử / Motion_ChainCurve từ chối nối cua (CHAIN_REFUSED) */
+#define P90_NOCHAIN     4U              /* Đoạn thẳng dừng MRES_DONE mà không nối cua */
+#define P90_RECOV       5U              /* Sau khi gỡ lỗi chuyển động (MRES_RECOVER) */
+#define P90_PAUSE       6U              /* Sau tạm dừng / nhấc xe (Maze_OnResume) */
+#define P90_BACK        7U              /* Sau lùi ép tường / tiến ra tâm ô */
+#define P90_PIVOT       8U              /* Sau 1 lần quay tại chỗ khác */
+#define NC_PLAN         0U              /* Straight_Replan đặt dừng theo kế hoạch (tới tâm ô đổi ý rẽ 90) */
+#define NC_ALIGN        1U              /* Dừng để lùi ép tường định kỳ (Align_Due) */
+#define NC_M0           2U              /* Straight_ChainTurn trả false (sau cua m == 0) */
+#define NC_NOSENSE      3U              /* Xe dừng trước khi kịp đọc tường ô cuối (st_sensed < st_cells) */
+static uint8_t  p90_why = P90_NONE;
+static uint8_t  st_nc_why = NC_PLAN;
+static bool     st_chain_refused = false;
 static bool     st_after_curve = false; /* 12/12/2026: đoạn thẳng hiện tại bắt đầu ngay ở điểm ra cung của cua nối (ô 1 của
                                           đoạn: rẽ được bằng cua khẩn cấp, pid.h CURVE_EMG_*) */
 static uint8_t  ch_k = 0U;            /* Ô góc = ô thứ ch_k của đoạn thẳng đang chạy */
@@ -236,6 +253,8 @@ static void Map_SetEdge(uint8_t x, uint8_t y, uint8_t d, bool wall, bool force)
         const int16_t nx = (int16_t)x + (int16_t)dir_dx[d];
         const int16_t ny = (int16_t)y + (int16_t)dir_dy[d];
         const uint8_t old_a = maze_map[x][y];
+        const bool    was_known = (old_a & Known_Bit(d)) != 0U;
+        const bool    was_wall  = (old_a & Wall_Bit(d)) != 0U;
         bool          changed = false;
         /* 13/12/2026: biên ngoài mê cung (và tường Đông ô xuất phát theo luật thi) là bất biến — tuyệt đối không
          * cho cảm biến xóa mất Wall_Bit khi force = true (tránh lưu Flash bản đồ bị Map_Consistent từ chối) */
@@ -283,9 +302,17 @@ static void Map_SetEdge(uint8_t x, uint8_t y, uint8_t d, bool wall, bool force)
 #if (MAZE_WEIGHTED_PATH != 0)
         if (changed)
         {
-            plan_dirty = true;
+            /* 13/12/2026: khi bảng đang giữ ở chế độ dò lạc quan (plan_opt == true), việc xác nhận thêm cạnh MỞ từ
+             * chưa biết không làm đổi tính thông thoáng của bất kỳ cạnh nào -> không cần chạy lại cả bảng Dijkstra 3D */
+            const bool affects_opt = was_known ? (wall != was_wall) : wall;
+            if ((!plan_opt) || affects_opt)
+            {
+                plan_dirty = true;
+            }
         }
 #else
+        (void)was_known;
+        (void)was_wall;
         (void)changed;
 #endif
     }
@@ -458,12 +485,19 @@ static uint8_t Plan_StraightCells(uint8_t x, uint8_t y, uint8_t h, MazePhase ph,
     return n;
 }
 #else
-static uint16_t State_Id(uint8_t x, uint8_t y, uint8_t h)
+_Static_assert(MAZE_SIZE == 16U, "Flood_Fill bit shifts assume MAZE_SIZE == 16");
+/* 13/12/2026: Debug build dùng -O0 ở 60 MHz làm Flood_Fill 3D (1024 đỉnh) tốn ~100-150 ms -> xe trôi lố điểm nối cua
+ * 40-55 mm (REFUSED LATE / FWALL). Bật -O2 riêng cho lõi Dijkstra + dịch bit thay chia/mod giảm xuống ~3-6 ms */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("O2")
+#endif
+static inline uint16_t State_Id(uint8_t x, uint8_t y, uint8_t h)
 {
-    return (uint16_t)(((((uint16_t)x * MAZE_SIZE) + (uint16_t)y) * 4U) + (uint16_t)h);
+    return (uint16_t)(((((uint16_t)x << 4U) | (uint16_t)y) << 2U) | (uint16_t)h);
 }
 
-static uint16_t Heap_NodeCost(uint16_t id)
+static inline uint16_t Heap_NodeCost(uint16_t id)
 {
     if (heap_mode != 0U)
     {
@@ -471,7 +505,7 @@ static uint16_t Heap_NodeCost(uint16_t id)
     }
     {
         const uint16_t cell = (uint16_t)(id >> 2U);
-        return w_cost[(uint8_t)(cell / MAZE_SIZE)][(uint8_t)(cell % MAZE_SIZE)][(uint8_t)(id & 3U)];
+        return w_cost[(uint8_t)(cell >> 4U)][(uint8_t)(cell & 0x0FU)][(uint8_t)(id & 3U)];
     }
 }
 
@@ -618,8 +652,8 @@ static void Flood_Fill(MazePhase ph, bool optimistic)
     {
         const uint16_t id = Heap_Pop();
         const uint16_t cell = (uint16_t)(id >> 2U);
-        const uint8_t  cx = (uint8_t)(cell / MAZE_SIZE);
-        const uint8_t  cy = (uint8_t)(cell % MAZE_SIZE);
+        const uint8_t  cx = (uint8_t)(cell >> 4U);
+        const uint8_t  cy = (uint8_t)(cell & 0x0FU);
         const uint8_t  h_out = (uint8_t)(id & 3U);
         const uint16_t cur_cost = w_cost[cx][cy][h_out];
         const bool     is_tgt = Cell_IsTarget(cx, cy, ph);
@@ -631,19 +665,30 @@ static void Flood_Fill(MazePhase ph, bool optimistic)
         if (is_tgt)
         {
             const uint8_t h_in = h_out;
-            const uint8_t rev = Dir_Back(h_in);
-            uint8_t px = cx;
-            uint8_t py = cy;
+            const uint8_t rev = (uint8_t)((h_in + 2U) & 3U);
+            const uint8_t kbit = (uint8_t)(0x10U << rev);
+            const uint8_t wbit = (uint8_t)(1U << rev);
+            const int8_t  dx = dir_dx[rev];
+            const int8_t  dy = dir_dy[rev];
+            int16_t px = (int16_t)cx;
+            int16_t py = (int16_t)cy;
             uint8_t k;
             for (k = 1U; k < MAZE_SIZE; k++)
             {
+                const uint8_t m = maze_map[px][py];
+                const int16_t nx = px + (int16_t)dx;
+                const int16_t ny = py + (int16_t)dy;
                 uint32_t cand;
-                if (!Map_CanPass(px, py, rev, optimistic))
+                if ((nx < 0) || (ny < 0) || (nx >= (int16_t)MAZE_SIZE) || (ny >= (int16_t)MAZE_SIZE))
                 {
                     break;
                 }
-                px = Cell_StepX(px, rev, 1U);
-                py = Cell_StepY(py, rev, 1U);
+                if (((m & kbit) != 0U) ? ((m & wbit) != 0U) : (!optimistic))
+                {
+                    break;
+                }
+                px = nx;
+                py = ny;
                 cand = (uint32_t)cur_cost + (uint32_t)straight_cost_tab[k];
                 if (cand < (uint32_t)w_cost[px][py][h_in])
                 {
@@ -651,21 +696,25 @@ static void Flood_Fill(MazePhase ph, bool optimistic)
                     w_best_dir[px][py][h_in] = h_in;
                     w_run_len[px][py][h_in]  = k;
                     w_end_dir[px][py][h_in]  = DIR_NONE;
-                    Heap_PushOrDecrease(State_Id(px, py, h_in));
+                    Heap_PushOrDecrease(State_Id((uint8_t)px, (uint8_t)py, h_in));
                 }
             }
         }
         else
         {
+            const uint8_t back_out = (uint8_t)((h_out + 2U) & 3U);
             uint8_t h_in;
             for (h_in = 0U; h_in < 4U; h_in++)
             {
-                const uint8_t back_out = Dir_Back(h_out);
-                const uint8_t rev = Dir_Back(h_in);
+                const uint8_t rev = (uint8_t)((h_in + 2U) & 3U);
+                const uint8_t kbit = (uint8_t)(0x10U << rev);
+                const uint8_t wbit = (uint8_t)(1U << rev);
+                const int8_t  dx = dir_dx[rev];
+                const int8_t  dy = dir_dy[rev];
                 uint16_t pen0;
                 uint32_t cand0;
-                uint8_t  px = cx;
-                uint8_t  py = cy;
+                int16_t  px = (int16_t)cx;
+                int16_t  py = (int16_t)cy;
                 uint8_t  k;
                 if (h_in == h_out)
                 {
@@ -683,14 +732,21 @@ static void Flood_Fill(MazePhase ph, bool optimistic)
                 }
                 for (k = 1U; k < MAZE_SIZE; k++)
                 {
+                    const uint8_t m = maze_map[px][py];
+                    const int16_t nx = px + (int16_t)dx;
+                    const int16_t ny = py + (int16_t)dy;
                     uint16_t pen;
                     uint32_t cand;
-                    if (!Map_CanPass(px, py, rev, optimistic))
+                    if ((nx < 0) || (ny < 0) || (nx >= (int16_t)MAZE_SIZE) || (ny >= (int16_t)MAZE_SIZE))
                     {
                         break;
                     }
-                    px = Cell_StepX(px, rev, 1U);
-                    py = Cell_StepY(py, rev, 1U);
+                    if (((m & kbit) != 0U) ? ((m & wbit) != 0U) : (!optimistic))
+                    {
+                        break;
+                    }
+                    px = nx;
+                    py = ny;
                     if (h_in == back_out)
                     {
                         pen = (uint16_t)MAZE_W_UTURN;
@@ -710,7 +766,7 @@ static void Flood_Fill(MazePhase ph, bool optimistic)
                         w_best_dir[px][py][h_in] = h_in;
                         w_run_len[px][py][h_in]  = k;
                         w_end_dir[px][py][h_in]  = h_out;
-                        Heap_PushOrDecrease(State_Id(px, py, h_in));
+                        Heap_PushOrDecrease(State_Id((uint8_t)px, (uint8_t)py, h_in));
                     }
                 }
             }
@@ -720,6 +776,9 @@ static void Flood_Fill(MazePhase ph, bool optimistic)
     plan_opt   = optimistic;
     plan_dirty = false;
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 static void Plan_EnsureDist(MazePhase ph, bool optimistic)
 {
@@ -2064,6 +2123,8 @@ static void Straight_Start(uint8_t n)
 #endif
     st_curving = false;
     st_after_curve = false;
+    st_chain_refused = false;
+    st_nc_why = NC_PLAN;
     wide_block_k = -1;
     st_speed = Phase_Speed(maze_phase);
     act = ACT_STRAIGHT;
@@ -2139,12 +2200,14 @@ static void Straight_Replan(uint8_t k)
     }
     const bool    opt = Phase_Optimistic(maze_phase);
     uint8_t       want = k;
+    st_nc_why = NC_PLAN;
 #if (MAZE_WEIGHTED_PATH != 0)
     const bool    had_dirty = plan_dirty;
     Flood_Fill(maze_phase, opt);
     if (Align_Due() && Map_IsKnown(x, y, st_h) && Map_HasWall(x, y, st_h))
     {
         /* Đủ số lần rẽ, ô k có tường trước: dừng ở tâm ô k (không cua) để lùi ép tường căn lại (Decide) */
+        st_nc_why = NC_ALIGN;
     }
     else if ((!had_dirty) && (k < st_cells))
     {
@@ -2172,6 +2235,7 @@ static void Straight_Replan(uint8_t k)
                 {
                     return;
                 }
+                st_nc_why = NC_M0;
             }
             else if (d == st_h)
             {
@@ -2208,6 +2272,7 @@ static void Straight_Replan(uint8_t k)
             {
                 return;
             }
+            st_nc_why = NC_M0;
         }
         else
         {
@@ -2223,6 +2288,7 @@ static void Straight_Replan(uint8_t k)
     if (Align_Due() && Map_IsKnown(x, y, st_h) && Map_HasWall(x, y, st_h))
     {
         /* Đủ số lần rẽ, ô k có tường trước: dừng ở tâm ô k (không cua) để lùi ép tường căn lại (Decide) */
+        st_nc_why = NC_ALIGN;
     }
     else if (!Cell_IsTarget(x, y, maze_phase))
     {
@@ -2250,6 +2316,7 @@ static void Straight_Replan(uint8_t k)
             {
                 return;                 /* Không kịp cua: bộ phân xử tự đặt đích = tâm ô góc (CHAIN_REFUSED) */
             }
+            st_nc_why = NC_M0;
         }
         else
         {
@@ -2319,6 +2386,8 @@ static void Straight_FromCorner(bool send)
     st_sensed = 0U;
     st_curving = false;
     st_after_curve = send;              /* Đang chạy tiếp sau cua (send = false: xe đã dừng) */
+    st_chain_refused = false;
+    st_nc_why = NC_PLAN;
     maze_stats.straights++;
     Plan_EnsureDist(maze_phase, Phase_Optimistic(maze_phase));
 #if (MAZE_WEIGHTED_PATH != 0)
@@ -2438,12 +2507,83 @@ static void Pivot_Start(float deg, uint8_t new_h)
 #if (MAZE_EXPLORE_NO_STOP_TURN != 0)
         if (Phase_Optimistic(maze_phase))
         {
-            /* 12/12/2026: dò map không còn dừng để rẽ theo kế hoạch; tới đây là dừng ngoài kế hoạch (xe đang đứng) */
-            char     line[48];
+            /* 12/12/2026: dò map không còn dừng để rẽ theo kế hoạch; tới đây là dừng ngoài kế hoạch (xe đang đứng).
+             * 13/12/2026: in kèm ô, hướng và nguyên nhân gốc (CBLOCK / REFUSED / FWALL / NOCHAIN / ...) để chẩn đoán */
+            char     line[112];
             uint16_t p;
+            uint8_t  ref_why = 0U;
+            uint8_t  ref_emg = 0U;
+            uint8_t  blk_emg = 0U;
+            float    ref_room = 0.0f;
+            float    blk_ir = 0.0f;
+            Motion_GetCurveDiag(&ref_why, &ref_emg, &ref_room, &blk_emg, &blk_ir);
             pivot90_fallback++;
             p = Str_Put(line, 0U, "QUAY 90 DU PHONG lan ");
             p = Str_PutU16(line, p, pivot90_fallback);
+            p = Str_Put(line, p, " o(");
+            p = Str_PutU16(line, p, (uint16_t)rob_x);
+            p = Str_Put(line, p, ",");
+            p = Str_PutU16(line, p, (uint16_t)rob_y);
+            p = Str_Put(line, p, ")h");
+            p = Str_PutU16(line, p, (uint16_t)rob_h);
+            p = Str_Put(line, p, ": ");
+            switch (p90_why)
+            {
+            case P90_CBLOCK:
+                p = Str_Put(line, p, (blk_emg != 0U) ? "CBLOCK(EMG dSide=" : "CBLOCK(NORM dSide=");
+                p = Str_PutU16(line, p, (blk_ir > 0.0f) ? (uint16_t)(blk_ir + 0.5f) : 0U);
+                p = Str_Put(line, p, "mm)");
+                break;
+            case P90_REFUSED:
+                p = Str_Put(line, p, (ref_emg != 0U) ? "REFUSED(EMG," : "REFUSED(NORM,");
+                if (ref_why == 1U)      { p = Str_Put(line, p, "EXIT"); }
+                else if (ref_why == 2U) { p = Str_Put(line, p, "LATE"); }
+                else if (ref_why == 3U) { p = Str_Put(line, p, "FAST"); }
+                else                    { p = Str_Put(line, p, "BRAKE/FEAT"); }
+                if ((ref_why == 2U) || (ref_why == 3U))
+                {
+                    p = Str_Put(line, p, " room=");
+                    if (ref_room < 0.0f)
+                    {
+                        p = Str_Put(line, p, "-");
+                        ref_room = -ref_room;
+                    }
+                    p = Str_PutU16(line, p, (uint16_t)(ref_room + 0.5f));
+                    p = Str_Put(line, p, "mm");
+                }
+                p = Str_Put(line, p, ")");
+                break;
+            case P90_FWALL:
+            {
+                const float df = HW_FrontMM();
+                p = Str_Put(line, p, "FWALL(dF=");
+                p = Str_PutU16(line, p, (df > 0.0f) ? (uint16_t)(df + 0.5f) : 0U);
+                p = Str_Put(line, p, "mm)");
+                break;
+            }
+            case P90_NOCHAIN:
+                p = Str_Put(line, p, "NOCHAIN(");
+                if (st_nc_why == NC_ALIGN)        { p = Str_Put(line, p, "ALIGN)"); }
+                else if (st_nc_why == NC_M0)      { p = Str_Put(line, p, "M0)"); }
+                else if (st_nc_why == NC_NOSENSE) { p = Str_Put(line, p, "NOSENSE)"); }
+                else                              { p = Str_Put(line, p, "PLAN)"); }
+                break;
+            case P90_RECOV:
+                p = Str_Put(line, p, "RECOV");
+                break;
+            case P90_PAUSE:
+                p = Str_Put(line, p, "PAUSE");
+                break;
+            case P90_BACK:
+                p = Str_Put(line, p, "BACK");
+                break;
+            case P90_PIVOT:
+                p = Str_Put(line, p, "PIVOT");
+                break;
+            default:
+                p = Str_Put(line, p, "START");
+                break;
+            }
             Str_SendLine(line, p);
         }
 #endif
@@ -2737,6 +2877,7 @@ void Maze_OnEnterDecide(uint8_t res)
         pv_align = false;
         pending_uturn = false;
         at_back_wall = false;                       /* Không chắc còn áp tường: quyết định như đứng ở tâm ô */
+        p90_why = P90_RECOV;
         act = ACT_NONE;
         maze_report = MAZE_STATE_DECIDE_PATH;
         p = Str_Put(line, 0U, "  xe o (");
@@ -2762,9 +2903,13 @@ void Maze_OnEnterDecide(uint8_t res)
     case ACT_RUN_QUEUE:
         if (res == MRES_FRONT_WALL)
         {
-            const bool at_goal_wall = (rq_len > 0U) && (g_robot.rq_idx == (uint16_t)(rq_len - 1U)) &&
-                                      Map_HasWall(rq_goal_x, rq_goal_y, rq_goal_h) &&
-                                      (fabsf(run_queue[rq_len - 1U].dist_mm - HW_Traveled()) < (0.5f * MAZE_CELL_MM));
+            /* 13/12/2026: đoạn cuối vào ô đích (thường S90 = 90 mm) có thể dừng trước tường ô đích ngay khi traveled <= 0
+             * (cung trước kết thúc sớm theo gyro hoặc trôi dọc nhẹ -> rem = 90..120 mm, vẫn chắc chắn nằm trong lòng ô đích
+             * vì tường của ô trước ô đích cách tâm đích >= 180 mm) */
+            const float rem_goal = (rq_len > 0U) ? (run_queue[rq_len - 1U].dist_mm - HW_Traveled()) : MAZE_CELL_MM;
+            const bool  at_goal_wall = (rq_len > 0U) && (g_robot.rq_idx == (uint16_t)(rq_len - 1U)) &&
+                                       Map_HasWall(rq_goal_x, rq_goal_y, rq_goal_h) &&
+                                       (rem_goal > -(0.5f * MAZE_CELL_MM)) && (rem_goal < (0.75f * MAZE_CELL_MM));
             maze_stats.wall_stops++;
             if (!at_goal_wall)
             {
@@ -2781,12 +2926,18 @@ void Maze_OnEnterDecide(uint8_t res)
                 {
                     const RunSeg_t *seg = &run_queue[idx];
                     const float     dst = seg->dist_mm;
+                    float           tr_abs = trav;
                     p = Str_Put(line, p, (seg->kind == (uint8_t)RSEG_ARC) ? " ARC o (" : (seg->is_diag ? " DIAG o (" : " STRAIGHT o ("));
                     p = Str_PutU16(line, p, (uint16_t)seg->cell_x);
                     p = Str_Put(line, p, ",");
                     p = Str_PutU16(line, p, (uint16_t)seg->cell_y);
                     p = Str_Put(line, p, ") s=");
-                    p = Str_PutU16(line, p, (trav > 0.0f) ? (uint16_t)(trav + 0.5f) : 0U);
+                    if (tr_abs < 0.0f)
+                    {
+                        p = Str_Put(line, p, "-");
+                        tr_abs = -tr_abs;
+                    }
+                    p = Str_PutU16(line, p, (uint16_t)(tr_abs + 0.5f));
                     p = Str_Put(line, p, "/");
                     p = Str_PutU16(line, p, (dst > 0.0f) ? (uint16_t)(dst + 0.5f) : 0U);
                     p = Str_Put(line, p, "mm");
@@ -2817,6 +2968,12 @@ void Maze_OnEnterDecide(uint8_t res)
         }
         break;
     case ACT_STRAIGHT:
+    {
+        const bool refused = st_chain_refused || (g_robot.chain_status == CHAIN_REFUSED);
+        if (g_robot.chain_status == CHAIN_REFUSED)
+        {
+            g_robot.chain_status = CHAIN_IDLE;
+        }
         if (!Straight_Done(res))
         {
             /* MODE 2 gặp tường trước bất ngờ không có trên bản đồ cố định: dừng báo lỗi ngay thay vì lặp lại lệnh đi thẳng */
@@ -2841,9 +2998,31 @@ void Maze_OnEnterDecide(uint8_t res)
             Robot_RequestError(ERR_MODE2_WALL);
             return;
         }
+        if (res == MRES_CURVE_BLOCKED)
+        {
+            p90_why = P90_CBLOCK;
+        }
+        else if (res == MRES_FRONT_WALL)
+        {
+            p90_why = P90_FWALL;
+        }
+        else if (refused)
+        {
+            p90_why = P90_REFUSED;
+        }
+        else
+        {
+            p90_why = P90_NOCHAIN;
+            if (st_sensed < st_cells)
+            {
+                st_nc_why = NC_NOSENSE;
+            }
+        }
         break;
+    }
     case ACT_PIVOT:
         rob_h = pv_new_h;
+        p90_why = P90_PIVOT;
         /* Quay đầu xong, sau lưng là tường đã biết: lùi chạm tường cho vuông góc + về đúng tâm ô. Ngõ cụt
          * (MAZE_BACK_ALIGN_ON_UTURN) hoặc lùi ép định kỳ (pv_align). FEAT_BACK_WALL_ALIGN tắt: bộ phân xử trả MRES_SKIPPED */
         if (pv_uturn && ((MAZE_BACK_ALIGN_ON_UTURN != 0) || pv_align) && Map_HasWall(rob_x, rob_y, Dir_Back(rob_h)))
@@ -2858,11 +3037,13 @@ void Maze_OnEnterDecide(uint8_t res)
         break;
     case ACT_ALIGN_BACK:
         turns_since_align = 0U;                     /* Đã lùi ép tường (ngõ cụt / định kỳ): đếm lại số lần rẽ */
+        p90_why = P90_BACK;
         /* 11/12/2026: ép thành công -> bộ phân xử KHÔNG tiến ra tâm ô, xe áp đuôi ở -BACK_FWD_MM: Decide đọc tường ở đây
          * rồi đi thẳng luôn từ tường. Hỏng / không có tường / bỏ qua: bộ phân xử đã đưa xe về tâm ô (hoặc chỗ cũ) */
         at_back_wall = (res == MRES_DONE);
         break;
     case ACT_BACK_TO_CENTER:
+        p90_why = P90_BACK;
         at_back_wall = false;                       /* Đã ra tâm ô (MRES_FRONT_WALL: dừng sớm trước tường, vẫn coi như tâm
                                                        ô; Decide đọc lại tường trước) -> quyết định lại ở tâm */
         break;
@@ -2910,6 +3091,10 @@ void Maze_SenseWalls_OnStraight(void)
                 wide_block_k = (int16_t)ch_k;
                 Straight_SetSlow(st_sensed, st_cells);
                 Straight_Send();
+            }
+            else
+            {
+                st_chain_refused = true;
             }
         }
         else
@@ -2987,6 +3172,7 @@ void Maze_OnResume(void)
     st_curving = false;
     at_back_wall = false;
     st_start_off = 0.0f;
+    p90_why = P90_PAUSE;
     maze_report = MAZE_STATE_DECIDE_PATH;           /* Đọc lại tường trước, tính lại đường từ ô đã chốt */
 }
 
@@ -3000,6 +3186,9 @@ static void Maze_ResetRun(void)
 #endif
     act = ACT_NONE;
     st_curving = false;
+    st_chain_refused = false;
+    st_nc_why = NC_PLAN;
+    p90_why = P90_NONE;
     rq_ready = false;
     rq_from_back = false;
     rq_return_built = false;
@@ -3165,6 +3354,11 @@ void Maze_GetPose(uint8_t *x, uint8_t *y, uint8_t *h)
     *x = rob_x;
     *y = rob_y;
     *h = rob_h;
+}
+
+bool Maze_AtBackWall(void)
+{
+    return at_back_wall;
 }
 
 MazeState        Maze_GetState(void) { return maze_report; }

@@ -22,6 +22,7 @@
 #include "solving_maze.h"   /* Maze_* */
 #include "collision.h"      /* Số liệu va chạm (in khi tạm dừng) */
 #include "flash_storage.h"  /* FLASH_SAVE_* */
+#include "odometry.h"       /* Odo_SetCell: tư thế hệ mê cung (chạy song song) */
 #include <stdio.h>          /* snprintf */
 #include <math.h>           /* fabsf */
 
@@ -402,12 +403,20 @@ static void Robot_DecideNextState(void)
         }
         break;
     case ST_UI_M2_WAIT_SPEED:
-        /* MODE 2 đã chốt thuật toán: đứng chờ vô thời hạn cho tới khi mắt IR trái nhận lệnh chọn tốc độ */
+        /* MODE 2 đã chốt thuật toán: chờ chọn tốc độ trong cửa sổ UI_WINDOW_MS (3 s);
+         * hết cửa sổ không che mắt IR trái -> chạy mặc định 1.0 m/s (MODE2_SPEED_DEFAULT_MMS) */
         if ((evt & EVT_UI_IR_PRESSED) != 0U) {
             g_robot.ui_stage   = 1U;
             g_robot.ui_count   = 1U;
             g_robot.ui_r_count = 0U;
             HSM_Transition(ST_UI_BEEP_COUNT);
+        } else if (t_leaf >= HSM_UI_WINDOW_TICKS) {
+            g_robot.ui_stage   = 1U;
+            g_robot.ui_count   = 0U;
+            g_robot.ui_r_count = 0U;
+            HSM_Transition(ST_UI_VALIDATE);
+        } else {
+            /* Đang chờ chọn tốc độ */
         }
         break;
     case ST_UI_BEEP_COUNT:
@@ -851,6 +860,60 @@ static void Main_StepDone(void)
         Robot_SetCmd(CMD_MAIN_STEP_DONE);
     }
 }
+/* 13/12/2026: đặt odometry hệ mê cung theo ô + hướng bộ giải vừa chốt (lượt mới / chạy tiếp sau tạm dừng; xe đứng yên,
+ * Motion_SetOriginISR vừa chốt hướng lưới) */
+static void Main_OdoFromMaze(void)
+{
+#if ODO_ENABLE
+    uint8_t x, y, h;
+    Maze_GetPose(&x, &y, &h);
+    Odo_SetCell(x, y, h, Maze_AtBackWall() ? BACK_FWD_MM : 0.0f);
+#endif
+}
+/* 13/12/2026: in tư thế odometry (xe ĐỨNG YÊN) để kiểm chứng trên xe thật. So với ô + hướng bộ giải đang tin (tâm ô, hoặc
+ * lùi BACK_FWD_MM nếu đang áp tường sau): lệch dx / dy / dth là sai số odometry NẾU xe thật đứng đúng tâm ô -> đo thước
+ * vị trí thật của xe so với tâm ô để biết phần nào là sai odometry, phần nào là xe lệch thật. "tho" = cùng tích phân
+ * nhưng không hiệu chỉnh (so xem các nguồn sửa có ích không). Dòng 2: độ bất định, tỉ lệ quãng học được (gợi ý đường kính
+ * bánh), số lần sửa mỗi nguồn (cộng dồn từ lúc bật nguồn) */
+static void Main_OdoPrint(const char *tag)
+{
+#if ODO_ENABLE && ODO_PRINT
+    uint8_t cx, cy, h;
+    float x, y, th, rx, ry, sx, sy;
+    if (!Odo_IsValid()) {
+        return;
+    }
+    Maze_GetPose(&cx, &cy, &h);
+    Odo_GetPose(&x, &y, &th);
+    Odo_GetRaw(&rx, &ry);
+    Odo_GetSigma(&sx, &sy);
+    {
+        static const float ux[4] = { 0.0f, 1.0f, 0.0f, -1.0f };    /* Bắc Đông Nam Tây */
+        static const float uy[4] = { 1.0f, 0.0f, -1.0f, 0.0f };
+        const float back = Maze_AtBackWall() ? BACK_FWD_MM : 0.0f;
+        const float ex = 180.0f * (float)cx - back * ux[h & 3U];
+        const float ey = 180.0f * (float)cy - back * uy[h & 3U];
+        float dth = th - (90.0f - 90.0f * (float)(h & 3U));
+        const float sc = Odo_GetScale();
+        while (dth >= 180.0f) dth -= 360.0f;
+        while (dth < -180.0f) dth += 360.0f;
+        snprintf(hsm_msg, sizeof(hsm_msg),
+                 "ODO %s o(%u,%u) %s%s: x %.1f y %.1f th %.1f | lech dx %+.1f dy %+.1f dth %+.1f | tho dx %+.1f dy %+.1f\r\n",
+                 tag, (unsigned)cx, (unsigned)cy, MM_DirName(h), (back > 0.0f) ? " ap tuong sau" : "", (double)x, (double)y,
+                 (double)th, (double)(x - ex), (double)(y - ey), (double)dth, (double)(rx - ex), (double)(ry - ey));
+        Main_Print(hsm_msg);
+        snprintf(hsm_msg, sizeof(hsm_msg),
+                 "ODO sig %.1f/%.1f ty le %.4f (D banh ~%.2f mm) | sua doc %lu truoc %lu sau %lu ngang %lu bo %lu\r\n",
+                 (double)sx, (double)sy, (double)sc, (double)(0.5f * (WHEEL_DIAMETER_L + WHEEL_DIAMETER_R) * sc),
+                 (unsigned long)odo_fix_n[ODO_FIX_ALONG], (unsigned long)odo_fix_n[ODO_FIX_FRONT],
+                 (unsigned long)odo_fix_n[ODO_FIX_BACK], (unsigned long)odo_fix_n[ODO_FIX_LAT],
+                 (unsigned long)odo_fix_n[ODO_FIX_REJECT]);
+        Main_Print(hsm_msg);
+    }
+#else
+    (void)tag;
+#endif
+}
 static const char *Err_Name(uint8_t e)
 {
     static const char *const names[] = { "?", "phan cung (IMU / dong co)", "cho xuat phat qua 20s (xe chua nam yen / tay con che)",
@@ -1072,10 +1135,10 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                     g_robot.mode2_algo = algo;
                     if (n == (uint8_t)MODE_2) {
                         snprintf(hsm_msg, sizeof(hsm_msg),
-                                 "Che trai 2, phai %u: CHOT MODE 2 (tang %u: %s) -> cho IR trai chon toc do (1=1.5, 2=2.0, 3=2.5 m/s)\r\n",
+                                 "Che trai 2, phai %u: CHOT MODE 2 (tang %u: %s) -> cho IR trai chon toc do 3s (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)\r\n",
                                  (unsigned)nr, (unsigned)algo, MM_Mode2AlgoName(algo));
                         Main_Print(hsm_msg);
-                        MM_Beep_Confirm();         /* Tiếng bíp dài báo chốt cấu hình MODE 2, sau đó đứng đợi tốc độ */
+                        MM_Beep_Confirm();         /* Tiếng bíp dài báo chốt cấu hình MODE 2, sau đó chờ chọn tốc độ 3 s */
                     } else if (n == (uint8_t)MODE_3) {
                         snprintf(hsm_msg, sizeof(hsm_msg), "Che trai 3, phai 1: MODE 3 (%s - DA XAC NHAN)\r\n",
                                  MM_ModeName(n));
@@ -1088,21 +1151,28 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                     }
                 }
             } else {
-                /* Giai đoạn 1: MODE 2 chọn tốc độ chạy nhanh bằng mắt IR trái (1 = 1.5, 2 = 2.0, 3 = 2.5 m/s) */
+                /* Giai đoạn 1: MODE 2 chọn tốc độ chạy nhanh bằng mắt IR trái (0 = 1.0 mặc định, 1 = 1.5, 2 = 2.0, 3 = 2.5 m/s) */
                 const uint8_t ns = g_robot.ui_count;
-                if ((ns < 1U) || (ns > 3U)) {
+                if (ns > 3U) {
                     snprintf(hsm_msg, sizeof(hsm_msg),
-                             "MODE 2 chon toc do: che trai %u lan -> KHONG HOP LE (1=1.5, 2=2.0, 3=2.5 m/s)\r\n",
+                             "MODE 2 chon toc do: che trai %u lan -> KHONG HOP LE (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)\r\n",
                              (unsigned)ns);
                     Main_Print(hsm_msg);
                     Robot_RequestError(ERR_UI_INVALID);
                     main_step_sent = true;
                 } else {
-                    const float spd = (ns == 1U) ? MODE2_SPEED_1_MMS
-                                                 : ((ns == 2U) ? MODE2_SPEED_2_MMS : MODE2_SPEED_3_MMS);
+                    const float spd = (ns == 0U) ? MODE2_SPEED_DEFAULT_MMS
+                                                 : ((ns == 1U) ? MODE2_SPEED_1_MMS
+                                                               : ((ns == 2U) ? MODE2_SPEED_2_MMS : MODE2_SPEED_3_MMS));
                     g_robot.mode2_speed_mms = spd;
-                    snprintf(hsm_msg, sizeof(hsm_msg), "MODE 2 toc do: %.1f m/s (che trai %u lan) -> chuan bi chay\r\n",
-                             (double)(spd * 0.001f), (unsigned)ns);
+                    if (ns == 0U) {
+                        snprintf(hsm_msg, sizeof(hsm_msg),
+                                 "MODE 2 toc do: %.1f m/s (mac dinh, khong chon) -> chuan bi chay\r\n",
+                                 (double)(spd * 0.001f));
+                    } else {
+                        snprintf(hsm_msg, sizeof(hsm_msg), "MODE 2 toc do: %.1f m/s (che trai %u lan) -> chuan bi chay\r\n",
+                                 (double)(spd * 0.001f), (unsigned)ns);
+                    }
                     Main_Print(hsm_msg);
                 }
             }
@@ -1144,8 +1214,10 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                     Robot_RequestError(ERR_NO_PATH);
                     break;
                 }
+                Main_OdoFromMaze();
             } else if (prev == ST_PAUSE_RESUMING) {
                 Maze_OnResume();
+                Main_OdoFromMaze();
             } else if (g_robot.last_motion_result == MRES_RECOVER) {
                 /* MODE 1 / 3 lỗi chuyển động: xe đang phanh, chờ đứng yên rồi bộ giải chốt ô / xóa MAZE_RECOVER_CELLS ô / dò tiếp */
                 snprintf(hsm_msg, sizeof(hsm_msg), "MODE %u LOI: %s -> khong dung, xoa 5 o ghi gan nhat, do tiep (lan %u/%u)\r\n",
@@ -1177,12 +1249,14 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
         break;
     case ST_RUN_CHECKPOINT:
         if (entered) {
+            Main_OdoPrint("CHECKPT");              /* Xe đứng yên (lần dừng đầu sau khi qua đích), trước khi ghi Flash */
             MM_Save_Map(FLASH_SAVE_GOAL);          /* Dò map chạm đích: lưu rồi đi tiếp */
             Main_StepDone();
         }
         break;
     case ST_RUN_GOAL_BEEP:
         if (entered) {
+            Main_OdoPrint("DICH");                 /* Trước khi kêu: còi chạy theo vòng chính, in giữa chừng sẽ kéo dài tiếng */
             MM_Beep_Goal();
         } else if (MM_Buzzer_Busy() == 0U) {
             if (!main_step_sent) {
@@ -1199,6 +1273,7 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                 MM_Save_Map(FLASH_SAVE_EXPLORED);  /* Dò xong (MODE 1 / 3). MODE 2 về nhà: map không đổi, không ghi */
             }
             Main_Print("Xong luot: da ve o xuat phat\r\n");
+            Main_OdoPrint("VE NHA");
             if (FEAT_IS_ON(FEAT_UART_TELEMETRY) && FEAT_IS_ON(FEAT_MAZE_LOG)) {   /* Tự gửi: chỉ khi bật log ('L') */
                 Maze_SendMap();
             }
@@ -1228,6 +1303,7 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                      ((why & FAULT_ENC_SLIP) != 0U) ? "banh mat tai" : "", (unsigned)x, (unsigned)y, MM_DirName(h),
                      (unsigned)(PAUSE_STILL_MS / 1000U));
             Main_Print(hsm_msg);
+            Main_OdoPrint("TAM DUNG");             /* Tư thế lúc bị ngắt (so với ô bộ giải vừa chốt) */
             if ((why & FAULT_CRASHED) != 0U) {     /* Số liệu va chạm để hiệu chỉnh ngưỡng */
                 CollisionEvent ev;
                 if (Collision_GetEvent(&ev) != 0U) {
@@ -1261,6 +1337,7 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                 Trace_Dump();                      /* Các cờ / trạng thái gần nhất trước lỗi (robot_hsm.h HSM_TRACE_*) */
             }
             if (run_active) {
+                Main_OdoPrint("LOI");
                 if (g_robot.run_mode != (uint8_t)MODE_2) {
                     MM_Save_Map(FLASH_SAVE_ERROR); /* MODE 2 bản đồ cố định: không ghi đè Flash khi lỗi */
                 }

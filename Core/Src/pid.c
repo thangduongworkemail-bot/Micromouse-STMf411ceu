@@ -20,6 +20,7 @@
 #include <string.h>         // memset, strlen, memcpy (Straight_Test)
 #include <stdarg.h>         // va_list (Straight_Test in qua USB)
 #include "mode_manager.h"   // BUZZER_PORT / BUZZER_PIN, UI_IR_* (còi, nút IR trái của Straight_Test / Curve_Test)
+#include "odometry.h"       // 13/12/2026: tư thế hệ mê cung chạy song song (ODO_*_ISR; bản test: macro rỗng)
 #if APP_TESTS
 #include "hw_tests.h"       // Vùng đệm chung của bài test (hw_tests_motion.inc ở cuối file)
 #endif
@@ -508,9 +509,11 @@ static void Motor_Sensors_Update(int16_t delta_left, int16_t delta_right)
     dist_right_mm += raw_right * CONTROL_DT;
     float d_center = 0.5f * (raw_left + raw_right) * CONTROL_DT;
     if (d_center != 0.0f) {               // Vị trí ước lượng: tâm xe đi d_center theo hướng gyro
-        float h = Robot_Heading() * DEG2RAD;
-        odo_x_mm += d_center * cosf(h);
-        odo_y_mm += d_center * sinf(h);
+        const float h  = Robot_Heading() * DEG2RAD;
+        const float ch = cosf(h), sh = sinf(h);
+        odo_x_mm += d_center * ch;
+        odo_y_mm += d_center * sh;
+        ODO_PREDICT_ISR(d_center, ch, sh);    // 13/12/2026: tư thế hệ mê cung (odometry.c), dùng lại cos / sin
     }
 
     // 1c. Lọc nhiễu IR (vòng ngoài dùng để dừng trước tường / tránh tường bên / căn tường)
@@ -1481,6 +1484,11 @@ static float Wall_CenterOffset(float v, float front_mm, float s_grid, uint8_t us
         } else {
             err_mm = fminf(er, WALL_CENTER_PULL_MAX_MM);    // Kéo lại gần vách phải tối đa PULL_MAX
         }
+        // 13/12/2026: odometry nhận lệch ngang ĐO ĐƯỢC (không kẹp PULL_MAX) ở mắt bên, chỉ khi đi thẳng vuông góc
+        if ((use_phase_gate != 0U) && (straight_diag_mode == 0U)) {
+            ODO_LAT_FIX_ISR((st_l && st_r) ? (0.5f * (el + er)) : (st_l ? el : er), Robot_Heading() - heading_target,
+                            heading_target);
+        }
     }
     wall_center_e += (CONTROL_DT / (WALL_CENTER_TAU_S + CONTROL_DT)) * (err_mm - wall_center_e);
 #if POST_CENTER_ENABLE
@@ -1905,6 +1913,8 @@ static float   cv_wff_f;                 // Vận tốc góc mẫu đã lọc nh
 static uint8_t cv_checked, cv_blocked, cv_settled, cv_side_prev, cv_edge_seen;
 static float   cv_s_edge, cv_edge_corr;
 static float   cv_check_ir = 0.0f, cv_check_thr = 0.0f;   // Mép thân - vách phía rẽ (mm) + ngưỡng lúc kiểm (báo cáo)
+static uint8_t cv_ref_why = 0U, cv_ref_emg = 0U;          // Lý do Motion_ChainCurve từ chối (0:BRAKE/FEAT, 1:EXIT, 2:LATE, 3:FAST)
+static float   cv_ref_room = 0.0f;                        // Quãng còn lại tới đầu cung lúc từ chối (mm)
 static float   cv_enc0, cv_gyro0;        // Lúc vào cung: góc theo encoder / gyro (độ) -> cv_slip lúc ra cung
 static float   cv_v_app;                 // Pha A: trần tốc độ tiếp cận (rồi hãm theo sqrt về cv_v_entry ở đầu cung)
 static uint8_t cv_chain = 0;             // 1: cua nối từ đoạn thẳng (Move_Straight_ChainTurn), ra cung thì đi thẳng tiếp
@@ -2867,6 +2877,7 @@ static void Back_Update(float head_err)
     Motor_SetPWM(0, 0);                                   // BA_SETTLE
     if (++ba_settle_ticks >= BACK_SETTLE_MS / 2) {
         ba_h_end      = Robot_Heading();
+        ODO_ALONG_FIX_ISR(-BACK_FWD_MM, heading_target, ODO_FIX_BACK);   // Đuôi áp tường: trục cách tâm ô BACK_FWD_MM
         MFIN(MOTION_OK, EVT_PHASE_DONE, MRES_DONE);          // HSM: ST_ALIGN_BACK_PUSH -> ST_ALIGN_BACK_ZERO
     }
 }
@@ -3135,6 +3146,9 @@ static void Motion_Update(void)
             {
                 const float dp_corr = DiagPost_Update(traveled, v_meas_avg);
                 if (dp_corr != 0.0f) {
+                    // Odometry: sai số ĐẦY ĐỦ dp_corr / DIAG_POST_GAIN; pha chéo thật = u - sai số + nửa bước (trụ ở pha 0)
+                    ODO_ALONG_FIX_ISR(traveled - straight_diag_edge_off - dp_corr / DIAG_POST_GAIN + 0.5f * DIAG_STEP_MM,
+                                      heading_target, ODO_FIX_DIAG);
                     move_start_mm        += dp_corr;
                     q_next_origin_mm     += dp_corr;
                     traveled             -= dp_corr;
@@ -3151,6 +3165,7 @@ static void Motion_Update(void)
                     q_next_origin_mm += pe_corr;
                     traveled         -= pe_corr;
                     SideWallHold_Shift(pe_corr);
+                    ODO_ALONG_FIX_ISR(traveled + straight_pe_off_mm, heading_target, ODO_FIX_ALONG);   // Pha dọc vừa sửa (PostEdge)
                 }
             }
             // Theo dõi vách bên ô k theo quãng (bộ giải đọc ở điểm đọc; 12/12/2026 cửa sổ 140 -> 105 mm, không còn cột đơn lẻ)
@@ -3163,6 +3178,7 @@ static void Motion_Update(void)
                     q_next_origin_mm += ff_corr;
                     traveled         -= ff_corr;
                     SideWallHold_Shift(ff_corr);
+                    ODO_ALONG_FIX_ISR(traveled + straight_pe_off_mm, heading_target, ODO_FIX_FRONT);   // Pha dọc vừa sửa (FrontFix)
                 }
             }
         }
@@ -3421,6 +3437,7 @@ static uint32_t Straight_Prepare(float dist_mm, float speed_mms)
     straight_diag_s_prev = 0.0f;
     straight_chain_next = 0U;
     q_chain_active      = 0U;
+    cv_ref_why          = 0U;
     PostEdge_Reset();
     // Thời gian tính theo tốc độ <= STRAIGHT_VLIM_MIN_MMS: đặt quá sức động cơ thì xe chạy chậm hơn số đặt, không bị
     // cắt ngang
@@ -3940,6 +3957,7 @@ void Motion_SetOriginISR(void)
     odo_x_mm = 0.0f;
     odo_y_mm = 0.0f;
     heading_set = 1;
+    ODO_ORIGIN_ISR(heading_grid_ref);         // Odometry hệ mê cung: chốt hướng lưới, luồng chính đặt ô (Odo_SetCell)
 }
 // ST_STRAIGHT_CRUISE từ ST_RUN_DECIDE. Trả giới hạn thời gian (ms) như Straight_Prepare.
 // start_off_mm (11/12/2026): trục đang ở TRƯỚC tâm ô bắt đầu chừng này (áp đuôi tường sau: BACK_FWD_MM) -> gốc dời lên
@@ -3964,6 +3982,7 @@ uint32_t Motion_LoadStraight(float dist_mm, float speed_mms, float slow_mm, floa
     straight_diag_s_prev = 0.0f;
     straight_chain_next = 0U;
     q_chain_active      = 0U;
+    cv_ref_why          = 0U;
     PostEdge_Reset();
     Motion_ResetMech();
     // Quãng thật phải chạy = dist_mm + start_off_mm (từ tường sau): tính cả vào giới hạn thời gian, không quá giờ giả
@@ -4014,7 +4033,12 @@ uint8_t Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm, uint8_t wi
     kind = (emg != 0U) ? CV_KIND_EMG : (wide != 0U) ? CV_KIND_WIDE : CV_KIND_NORMAL;
     {
         const float D_out = (kind == CV_KIND_EMG) ? cv_D_emg_out : (kind == CV_KIND_WIDE) ? cv_D_wide : cv_D_auto;
-        if (dir == 0 || exit_mm < D_out || move_target_mm <= 0.0f) return 0;
+        if (dir == 0 || exit_mm < D_out || move_target_mm <= 0.0f) {
+            cv_ref_why  = 1U;
+            cv_ref_emg  = (uint8_t)(kind == CV_KIND_EMG);
+            cv_ref_room = 0.0f;
+            return 0;
+        }
     }
     {
         const float D_in       = (kind == CV_KIND_EMG) ? cv_D_emg_in : (kind == CV_KIND_WIDE) ? cv_D_wide : cv_D_auto;
@@ -4030,9 +4054,13 @@ uint8_t Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm, uint8_t wi
         // 12/12/2026: force (dò map MODE 1 / 3, solving_maze.h MAZE_EXPLORE_FORCE_CURVE): quá nhanh vẫn nhận, đoạn tiếp
         // cận hãm hết mức rồi vào cung (có thể nhanh hơn bảng). Lệnh tới quá trễ (room < room_min) vẫn từ chối
         if (room < room_min || ((too_fast != 0U) && (force == 0U))) {
+            cv_ref_why  = (room < room_min) ? 2U : 3U;
+            cv_ref_emg  = (uint8_t)(kind == CV_KIND_EMG);
+            cv_ref_room = room;
             if (kind == CV_KIND_EMG) curve_emg_refused_n++;
             return 0;
         }
+        cv_ref_why = 0U;
         if (too_fast != 0U) curve_force_fast_n++;
         if (kind == CV_KIND_EMG) curve_emg_n++;
         Curve_Setup(dir, move_start_mm, corner_mm, exit_mm, vt, move_speed_mms, kind);
@@ -4046,6 +4074,15 @@ uint8_t Motion_ChainCurve(int8_t dir, float corner_mm, float exit_mm, uint8_t wi
     mo_settle_ticks = 0;
     motor_pid_enable = 1;
     return 1;
+}
+void Motion_GetCurveDiag(uint8_t *ref_why, uint8_t *ref_emg, float *ref_room_mm,
+                         uint8_t *blk_emg, float *blk_ir_mm)
+{
+    if (ref_why != NULL)     *ref_why     = cv_ref_why;
+    if (ref_emg != NULL)     *ref_emg     = cv_ref_emg;
+    if (ref_room_mm != NULL) *ref_room_mm = cv_ref_room;
+    if (blk_emg != NULL)     *blk_emg     = cv_emg;
+    if (blk_ir_mm != NULL)   *blk_ir_mm   = cv_check_ir;
 }
 // ST_CURVE_ENTRY từ ST_RUN_DECIDE (đứng yên ở tâm ô): như Smooth_Turn_Begin. 0: không đủ chỗ
 uint8_t Motion_LoadCurve(int8_t dir, float approach_mm, float exit_mm, float v_turn_mms, float v_max_mms)
@@ -4067,6 +4104,7 @@ uint8_t Motion_LoadCurve(int8_t dir, float approach_mm, float exit_mm, float v_t
 void Motion_LoadChainExit(void)
 {
     Curve_ChainExitParams();
+    cv_ref_why           = 0U;
     straight_brake       = 0;
     straight_arrived_evt = 0;
     mech_done            = 0;
