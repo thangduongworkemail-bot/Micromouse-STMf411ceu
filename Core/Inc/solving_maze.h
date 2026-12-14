@@ -52,7 +52,7 @@
  * Bản đồ mê cung nhỏ ghi đè bản đồ trong Flash (sector 7) như MODE 3 bình thường.
  * !!! ĐẶT MAZE_SMALL_TEST = 0 KHI THI (đích 4 ô tâm) !!! */
 #ifndef MAZE_SMALL_TEST
-#define MAZE_SMALL_TEST           1
+#define MAZE_SMALL_TEST           0
 #endif
 #if (MAZE_SMALL_TEST != 0)
 #ifndef MAZE_GOAL_X_LO
