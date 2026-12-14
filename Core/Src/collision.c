@@ -93,10 +93,14 @@ void Collision_Init(void)
     collision_detected = 0U;
 }
 
-uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3], float dt, uint8_t armed)
+uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3], float dt, uint8_t armed, float a_cmd_g)
 {
     float m[3], d[3], dx, dy, jx, jy;
     const float kb = dt / (COLLISION_BASE_TAU_S + dt);
+    const float cmd_g = (a_cmd_g > 0.0f) ? a_cmd_g : 0.0f;
+    const float thr_d = COLLISION_THRESHOLD_G + cmd_g;
+    const float thr_quiet = COLLISION_QUIET_G + cmd_g;
+    const float thr_dv = COLLISION_DV_THRESHOLD_MS + cmd_g * CL_G_MS2 * ((float)COLLISION_WINDOW_SAMPLES * dt);
     uint8_t hit, event = 0U;
 
     /* 1. Trung vị 3 mẫu (mẫu đầu: điền đầy, nền = mẫu đầu -> không có quá độ lúc khởi động) */
@@ -125,7 +129,7 @@ uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3
     jy = dy - cl_hy[cl_hi];
     cl_j = sqrtf(jx * jx + jy * jy);
     /* 4. Cửa sổ trượt: số mẫu vượt ngưỡng + tổng gia tốc x dt (DV) */
-    hit = (cl_d >= COLLISION_THRESHOLD_G) ? 1U : 0U;
+    hit = (cl_d >= thr_d) ? 1U : 0U;
     cl_pulses = (uint8_t)(cl_pulses - cl_wp[cl_wi] + hit);
     cl_wx[cl_wi] = dx * dt;
     cl_wy[cl_wi] = dy * dt;
@@ -143,7 +147,7 @@ uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3
         cl_jerk_age++;
     }
     /* 5. Bình thường / đợt bất thường / khóa sau 1 lần báo */
-    if (cl_d < COLLISION_QUIET_G) {
+    if (cl_d < thr_quiet) {
         if (cl_quiet < 0xFFFFU) cl_quiet++;
     } else {
         cl_quiet = 0U;
@@ -160,7 +164,7 @@ uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3
     /* 6. Xác nhận: đủ mẫu vượt ngưỡng + có khởi đầu đột ngột + mất đủ vận tốc, trong cùng cửa sổ */
     if ((COLLISION_ENABLE != 0) && armed && cl_rearmed && (cl_n >= COLLISION_WINDOW_SAMPLES)
         && (cl_pulses >= COLLISION_CONFIRM_SAMPLES) && (cl_jerk_age < COLLISION_WINDOW_SAMPLES)
-        && (cl_dv >= COLLISION_DV_THRESHOLD_MS)) {
+        && (cl_dv >= thr_dv)) {
         collision_detected = 1U;
         cl_ev.count++;
         cl_ev.t_ms    = HAL_GetTick();
@@ -171,7 +175,7 @@ uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3
         cl_rearmed = 0U;
         event = 1U;
     }
-    /* 7. Log hiệu chỉnh: lớn nhất từ lần in trước + dạng sóng quanh lần đầu D >= COLLISION_QUIET_G lúc armed */
+    /* 7. Log hiệu chỉnh: lớn nhất từ lần in trước + dạng sóng quanh lần đầu D >= thr_quiet lúc armed */
     if (cl_d > cl_pk_d) cl_pk_d = cl_d;
     if (cl_j > cl_pk_j) cl_pk_j = cl_j;
     if (cl_dv > cl_pk_dv) cl_pk_dv = cl_dv;
@@ -183,7 +187,7 @@ uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3
         r->dv_mms = CL_Sat16(cl_dv * 1000.0f);
         r->flags  = (uint8_t)((armed ? 1U : 0U) | (uint8_t)(hit << 1) | (uint8_t)(event << 2));
         cl_log_w = (uint16_t)((cl_log_w + 1U) % CL_LOG_N);
-        if ((cl_log_state == 0U) && armed && (cl_n >= COLLISION_WINDOW_SAMPLES) && (cl_d >= COLLISION_QUIET_G)) {
+        if ((cl_log_state == 0U) && armed && (cl_n >= COLLISION_WINDOW_SAMPLES) && (cl_d >= thr_quiet)) {
             cl_log_state = 1U;
             cl_log_post  = COLLISION_LOG_POST;
             cl_log_t0    = HAL_GetTick();

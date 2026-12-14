@@ -36,18 +36,20 @@
 
 #include <stdint.h>
 
-/* ===== CẤU HÌNH (đơn vị: g, m/s, mẫu = 2 ms ở 500 Hz, ms) ===== */
+/* ===== CẤU HÌNH (đơn vị: g, m/s, mẫu = 2 ms ở 500 Hz, ms) =====
+ * 14/12/2026: nâng từ mức xe cũ (<= 0.2 g) lên khớp xe MODE 2 MPROF_RUN (đề-pa 0.51 g, phanh 0.46 g, cua 0.41 g,
+ * hợp lực cua+hãm tới ~0.62 g) và cộng thêm gia tốc đặt a_cmd_g trong Collision_Update() để tuyệt đối không báo
+ * va chạm giả khi cua gắt / tăng phanh mạnh, trong khi đâm tường thật (2.5-6 g, DV >= 0.5 m/s) vẫn khóa ngay. */
 #define COLLISION_ENABLE            1         /* 0: chỉ tính + ghi log, không báo va chạm (dùng khi hiệu chỉnh) */
 #define COLLISION_BASE_TAU_S        0.5f      /* Hằng số thời gian của nền (s): dài hơn xung va chạm (10-40 ms) nhiều */
-#define COLLISION_THRESHOLD_G       0.6f      /* D: gia tốc động ngang (g) để tính 1 mẫu "vượt ngưỡng" */
+#define COLLISION_THRESHOLD_G       1.20f     /* D nền: gia tốc động ngang vượt mức này (+ a_cmd_g) = 1 mẫu va chạm */
 #define COLLISION_JERK_LAG_SAMPLES  5U        /* J so với mẫu cách chừng này (5 = 10 ms) */
-#define COLLISION_JERK_THRESHOLD_G  0.3f      /* J: thay đổi gia tốc động ngang trong COLLISION_JERK_LAG_SAMPLES mẫu (g) */
-#define COLLISION_DV_THRESHOLD_MS   0.12f     /* DV: vận tốc ngang bị mất trong cửa sổ (m/s) */
+#define COLLISION_JERK_THRESHOLD_G  0.85f     /* J: độ giật gia tốc ngang trong 10 ms (g; chuyển tiếp SS180 ~0.4-0.55 g) */
+#define COLLISION_DV_THRESHOLD_MS   0.30f     /* DV nền: vận tốc ngang mất trong 40 ms (+ a_cmd_g*g*0.04 s) */
 #define COLLISION_WINDOW_SAMPLES    20U       /* Cửa sổ xác nhận (20 mẫu = 40 ms) */
-#define COLLISION_CONFIRM_SAMPLES   3U        /* Số mẫu D >= COLLISION_THRESHOLD_G cần có trong cửa sổ */
+#define COLLISION_CONFIRM_SAMPLES   3U        /* Số mẫu D >= ngưỡng cần có trong cửa sổ */
 #define COLLISION_COOLDOWN_MS       500U      /* Sau 1 lần báo: không báo lại ít nhất chừng này */
-#define COLLISION_QUIET_G           0.3f      /* D dưới mức này = bình thường (mở lại sau cooldown); từ mức này: bắt đầu
-                                                 ghi log dạng sóng (Collision_LogPrint) */
+#define COLLISION_QUIET_G           0.65f     /* D dưới mức này (+ a_cmd_g) = bình thường (cho phép rearm sau cua) */
 #define COLLISION_LOG_PRE           50U       /* Log dạng sóng: số mẫu trước lúc bắt đầu ghi (100 ms) */
 #define COLLISION_LOG_POST          100U      /* ... và sau đó (200 ms) */
 
@@ -64,9 +66,10 @@ typedef struct {
 extern volatile uint8_t collision_detected;   /* 1: có va chạm chưa được tầng trên xử lý (đọc qua Collision_Detected) */
 void    Collision_Init(void);     /* Xóa trạng thái (MPU6500_Setup gọi) */
 /* GỌI TRONG NGẮT (callback I2C, mỗi mẫu IMU mới): a_g = gia tốc 3 trục chip (g), e1 / e2 = 2 trục nằm ngang (vector
- * đơn vị, hệ chip), dt = thời gian từ mẫu trước (s), armed = 1 khi xe trên sàn + PID đang chạy.
+ * đơn vị, hệ chip), dt = thời gian từ mẫu trước (s), armed = 1 khi xe trên sàn + PID đang chạy, a_cmd_g = độ lớn gia
+ * tốc ngang+dọc đặt bởi bộ điều khiển (g, >= 0) để bù ngưỡng động khi cua/tăng/phanh mạnh.
  * Trả 1 đúng 1 lần cho mỗi va chạm được xác nhận (người gọi dừng xe), 0 còn lại */
-uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3], float dt, uint8_t armed);
+uint8_t Collision_Update(const float a_g[3], const float e1[3], const float e2[3], float dt, uint8_t armed, float a_cmd_g);
 uint8_t Collision_Detected(void);                    /* collision_detected: 1 = có va chạm chưa xử lý */
 uint8_t Collision_GetEvent(CollisionEvent *out);     /* Chép số liệu lần gần nhất; trả collision_detected */
 void    Collision_Clear(void);                       /* Tầng trên đã xử lý xong: xóa collision_detected */

@@ -206,6 +206,17 @@ int main(void)
   ADC_IR_Start();
   // 2. Động cơ: PWM TIM1/TIM5 + encoder TIM2/TIM3, động cơ ở trạng thái phanh (pid.c)
   Motor_Init();
+  // 2b. Phân cấp ưu tiên ngắt NVIC (14/12/2026, đặt trong USER CODE để CubeMX không ghi đè):
+  //   - SysTick = 0: luôn ngắt chồng được TIM9 -> triệt deadlock HAL_GetTick() nếu bus I2C kẹt trong MPU6500_Tick().
+  //   - TIM9 + DMA1_Stream0 + I2C1_EV + I2C1_ER = cùng mức 1: không chen ngang nhau (bảo toàn yaw_angle, imu_ticks,
+  //     robot_lifted dùng chung giữa TIM9 và callback I2C).
+  //   - OTG_FS (USB) = 3: không gây jitter cho vòng điều khiển 500 Hz khi cắm cáp USB.
+  HAL_NVIC_SetPriority(SysTick_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(TIM1_BRK_TIM9_IRQn, 1, 0);
+  HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 1, 0);
+  HAL_NVIC_SetPriority(I2C1_EV_IRQn, 1, 0);
+  HAL_NVIC_SetPriority(I2C1_ER_IRQn, 1, 0);
+  HAL_NVIC_SetPriority(OTG_FS_IRQn, 3, 0);
 #if APP_MAZE
   // 3a. HSM: dữ liệu trung tâm g_robot (trạng thái đầu ST_BOOT_HW_CHECK, động cơ khóa) trước khi bật ngắt
   Robot_FSM_Init();

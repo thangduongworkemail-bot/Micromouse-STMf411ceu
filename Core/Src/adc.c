@@ -113,6 +113,12 @@ uint16_t IR_L_ToRef(uint16_t l_raw)
 // IRL đã quy đổi theo bảng. 13/12/2026: thay trung vị 3 mẫu 2 ms + IIR 0.3 (trễ ~7-8 ms) -> trễ ~2.5-3 ms, nhiễu ít hơn
 static float    ir_filt[ADC_IR_CHANNELS];
 static uint8_t  ir_filt_ok = 0;
+// Cache khoảng cách mm tính đúng 1 lần mỗi chu kỳ 2 ms trong IR_Tick() (14/12/2026): tránh tra bảng / gọi powf() lặp
+// 4-6 lần trong cùng 1 tick TIM9. Khởi tạo mặc định "xa / không tường" an toàn trước tick 2 ms đầu tiên.
+static volatile float ir_mm_cache[ADC_IR_CHANNELS] = {
+    IR_FRONT_FAR_MM, IR_SIDE_FAR_MM, IR_SIDE_FAR_MM, IR_FRONT_FAR_MM
+};
+static volatile float ir_med_mm_cache[2] = { IR_SIDE_FAR_MM, IR_SIDE_FAR_MM };
 void IR_Tick(void)
 {
     for (uint32_t c = 0U; c < ADC_IR_CHANNELS; c++) {
@@ -132,6 +138,12 @@ void IR_Tick(void)
         ir_filt[c] += IR_FILT_K * (m - ir_filt[c]);
     }
     ir_filt_ok = 1;
+    ir_mm_cache[0]     = IR_FrontMM(ir_front_fl, ir_front_mm, IR_FRONT_TAB_N, ir_filt[0]);
+    ir_mm_cache[1]     = IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, (uint16_t)ir_filt[1]);
+    ir_mm_cache[2]     = IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, (uint16_t)ir_filt[2]);
+    ir_mm_cache[3]     = IR_FrontMM(ir_front_fr, ir_front_mm, IR_FRONT_TAB_N, ir_filt[3]);
+    ir_med_mm_cache[0] = IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, adc_value[1]);
+    ir_med_mm_cache[1] = IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, adc_value[2]);
 }
 float IR_FL_Filt(void) { return IR_FL_ToRef((uint16_t)ir_filt[0]); }
 float IR_FR_Filt(void) { return ir_filt[3]; }
@@ -178,10 +190,10 @@ static uint16_t IR_SideIRAt(const uint16_t *ir, const uint16_t *mm, uint32_t n, 
 }
 float IR_L_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, raw); }
 float IR_R_RawToMM(uint16_t raw) { return IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, raw); }
-float IR_L_MM(void) { return IR_SideMM(ir_side_l, ir_side_l_mm, IR_SIDE_L_N, (uint16_t)ir_filt[1]); }
-float IR_R_MM(void) { return IR_SideMM(ir_side_r, ir_side_r_mm, IR_SIDE_R_N, (uint16_t)ir_filt[2]); }
-float IR_L_MedMM(void) { return IR_L_RawToMM(IR_L_MedRaw()); }
-float IR_R_MedMM(void) { return IR_R_RawToMM(IR_R_MedRaw()); }
+float IR_L_MM(void)              { return ir_mm_cache[1]; }
+float IR_R_MM(void)              { return ir_mm_cache[2]; }
+float IR_L_MedMM(void)           { return ir_med_mm_cache[0]; }
+float IR_R_MedMM(void)           { return ir_med_mm_cache[1]; }
 // Mắt trước -> mm mũi xe - tường (bảng ir_front_fl / ir_front_fr / ir_front_mm đầu file, 03/12/2026). Nội suy tuyến tính
 static float IR_FrontMM(const uint16_t *ir, const uint16_t *mm, uint32_t n, float v)
 {
@@ -216,10 +228,10 @@ static uint16_t IR_FrontIRAt(const uint16_t *ir, const uint16_t *mm, uint32_t n,
 }
 float IR_FL_RawToMM(uint16_t raw) { return IR_FrontMM(ir_front_fl, ir_front_mm, IR_FRONT_TAB_N, (float)raw); }
 float IR_FR_RawToMM(uint16_t raw) { return IR_FrontMM(ir_front_fr, ir_front_mm, IR_FRONT_TAB_N, (float)raw); }
-float IR_FL_MM(void)              { return IR_FrontMM(ir_front_fl, ir_front_mm, IR_FRONT_TAB_N, ir_filt[0]); }
-float IR_FR_MM(void)              { return IR_FrontMM(ir_front_fr, ir_front_mm, IR_FRONT_TAB_N, ir_filt[3]); }
+float IR_FL_MM(void)              { return ir_mm_cache[0]; }
+float IR_FR_MM(void)              { return ir_mm_cache[3]; }
 float IR_F_RawToMM(float v)       { return IR_FrontMM(ir_front_fr, ir_front_mm, IR_FRONT_TAB_N, v); }
-float IR_F_MM(void)               { return fminf(IR_FL_MM(), IR_FR_MM()); }
+float IR_F_MM(void)               { return fminf(ir_mm_cache[0], ir_mm_cache[3]); }
 
 // ===== DEBUG =====
 //Hàm test LED

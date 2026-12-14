@@ -416,10 +416,26 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
             Lift_SetBasis();
         }
     }
-    // Va chạm (collision.c): cùng mẫu IMU này, chỉ xét khi xe trên sàn + PID đang chạy. Xác nhận -> khóa an toàn có sẵn
-    // (hủy chuyển động, phanh, Mode Manager tạm dừng "VA CHAM")
+    // Gia tốc do chính xe đặt (LIFT_GATE_* & bù ngưỡng động Collision_Update): dọc = đạo hàm vận tốc đặt tâm xe, ngang = v w
+    float a_cmd_g = 0.0f;
+    {
+        const float vref  = 0.5f * (ref_speed_left + ref_speed_right);
+        const float a_lng = (dt > 0.0f) ? (vref - lift_vref_prev) / dt : 0.0f;
+        const float a_lat = vref * (ref_speed_right - ref_speed_left) / TRACK_WIDTH_MM;
+        lift_vref_prev = vref;
+        if (motor_pid_enable) {
+            a_cmd_g = sqrtf(a_lng * a_lng + a_lat * a_lat) / 9810.0f;
+            if (a_cmd_g > 1.0f) a_cmd_g = 1.0f;
+        }
+        if (motor_pid_enable && (fabsf(a_lng) > LIFT_GATE_ACCEL_MMS2 || fabsf(a_lat) > LIFT_GATE_ACCEL_MMS2)) {
+            lift_gate_t = LIFT_GATE_HOLD_S;
+        } else if (lift_gate_t > 0.0f) {
+            lift_gate_t -= dt;
+        }
+    }
+    // Va chạm (collision.c): cùng mẫu IMU này, chỉ xét khi xe trên sàn + PID đang chạy, đã bù a_cmd_g khi tăng/phanh/cua mạnh
     if (Collision_Update(a, lift_e1, lift_e2, dt,
-                         (uint8_t)(collision_detect_enable && !robot_lifted && lift_ref_ok && motor_pid_enable)))
+                         (uint8_t)(collision_detect_enable && !robot_lifted && lift_ref_ok && motor_pid_enable), a_cmd_g))
         Lift_Lock(IMU_STATE_CRASHED);
 
     // Nghiêng: góc giữa gia tốc đã lọc và hướng "lên" lúc nằm trên sàn
@@ -448,19 +464,6 @@ static void Lift_Update(const volatile int16_t *raw, float rate_gx, float rate_g
     float w_up = rate_gx * lift_ref[0] + rate_gy * lift_ref[1] + rate_gz * lift_ref[2];
     lift_tilt_rate_dps = fabsf(rate_gx * lift_e1[0] + rate_gy * lift_e1[1] + rate_gz * lift_e1[2])
                        + fabsf(rate_gx * lift_e2[0] + rate_gy * lift_e2[1] + rate_gz * lift_e2[2]);
-
-    // Gia tốc do chính xe đặt (LIFT_GATE_*): dọc = đạo hàm vận tốc đặt tâm xe (ramp, đúng từng bước), ngang = v w
-    {
-        const float vref  = 0.5f * (ref_speed_left + ref_speed_right);
-        const float a_lng = (dt > 0.0f) ? (vref - lift_vref_prev) / dt : 0.0f;
-        const float a_lat = vref * (ref_speed_right - ref_speed_left) / TRACK_WIDTH_MM;
-        lift_vref_prev = vref;
-        if (motor_pid_enable && (fabsf(a_lng) > LIFT_GATE_ACCEL_MMS2 || fabsf(a_lat) > LIFT_GATE_ACCEL_MMS2)) {
-            lift_gate_t = LIFT_GATE_HOLD_S;
-        } else if (lift_gate_t > 0.0f) {
-            lift_gate_t -= dt;
-        }
-    }
 
     if (!robot_lifted) {
         // 1. Đang trên sàn: nghiêng nhiều / bị nâng lên / tay lật xe (lúc xe không tự quay nhanh), LIÊN TỤC
