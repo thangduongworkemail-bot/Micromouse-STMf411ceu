@@ -1450,10 +1450,10 @@ static uint8_t Wall_CenterSideStable(uint8_t side, float d, float s_grid, uint8_
     {
         uint8_t in_post_win = 0U;
         if (use_phase_gate != 0U) {
-            const int16_t k = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_EDGE_OFFSET_MM) / CURVE_CELL_MM);
+            const int16_t k = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_CENTER_PEAK_MM) / CURVE_CELL_MM);
             if (k >= 0) {
                 const float s_ref = (float)k * CURVE_CELL_MM
-                                  + ((side == 0U) ? POST_EDGE_OFFSET_L_MM : POST_EDGE_OFFSET_R_MM);
+                                  + ((side == 0U) ? POST_CENTER_PEAK_L_MM : POST_CENTER_PEAK_R_MM);
                 if (fabsf(s_grid - s_ref) <= WALL_CENTER_POST_WIN_MM) {
                     in_post_win = 1U;
                 }
@@ -1589,11 +1589,11 @@ static float PostCenter_Update(float v, float front_mm, float s_grid)
         return 0.0f;
     }
 
-    // Xác định ô k có cột gần nhất quanh s_grid (cột của ô k nằm sau tâm ô k khoảng POST_EDGE_OFFSET_L/R_MM)
-    const int16_t k = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_EDGE_OFFSET_MM) / CURVE_CELL_MM);
+    // Xác định ô k có cột gần nhất quanh s_grid (15/12/2026: đặt tâm quanh đỉnh cột POST_CENTER_PEAK_L/R_MM thay vì sườn xuống)
+    const int16_t k = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_CENTER_PEAK_MM) / CURVE_CELL_MM);
     if (k >= 0) {
-        const float s_ref_l = (float)k * CURVE_CELL_MM + POST_EDGE_OFFSET_L_MM;
-        const float s_ref_r = (float)k * CURVE_CELL_MM + POST_EDGE_OFFSET_R_MM;
+        const float s_ref_l = (float)k * CURVE_CELL_MM + POST_CENTER_PEAK_L_MM;
+        const float s_ref_r = (float)k * CURVE_CELL_MM + POST_CENTER_PEAK_R_MM;
         const float win_end = fmaxf(s_ref_l, s_ref_r) + POST_CENTER_WIN_HALF_MM;
         const float dl = IR_L_MM();
         const float dr = IR_R_MM();

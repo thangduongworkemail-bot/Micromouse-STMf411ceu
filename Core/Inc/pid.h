@@ -29,8 +29,10 @@ extern volatile uint8_t test_override_isr;
 //   lệch 2 bánh (gyro giữ thẳng mà bánh phải đi nhiều hơn x%) -> trái nhân (1 + x/200), phải nhân (1 - x/200)
 // 12/12/2026: hiệu chỉnh từ 2 lượt Wall_Scan_4Cells_Test liên tiếp (8/8 cặp cạnh trái/phải, lên/xuống cho chu kỳ
 //   2 ô = 381.6 mm thay vì 360.0 mm -> dư +6.0 %): 30.0 x 360.0 / 381.6 = 28.30 mm (hiệu dụng lăn trên sàn)
-#define WHEEL_DIAMETER_L      28.30f
-#define WHEEL_DIAMETER_R      28.30f
+// 15/12/2026: hiệu chỉnh từ 2 lượt Wall_Scan cột đơn liên tiếp (4 chuỗi L1/R1/L2/R2 ở 28.30 mm cho chu kỳ 174.60 +- 0.20 mm/ô
+//   thay vì 180.0 mm -> thiếu -3.00 %, -5.40 mm/ô): 28.30 x 180.0 / 174.60 = 29.17 mm -> đặt 29.15 mm
+#define WHEEL_DIAMETER_L      29.15f
+#define WHEEL_DIAMETER_R      29.15f
 // Động cơ mới (29/11/2026, người dùng: 70 xung / vòng). Là số TIM3/TIM2 đếm được khi bánh quay 1 vòng ở chế độ
 // encoder hiện tại. 01/12/2026 người dùng đổi CubeMX sang TIM_ENCODERMODE_TI12 (đếm cả 2 cạnh của 2 kênh A, B;
 // trước: TI1, chỉ kênh A = 70) -> 140. Kiểm trên giá kê cùng ngày: ở mọi mức duty vận tốc báo ra gấp 2.0 lần các lần
@@ -446,13 +448,16 @@ extern volatile uint8_t test_override_isr;
 // Khắc phục 3 bẫy vật lý đo được từ Wall_Scan Lần 4:
 //   (1) Cột đơn 12 mm phản xạ yếu hơn tường phẳng -> giữa ô đọc d_min ~56-59 mm (không so với 44 mm, chỉ đẩy ra khi < 46 mm)
 //   (2) Cột đơn vs cột tường ngang chênh ~5-10 mm -> cân 2 cột chỉ chạy khi |dR_min - dL_min| > POST_CENTER_PAIR_DB_MM (16 mm)
-//   (3) Đỉnh trái/phải lệch 8-21 mm do khác góc chiếu (24.0 vs 7.4 độ) -> chụp riêng cực tiểu dL_min, dR_min theo cửa sổ cột
-//       quanh POST_EDGE_OFFSET_L/R rồi mới chốt và xả mềm góc lái trong POST_CENTER_SPAN_MM (110 mm) của ô mở tiếp theo.
+//   (3) Đỉnh trái/phải lệch 5-8 mm do khác góc chiếu (24.0 vs 7.4 độ) -> chụp riêng cực tiểu dL_min, dR_min theo cửa sổ cột
+//       quanh tâm đỉnh cột thực POST_CENTER_PEAK_L/R_MM rồi mới chốt và xả mềm góc lái trong POST_CENTER_SPAN_MM (110 mm).
 #ifndef POST_CENTER_ENABLE
 #define POST_CENTER_ENABLE        1           // 1: bật chỉnh tâm nhẹ theo đỉnh cột trên hành lang mở; 0: tắt (so A/B)
 #endif
-#define POST_CENTER_WIN_HALF_MM   30.0f       // Cửa sổ quét quanh mốc cột mỗi bên +-30 mm (bắt cả cột đơn & cột tường ngang)
-#define POST_CENTER_DETECT_MM     78.0f       // Đỉnh cột hợp lệ phải đọc <= 78 mm (loại nền trống > 100 mm)
+#define POST_CENTER_PEAK_L_MM     3.5f        // 15/12/2026: tâm đỉnh cột đơn mắt TRÁI sau tâm ô k (+3.2 mm đo Wall_Scan, trước dùng sườn 18.7 mm)
+#define POST_CENTER_PEAK_R_MM     8.5f        // 15/12/2026: tâm đỉnh cột đơn mắt PHẢI sau tâm ô k (+8.5 mm đo Wall_Scan, trước dùng sườn 26.4 mm)
+#define POST_CENTER_PEAK_MM       (0.5f * (POST_CENTER_PEAK_L_MM + POST_CENTER_PEAK_R_MM))
+#define POST_CENTER_WIN_HALF_MM   30.0f       // Cửa sổ quét quanh đỉnh cột mỗi bên +-30 mm (bao trọn cột đơn & cột tường ngang)
+#define POST_CENTER_DETECT_MM     85.0f       // 15/12/2026: 78 -> 85 mm (Cột 3 Lượt 2 đọc 75 mm khi lệch trái; nền trống > 122 mm)
 #define POST_CENTER_PUSH_MM       46.0f       // Ngưỡng đẩy 1 phía: d_min < 46 mm -> xe đang dạt sát hàng cột, đẩy nhẹ ra
 #define POST_CENTER_PAIR_DB_MM    16.0f       // Vùng chết khi cân 2 đỉnh cột đối xứng (lọc sai lệch cột đơn vs tường ngang)
 #define POST_CENTER_MAX_ERR_MM    15.0f       // Kẹp lượng lệch ngang ước lượng từ cột tối đa +-15 mm
