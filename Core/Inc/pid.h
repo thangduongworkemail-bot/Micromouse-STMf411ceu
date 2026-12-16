@@ -162,7 +162,10 @@ extern volatile uint8_t test_override_isr;
 // Sàn của trần trên, cũng là ngưỡng "đặt nhanh hơn mức chắc chắn chạy tới" của Wall_SpeedLimit và tốc độ tính giới
 // hạn thời gian đoạn thẳng. Trước 30/11/2026 là MAX_SPEED_MMS (600); tách ra khi nâng MAX_SPEED_MMS
 #define STRAIGHT_VLIM_MIN_MMS 600.0f
-#define STRAIGHT_VLIM_RISE_MMS2 300.0f        // Nâng trần lại chậm (khâu Ka nhỏ) để không vọt bão hòa lại ngay
+#define STRAIGHT_VLIM_RISE_MMS2 300.0f        // BASE / SEARCH (MODE 1/3): nâng trần lại chậm để không vọt bão hòa
+#ifndef MP_RUN_VLIM_RISE_MMS2
+#define MP_RUN_VLIM_RISE_MMS2   500.0f        // MODE 2 (MPROF_RUN/MAX): hồi nhanh hơn sau xung lái (Ka*500 = +130 PWM < 200 headroom)
+#endif
 // PD GIỮ HƯỚNG (gyro MPU6500): dùng khi đi thẳng và khi đứng giữ hướng (Move_Straight với tốc độ 0).
 // Ra tốc độ sửa hướng w (độ/s) -> 2 bánh +-w*TRACK_WIDTH/2:
 //   w = KP*lệch - KD*tốc độ quay (gyro, lọc thông thấp HEADING_D_TAU_S)

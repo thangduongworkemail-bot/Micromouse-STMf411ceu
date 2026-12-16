@@ -789,6 +789,14 @@ static float Wall_SpeedLimit(float front_mm)
 {
     float v_max = move_speed_mms, v_min = WALL_APPROACH_MMS;
     if (front_mm >= WALL_SLOW_MM) return v_max;
+    if (MPROF_IS_RUN(mp_sel)) {
+        // 16/12/2026 (chỉ MODE 2 SPEED_RUN): đường bao hãm đúng theo gia tốc MP->decel_mms2, không trải cố định 114.5 mm
+        // -> không hãm sớm vô ích ở đoạn dừng tốc độ trung bình và không tạo bậc tụt tốc so với Stop_Profile tại 140 mm.
+        const float d_rem = fmaxf(front_mm - WALL_TARGET_MM, 0.0f);
+        const float v_phys = sqrtf(v_min * v_min + 2.0f * MP->decel_mms2 * d_rem);
+        return fminf(v_max, v_phys);
+    }
+    // BASE / SEARCH (MODE 1 / MODE 3 / lượt về): giữ nguyên 100 % công thức cũ để có biên an toàn cho tường bất ngờ
     // Đặt nhanh hơn STRAIGHT_VLIM_MIN_MMS: động cơ có thể không chạy tới move_speed_mms -> dựng đường hãm từ vận tốc đã
     // đạt thật. Dựng theo số đặt (vd 1000 trong khi xe chỉ chạy ~550) thì hãm quá muộn: mô phỏng đâm tường
     if (v_max > STRAIGHT_VLIM_MIN_MMS) v_max = fmaxf(STRAIGHT_VLIM_MIN_MMS, straight_vpeak);
@@ -804,15 +812,27 @@ static float Wall_SpeedLimit(float front_mm)
 // STRAIGHT_VLIM_RISE_MMS2 (mô phỏng 30/11/2026: trần 1600 trên 2 m chỉ đạt ~1080 mm/s)
 static float Straight_SpeedCeiling(void)
 {
-    const int32_t pl = (pwm_left  >= 0) ? pwm_left  : -pwm_left;
-    const int32_t pr = (pwm_right >= 0) ? pwm_right : -pwm_right;
+    const uint8_t is_run = (uint8_t)MPROF_IS_RUN(mp_sel);
+    int32_t p_chk;
+    if (is_run != 0U) {
+        // 16/12/2026 (chỉ MODE 2 SPEED_RUN): chỉ xét PWM cùng chiều di chuyển để không hạ trần giả khi đang phanh âm
+        const int32_t pl = (move_target_mm >= 0.0f) ? pwm_left  : -pwm_left;
+        const int32_t pr = (move_target_mm >= 0.0f) ? pwm_right : -pwm_right;
+        p_chk = (pl > pr) ? pl : pr;
+    } else {
+        // BASE / SEARCH (MODE 1 / MODE 3 / lượt về): giữ nguyên 100 % logic cũ
+        const int32_t pl = (pwm_left  >= 0) ? pwm_left  : -pwm_left;
+        const int32_t pr = (pwm_right >= 0) ? pwm_right : -pwm_right;
+        p_chk = (pl > pr) ? pl : pr;
+    }
     const uint8_t ramping = (0.5f * fabsf(target_speed_left + target_speed_right) -
                              0.5f * fabsf(ref_speed_left + ref_speed_right)) > 2.0f * Ramp_Limit() * CONTROL_DT;
+    const float rise = (is_run != 0U) ? MP_RUN_VLIM_RISE_MMS2 : STRAIGHT_VLIM_RISE_MMS2;
     float ref;
-    if (!ramping && (((pl > pr) ? pl : pr) >= (PWM_MAX - STRAIGHT_PWM_HEADROOM))) {
+    if (!ramping && (p_chk >= (PWM_MAX - STRAIGHT_PWM_HEADROOM))) {
         straight_vlim = fminf(straight_vlim, fmaxf(0.5f * fabsf(speed_left_mms + speed_right_mms), STRAIGHT_VLIM_MIN_MMS));
     } else {
-        straight_vlim = fminf(straight_vlim + STRAIGHT_VLIM_RISE_MMS2 * CONTROL_DT, move_speed_mms);
+        straight_vlim = fminf(straight_vlim + rise * CONTROL_DT, move_speed_mms);
     }
     ref = 0.5f * fabsf(ref_speed_left + ref_speed_right);
     if (ref > straight_vpeak) straight_vpeak = ref;
@@ -3459,7 +3479,11 @@ static void Motion_Update(void)
                     MFIN(MOTION_WALL, EVT_FRONT_WALL_STOP, MRES_FRONT_WALL);
                     return;
                 }
-                v = fminf(v, Wall_SpeedLimit(front_mm));
+                // 16/12/2026 (chỉ MODE 2 SPEED_RUN): đoạn nối cua run_queue[] không để Wall_SpeedLimit bóp tốc độ đầu cung
+                // trước tường ô góc (chốt phanh khẩn front_both_stop vẫn hoạt động); MODE 1/3 & đoạn dừng giữ nguyên.
+                if (!((straight_chain_next != 0U) && MPROF_IS_RUN(mp_sel))) {
+                    v = fminf(v, Wall_SpeedLimit(front_mm));
+                }
             }
             if (straight_diag_mode != 0U) {
                 // Chạy thẳng chéo: tắt Wall_FrameUpdate, Wall_CenterOffset & Wall_Avoid; giữ giữa kênh chéo bằng phản hồi
