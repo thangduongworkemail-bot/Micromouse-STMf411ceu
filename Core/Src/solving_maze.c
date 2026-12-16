@@ -85,7 +85,12 @@ static bool      rq_from_back = false;                  /* 1: run_queue[0] đã 
 static bool      rq_return_built = false;               /* 1: đã thử dựng hàng đợi Edge_Dijkstra cho pha RETURN */
 static uint8_t   rq_algo_req  = MAZE_M2_ALGO_DIJKSTRA;  /* Thuật toán MODE 2 được chọn qua nút ảo mắt phải (1 / 2 / 3) */
 static uint8_t   rq_algo_used = MAZE_M2_ALGO_FLOOD3D;   /* Thuật toán MODE 2 thực tế dùng sau khi biên dịch */
-static float     run_speed_mms = MAZE_RUN_SPEED_MMS;    /* Vận tốc thẳng tối đa MODE 2 (1500 / 2000 / 2500 mm/s) */
+static float     run_speed_mms = MAZE_RUN_SPEED_MMS;    /* Vận tốc thẳng tối đa MODE 2 (1000 / 1500 / 2000 / 2500 mm/s) */
+static uint8_t   run_tier     = MAZE_M2_TIER_STABLE;    /* Tầng chạy MODE 2: 1=Ổn định (MPROF_RUN), 2=Tối đa (MPROF_RUN_MAX) */
+static uint8_t Maze_RunProfile(void)
+{
+    return (run_tier == MAZE_M2_TIER_MAX) ? (uint8_t)MPROF_RUN_MAX : (uint8_t)MPROF_RUN;
+}
 static uint8_t   rq_start_x = 0U;
 static uint8_t   rq_start_y = 0U;
 static uint8_t   rq_start_h = DIR_N;
@@ -1181,7 +1186,8 @@ static void Ed_BuildCostTable(uint16_t cost_tab[EACT_COUNT], uint8_t prof_idx, f
         CURVE_SS90,      /* EACT_DIAG (không dùng) */
         CURVE_DS45,      CURVE_DS135,     CURVE_DD90
     };
-    const float v0 = fmaxf(fminf(vmax_mms, 1750.0f), 300.0f);  /* Vận tốc hành trình tham chiếu thực tế */
+    const float v0_cap = (prof_idx == MPROF_RUN_MAX) ? 1950.0f : 1750.0f;
+    const float v0 = fmaxf(fminf(vmax_mms, v0_cap), 300.0f);  /* Vận tốc hành trình tham chiếu thực tế */
     const float ad = fmaxf(HW_ProfDecel(prof_idx), 1000.0f);
     uint8_t a;
 
@@ -1462,7 +1468,38 @@ static bool RunQueue_EmitFromActs(uint8_t sx, uint8_t sy, uint8_t sh, bool from_
         {
             return false;
         }
+#if (MAZE_GOAL_DEEP_RUN != 0)
+        /* 16/12/2026 (MODE 2 SPEED_RUN): xuyên sâu qua các ô đích liên tiếp trống phía trước (vùng đích 2x2: +180 mm)
+         * để không phải giảm tốc sớm trước cửa đích; dừng an toàn tại tâm ô đích sâu nhất (-MAZE_STOP_SHORT_MM nếu có tường hậu) */
+        if (target_ph == MAZE_PHASE_SPEED_RUN)
+        {
+            uint8_t nx, ny;
+            while (Ed_CanStep(gx, gy, gd, &nx, &ny) && Cell_IsGoal(nx, ny))
+            {
+                acc_dist += MAZE_CELL_MM;
+                gx = nx;
+                gy = ny;
+                rq_stat_cells++;
+            }
+        }
+#endif
         acc_dist += 0.5f * MAZE_CELL_MM;
+#if (MAZE_GOAL_DEEP_RUN != 0)
+        if (target_ph == MAZE_PHASE_SPEED_RUN)
+        {
+            if (Map_HasWall(gx, gy, gd))
+            {
+                if (acc_dist > (MAZE_STOP_SHORT_MM + 10.0f))
+                {
+                    acc_dist -= MAZE_STOP_SHORT_MM;
+                }
+            }
+            else if (MAZE_GOAL_OPEN_EXTRA_MM > 0.0f)
+            {
+                acc_dist += MAZE_GOAL_OPEN_EXTRA_MM;
+            }
+        }
+#endif
         run_queue[rq_len] = (RunSeg_t){
             .kind             = (uint8_t)RSEG_STRAIGHT,
             .curve_type       = 0U,
@@ -1595,7 +1632,7 @@ __attribute__((unused)) static bool Edge_Dijkstra_PlanEx(uint8_t sx, uint8_t sy,
 __attribute__((unused)) static bool Edge_Dijkstra_Plan(void)
 {
     return Edge_Dijkstra_PlanEx(0U, 0U, DIR_N, (MAZE_START_AT_BACK_WALL != 0),
-                                MAZE_PHASE_SPEED_RUN, MPROF_RUN, run_speed_mms);
+                                MAZE_PHASE_SPEED_RUN, Maze_RunProfile(), run_speed_mms);
 }
 #endif
 
@@ -1788,7 +1825,7 @@ __attribute__((unused)) static bool Path_CompileDiagonal(void)
             u = v;
             idx = (uint16_t)(idx + nc);
         }
-        return RunQueue_EmitFromActs(0U, 0U, DIR_N, from_back, MAZE_PHASE_SPEED_RUN, MPROF_RUN, run_speed_mms, act_seq, act_n);
+        return RunQueue_EmitFromActs(0U, 0U, DIR_N, from_back, MAZE_PHASE_SPEED_RUN, Maze_RunProfile(), run_speed_mms, act_seq, act_n);
     }
 }
 
@@ -1876,6 +1913,16 @@ void Maze_SetSpeedRunSpeed(float speed_mms)
 float Maze_GetSpeedRunSpeed(void)
 {
     return run_speed_mms;
+}
+
+void Maze_SetSpeedRunTier(uint8_t tier)
+{
+    run_tier = (tier == MAZE_M2_TIER_MAX) ? MAZE_M2_TIER_MAX : MAZE_M2_TIER_STABLE;
+}
+
+uint8_t Maze_GetSpeedRunTier(void)
+{
+    return run_tier;
 }
 
 uint16_t Maze_GetRunQueueLen(void)
@@ -2111,8 +2158,37 @@ static void Straight_Send(void)
 
 /* Bắt đầu đoạn thẳng n ô từ tâm ô hiện tại (sau Flood_Fill). Rẽ 90 độ ở cuối đoạn không phải dừng: tới điểm đọc của ô
  * đó (Straight_Replan) xe nối cua cong luôn */
+/* Kéo dài thêm đoạn thẳng 4 hướng xuyên sâu vào vùng đích 2x2 khi MODE 2 SPEED_RUN (Algo 3 Flood3D) */
+static uint8_t Plan_ExtendGoalCells(uint8_t x0, uint8_t y0, uint8_t h, uint8_t n, MazePhase ph)
+{
+#if (MAZE_GOAL_DEEP_RUN != 0)
+    if ((ph == MAZE_PHASE_SPEED_RUN) && (n >= 1U))
+    {
+        uint8_t cx = Cell_StepX(x0, h, n);
+        uint8_t cy = Cell_StepY(y0, h, n);
+        if (Cell_IsGoal(cx, cy))
+        {
+            uint8_t nx, ny;
+            while (Ed_CanStep(cx, cy, h, &nx, &ny) && Cell_IsGoal(nx, ny))
+            {
+                cx = nx;
+                cy = ny;
+                n++;
+            }
+        }
+    }
+#else
+    (void)x0;
+    (void)y0;
+    (void)h;
+    (void)ph;
+#endif
+    return n;
+}
+
 static void Straight_Start(uint8_t n)
 {
+    n = Plan_ExtendGoalCells(rob_x, rob_y, rob_h, n, maze_phase);
     st_x0 = rob_x;
     st_y0 = rob_y;
     st_h = rob_h;
@@ -2163,7 +2239,9 @@ static bool Straight_ChainTurn(uint8_t k, uint8_t d, bool wide)
 {
     const uint8_t cx = Cell_StepX(st_x0, st_h, k);
     const uint8_t cy = Cell_StepY(st_y0, st_h, k);
-    const uint8_t m = Plan_StraightCells(cx, cy, d, maze_phase, Phase_Optimistic(maze_phase));
+    const uint8_t m = Plan_ExtendGoalCells(cx, cy, d,
+                                           Plan_StraightCells(cx, cy, d, maze_phase, Phase_Optimistic(maze_phase)),
+                                           maze_phase);
     const int8_t  dir = (d == Dir_Left(st_h)) ? 1 : -1;
     bool          ok = false;
     if (m >= 1U)
@@ -2239,7 +2317,7 @@ static void Straight_Replan(uint8_t k)
             }
             else if (d == st_h)
             {
-                want = (uint8_t)(k + Plan_StraightCells(x, y, st_h, maze_phase, opt));
+                want = (uint8_t)(k + Plan_ExtendGoalCells(x, y, st_h, Plan_StraightCells(x, y, st_h, maze_phase, opt), maze_phase));
                 st_end_dir = w_end_dir[x][y][st_h];
             }
             else
@@ -2253,7 +2331,7 @@ static void Straight_Replan(uint8_t k)
         const uint8_t d = Plan_BestDir(x, y, st_h, opt);
         if (d == st_h)
         {
-            want = (uint8_t)(k + Plan_StraightCells(x, y, st_h, maze_phase, opt));
+            want = (uint8_t)(k + Plan_ExtendGoalCells(x, y, st_h, Plan_StraightCells(x, y, st_h, maze_phase, opt), maze_phase));
             st_end_dir = w_end_dir[x][y][st_h];
             if (want == (uint8_t)(k + 1U))
             {
@@ -2842,7 +2920,7 @@ void Maze_OnEnterDecide(uint8_t res)
     /* Xe đứng yên ở đây (ST_RUN_DECIDE): chọn hồ sơ tốc độ của giai đoạn cho đoạn thẳng / cua sắp gửi (pid.h MPROF_*):
      * chạy nhanh tới đích = RUN (hãm / cua mạnh hơn), dò map + quay về = SEARCH. Đổi trước Straight_SetSlow vì tốc độ vào
      * cua (điểm hãm) lấy theo hồ sơ đang chọn */
-    Motion_SetProfile((maze_phase == MAZE_PHASE_SPEED_RUN) ? MPROF_RUN : MPROF_SEARCH);
+    Motion_SetProfile((maze_phase == MAZE_PHASE_SPEED_RUN) ? Maze_RunProfile() : MPROF_SEARCH);
     if (res == MRES_RECOVER)
     {
         /* Tách riêng biệt dò map và MODE 2: chỉ MODE 1 / 3 (dò map, 12/12/2026 đồng bộ) mới tự xóa MAZE_RECOVER_CELLS ô ghi gần nhất và

@@ -1416,7 +1416,7 @@ static void WallScan_Log_ISR(void)
 
 void Wall_Scan_4Cells_Test(float speed_mms)
 {
-    char line[160];
+    char line[192];
     const float v_cmd = (speed_mms > 1.0f) ? speed_mms : WALL_SCAN_DEFAULT_MMS;
 
     if (!imu_ready) {
@@ -1478,7 +1478,7 @@ void Wall_Scan_4Cells_Test(float speed_mms)
         return;
     }
     const uint8_t prof_saved = Motion_GetProfile();
-    Motion_SetProfile(MPROF_RUN);                         // Dùng trọn bộ PID & vòng ngoài MODE 2 (chạy được cả APP_MAZE 0 & 1)
+    Motion_SetProfile(MPROF_RUN_MAX);                     // 16/12/2026: dùng cơ chế đề-pa & phanh Tầng 2 (MPROF_RUN_MAX: 4300->3300->1900 / 4200 + bù trượt tiền định)
     Motion_Begin();                                       // Zero gyro Z (0.5 s) + đặt gốc tại vị trí sát tường sau
     St_Beep(250U);
 
@@ -1524,10 +1524,10 @@ void Wall_Scan_4Cells_Test(float speed_mms)
     // Gửi toàn bộ dữ liệu qua USART
     UART_Print("\r\n#WALL_SCAN_BEGIN\r\n");
     snprintf(line, sizeof(line),
-             "#INFO,profile=MPROF_RUN,dist_cmd_mm=%.1f,dist_meas_mm=%.1f,v_cmd_mms=%.0f,ramp_mms2=%.0f,decel_mms2=%.0f,"
-             "run_ms=%lu,samples=%u,dt_ms=%u,result=%s\r\n",
+             "#INFO,profile=MPROF_RUN_MAX,dist_cmd_mm=%.1f,dist_meas_mm=%.1f,v_cmd_mms=%.0f,ramp_mms2=%.0f,decel_mms2=%.0f,"
+             "ff_slip_mm=%+.2f,run_ms=%lu,samples=%u,dt_ms=%u,result=%s\r\n",
              (double)WALL_SCAN_TEST_DIST_MM, (double)s_final, (double)v_cmd,
-             (double)MP_RUN_RAMP_MMS2, (double)MP_RUN_DECEL_MMS2,
+             (double)MP_RUN2_RAMP_MMS2, (double)MP_RUN2_DECEL_MMS2, (double)ff_slip_seg_mm,
              (unsigned long)run_ms, (unsigned)ws_rec_n, (unsigned)(ws_decim * 2U), motion_result_str[res]);
     UART_Print(line);
     snprintf(line, sizeof(line),

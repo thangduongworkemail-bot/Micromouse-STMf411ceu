@@ -70,7 +70,9 @@
 #define GOAL_BEEP_GAP_MS         500U
 #define ERROR_BEEP_MS            BUZZ_ON_MS /* Lỗi ("tít tít tít"): chọn mode không hợp lệ, kẹt / lệch hướng lúc chạy... */
 #define ERROR_BEEP_GAP_MS        150U      /* Nghỉ giữa 2 bíp lỗi (3 bíp dồn dập, khác nhịp 300ms lúc đếm che) */
-/* Tốc độ chạy nhanh MODE 2 chọn ở bước 2 bằng mắt IR trái (sau tiếng bíp chốt cấu hình MODE 2, cửa sổ UI_WINDOW_MS = 3s) */
+/* Bước 2 của MODE 2 (sau tiếng bíp chốt cấu hình MODE 2, cửa sổ UI_WINDOW_MS = 3s):
+ *   - Mắt IR TRÁI: chọn tốc độ thẳng (0 = 1.0 m/s mặc định, 1 = 1.5, 2 = 2.0, 3 = 2.5 m/s)
+ *   - Mắt IR PHẢI: chọn phương án chạy (0 / 1 = Tầng 1 Ổn định mặc định, 2 = Tầng 2 Tối đa + Reset Offset, >= 3 = lỗi) */
 #define MODE2_SPEED_DEFAULT_MMS  1000.0f   /* Không che IR trái trong 3s: mặc định 1.0 m/s */
 #define MODE2_SPEED_1_MMS        1500.0f   /* Che IR trái 1 lần: 1.5 m/s */
 #define MODE2_SPEED_2_MMS        2000.0f   /* Che IR trái 2 lần: 2.0 m/s */
@@ -134,7 +136,7 @@ void        MM_Beep_Goal(void);                 /* MODE 2 tới đích: 2 nhịp
 void        MM_Beep_Error(void);                /* "tít tít tít" */
 const char *MM_Mode_Validate(uint8_t count, uint8_t r_count);  /* Kiểm tra an toàn số lần che mắt trái + phải (xe đứng yên).
                                                                   NULL = hợp lệ (MODE 1/2: map Flash đã chép vào RAM) */
-uint8_t     MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms);  /* Bắt đầu lượt (MODE 2 dùng algo + speed). 0: không có đường */
+uint8_t     MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms, uint8_t mode2_tier);  /* Bắt đầu lượt (MODE 2 dùng algo + speed + tier). 0: không có đường */
 void        MM_Save_Map(uint8_t reason);        /* FLASH_SAVE_*, chỉ khi xe đứng yên; FEAT_FLASH_AUTOSAVE tắt: bỏ qua */
 /* MỐC LED GIỮA Ô (pid.h LEDCAL_*, 01/12/2026): chỉ MODE 3 đo lại; mọi bản ghi Flash mang theo; MODE 1 / 2 và lúc bật nguồn
  * nạp từ Flash. Không hợp lệ -> giữ mốc đang có (Flash / mặc định 44 mm) */
@@ -144,6 +146,7 @@ void        MM_PrintBootInfo(void);             /* Lỗi phần cứng + Flash c
 const char *MM_DirName(uint8_t h);
 const char *MM_ModeName(uint8_t m);
 const char *MM_Mode2AlgoName(uint8_t algo);     /* Tên ngắn của thuật toán MODE 2 (tầng 1 / 2 / 3) */
+const char *MM_Mode2TierName(uint8_t tier);     /* Tên ngắn của phương án MODE 2 (1 = Ổn định, 2 = Tối đa) */
 void        MM_UI_Debounce_ISR(uint32_t tick, uint32_t *evt);   /* Mắt IR trái + phải -> EVT_UI_*_IR_PRESSED / _RELEASED */
 uint8_t     MM_EncSlip_ISR(uint8_t active);     /* 1: bánh nhanh hơn vận tốc đặt quá PICKUP_ENC_OVERSPEED_MMS liên tục
                                                    PICKUP_ENC_MS (mất tải). active = 0: xóa bộ đếm */

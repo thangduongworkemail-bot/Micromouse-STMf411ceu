@@ -427,6 +427,15 @@ extern volatile uint8_t test_override_isr;
 #define WALL_CENTER_FLAT_MM       5.0f        // Biên độ d_max - d_min tối đa trên đoạn 12 mm để xác nhận vách phẳng (loại cột chữ V)
 #define WALL_CENTER_STEP_MAX_MM   2.5f        // Bước nhảy |d - d_prev| lớn hơn mức này (đang lên sườn vách) -> dời mốc đo phẳng
 #define WALL_CENTER_POST_WIN_MM   25.0f       // Nửa bề rộng vùng loại trừ cột quanh mốc POST_EDGE_OFFSET_L/R khi chưa khóa vách (mm)
+// 16/12/2026 (Wall_Scan Lần 9 & 11): mở khóa vách SỚM theo quãng đường khi đang thoát tường (WALL -> OPEN).
+// Khi đã khóa vách, nếu d vượt (wall_ctr + 6 mm) VÀ tăng >= 5.5 mm trong <= 10 mm hành trình (đang tăng tiếp) ->
+// mở khóa ngay thay vì chờ tới 68 mm (triệt cú vẫy +-1.6 độ ở 300-800 mm/s và xung sai số ngang ảo ở 2000 mm/s; 0 báo nhầm)
+#ifndef WALL_CENTER_UNLOCK_ENABLE
+#define WALL_CENTER_UNLOCK_ENABLE     1
+#endif
+#define WALL_CENTER_UNLOCK_SPAN_MM    10.0f   // Cửa sổ quãng đường kiểm tra độ dốc thoát tường (mm)
+#define WALL_CENTER_UNLOCK_RISE_MM    5.5f    // Ngưỡng tăng khoảng cách d trong 10 mm hành trình (>= ~29 độ, không thể là tường thật)
+#define WALL_CENTER_UNLOCK_CTR_OFF_MM 6.0f    // Chỉ mở khóa sớm khi d > wall_ctr + mức này (~50 mm)
 #define WALL_CENTER_PULL_MAX_MM 15.0f         // 1 vách: phần kéo LẠI GẦN vách tối đa (mm lệch, TRƯỚC vùng chết). 14/12/2026: 20 -> 15
                                               // cùng vùng chết 6.0 / 3.5 mm để phần kéo thực tế sau vùng chết giữ êm ~9-11.5 mm
 #define WALL_CENTER_DEADBAND_MM 6.0f          // 14/12/2026: 10 -> 6 mm cho MPROF_BASE/SEARCH (MODE 2 MPROF_RUN dùng MP_RUN_WALL_CTR_DEADBAND_MM = 3.5 mm)
@@ -759,7 +768,7 @@ extern float turn_speed_dps;              // Tốc độ quay tại chỗ tối 
 #define BACK_WALL_HALF_MM         6.0f    // Nửa bề dày tường (tường 12 mm)
 #define BACK_FWD_MM               (0.5f * CURVE_CELL_MM - BACK_WALL_HALF_MM - BACK_AXLE_TO_TAIL_MM)  // Áp tường -> tâm ô
 #define BACK_APPROACH_MMS         80.0f   // Lùi tới tường (mm/s)
-#define BACK_MAX_MM               (BACK_FWD_MM + 40.0f)   // Lùi quá chừng này chưa chạm: không có tường
+#define BACK_MAX_MM               (BACK_FWD_MM + 55.0f)   // Lùi quá chừng này chưa chạm: không có tường (109 mm << 234 mm ô trống; đủ chạm khi phanh khẩn sớm tới -45 mm)
 #define BACK_STALL_MS             40      // 1 bánh không có xung chừng này = chạm (80 mm/s: 1 xung / 16 ms)
 #define BACK_MIN_MOVE_MM          2.0f    // Chỉ xét chạm khi CẢ 2 bánh đã lùi chừng này (bánh khựng lúc khởi động != chạm)
 // Chạm GIẢ (30/11/2026, Curve_Test trên xe: 4/10 lần "chạm" khi mới lùi 10-34 mm, xe còn cách tường 20-44 mm: lúc khởi
@@ -972,8 +981,10 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 // Ramp = 1.25 x hãm: vận tốc đặt theo kịp đường hãm sqrt (như BASE 2000 / 1000) và >= gia tốc lệch trong cung
 #define MPROF_BASE                0U
 #define MPROF_SEARCH              1U
-#define MPROF_RUN                 2U
-#define MPROF_N                   3U
+#define MPROF_RUN                 2U          // MODE 2 Tầng 1: Phương án Ổn định (mặc định, trượt < +-7 mm)
+#define MPROF_RUN_MAX             3U          // MODE 2 Tầng 2: Phương án Tối đa tốc độ + Bù trượt + Reset Offset mạnh
+#define MPROF_N                   4U
+#define MPROF_IS_RUN(p)           (((p) == MPROF_RUN) || ((p) == MPROF_RUN_MAX))
 #ifndef MP_SEARCH_DECEL_MMS2
 #define MP_SEARCH_DECEL_MMS2      3400.0f     // Hãm 800 -> 0 trong 94.1 mm (< 130 mm MAZE_SENSE_BEFORE_MM), < 4000 ngưỡng trượt
 #endif
@@ -999,48 +1010,34 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #define MP_SEARCH_CURVE_VMAX_MMS  400.0f      // Khóa cứng tốc độ vào cua & thoát cua MODE 1/3 đúng 0.4 m/s (07/12/2026)
 #endif
 #ifndef MP_RUN_DECEL_MMS2
-#define MP_RUN_DECEL_MMS2         4500.0f     // MODE 2: giữ đúng trần phanh thực tế (~4500 mm/s^2) để không lố điểm phanh thẳng
+#define MP_RUN_DECEL_MMS2         3600.0f     // 16/12/2026 (Tầng 1 Ổn định, Wall_Scan Lần 7/11): 4500 -> 3600 mm/s^2 dưới ngưỡng khóa phanh (~4400)
 #endif
 #ifndef MP_RUN_RAMP_MMS2
-#define MP_RUN_RAMP_MMS2          5000.0f     // MODE 2: ramp vận tốc tâm xe. 8000 -> 5000 ngày 11/12/2026 (Max_Accel_Brake_Test 5x3:
-                                              // lốp chỉ bám ~5000 mm/s^2, ở 8000 bánh quay trượt lúc đề-pa, encoder đếm dư 82-97 mm
-                                              // sau 900 mm mà gia tốc thật không tăng; trên ~1 m/s động cơ mới là giới hạn)
+#define MP_RUN_RAMP_MMS2          4500.0f     // 16/12/2026 (Tầng 1): ramp hãm 1.25x decel (3600); tăng tốc thẳng do Ramp_LimitAtSpeed (3800->2800->1600) giữ riêng
 #endif
+// Đề-pa theo đường cong mô-men 3 vùng (Tầng 1 Ổn định): v < V1 dùng A1; V1..V2 giảm tuyến tính A1->A2; V2..V3 giảm A2->A3
+#define MP_RUN_RAMP_V1_MMS        900.0f
+#define MP_RUN_RAMP_V2_MMS        1500.0f
+#define MP_RUN_RAMP_V3_MMS        2000.0f
+#define MP_RUN_RAMP_A1_MMS2       3800.0f
+#define MP_RUN_RAMP_A2_MMS2       2800.0f
+#define MP_RUN_RAMP_A3_MMS2       1600.0f
 #ifndef MP_RUN_DIFF_RAMP_MMS2
-#define MP_RUN_DIFF_RAMP_MMS2     8000.0f     // MODE 2: ramp phần LÁI (phải - trái) / 2, giữ mức cũ 8000 khi hạ ramp tâm xe xuống
-                                              // 5000 (11/12/2026): phải > MP_RUN_A_WHEEL_MMS2 / MP_WIDE_A_WHEEL_MMS2 (4500) để
-                                              // ramp không làm méo quỹ đạo cua (đổi độ cong) và PD hướng còn đủ nhanh
+#define MP_RUN_DIFF_RAMP_MMS2     8000.0f     // MODE 2: ramp phần LÁI (phải - trái) / 2, giữ 8000 để không méo quỹ đạo cua & PD hướng nhanh
 #endif
 #ifndef MP_RUN_WHEEL_MAX_MMS
-#define MP_RUN_WHEEL_MAX_MMS      2200.0f     // Trần bánh ngoài cho cua MODE 2 ở 1.0 m/s (thực tế giữa cung ~1080 mm/s, còn dư nhiều PWM)
+#define MP_RUN_WHEEL_MAX_MMS      2200.0f     // Trần bánh ngoài cho cua MODE 2 Tầng 1
 #endif
 #ifndef MP_RUN_A_LAT_MMS2
-#define MP_RUN_A_LAT_MMS2         4000.0f     // MODE 2: gia tốc ngang trong cua. 7000 -> 4000 ngày 11/12/2026 (Max_Accel_Brake_Test:
-                                              // lốp chỉ bám ~5000 mm/s^2, 7000 vượt bám -> chừa ~20% cho lệch / bụi sàn)
+#define MP_RUN_A_LAT_MMS2         3800.0f     // 16/12/2026 (Tầng 1 Ổn định): 4000 -> 3800 mm/s^2 (chừa biên an toàn cho sàn gỗ)
 #endif
 #ifndef MP_RUN_A_WHEEL_MMS2
-#define MP_RUN_A_WHEEL_MMS2       4500.0f     // MODE 2: gia tốc từng bánh trong cua (đổi độ cong + hãm / tăng). 7000 -> 4500 ngày 11/12/2026
-                                              // (bằng trần phanh thực tế 4500; < MP_RUN_DIFF_RAMP_MMS2 8000 để ramp không méo quỹ đạo)
+#define MP_RUN_A_WHEEL_MMS2       4200.0f     // 16/12/2026 (Tầng 1 Ổn định): 4500 -> 4200 mm/s^2
 #endif
 #ifndef MP_RUN_CURVE_VMAX_MMS
-#define MP_RUN_CURVE_VMAX_MMS     1000.0f     // Trần chung mọi cua MODE 2 (07/12/2026). Từ 11/12/2026 mỗi loại cua có khóa riêng
-                                              // MP_RUN_VMAX_* bên dưới (đều < 1000) nên trần này chỉ còn là chốt an toàn
+#define MP_RUN_CURVE_VMAX_MMS     1000.0f     // Trần chung mọi cua MODE 2 Tầng 1
 #endif
-// KHÓA TỐC ĐỘ RIÊNG TỪNG LOẠI CUA MODE 2 (11/12/2026, người dùng: "khóa tốc độ ở mỗi loại một thông số khác nhau, xe giữ
-// tốc độ cao nhất, giảm thời gian giảm tốc và tăng tốc lại"). Mỗi loại cua có bảng vận tốc dọc cung riêng (Curve_Params,
-// theo đúng hình học C^2 trong curve_specs[]): vào cua nhanh, hãm dần trong đoạn chuyển tiếp, chậm nhất ở chỗ cong nhất,
-// tăng lại trong nửa sau. Khóa = trần vận tốc tâm tại MỌI điểm của cung (mm/s, 0 = không khóa riêng); đoạn thẳng trước
-// cua chỉ hãm tới vận tốc đầu bảng. Số liệu với A_LAT 4000 / A_WHEEL 4500 / DECEL = EXIT 4500 (scratchpad curvetab.py,
-// cùng lưới 70 x 8 với firmware); khóa đặt hơi dưới mức tự nhiên của bảng (trong ngoặc) cho số tròn, dễ chỉnh:
-//   Loại       vào / chậm nhất / ra (mm/s)   thời gian cung   bánh ngoài max
-//   SS90       630 / 443 / 630  (tự nhiên 636)     298 ms        806
-//   SS180      450 / 403 / 450, đoạn cung tròn giữa tăng lên 590 (tự nhiên 599)   566 ms   840
-//   SD45/DS45  900 / 683 / 900  (tự nhiên 912)     234 ms        952
-//   SD135/DS135 610 / 489 / 610 (tự nhiên 613)     394 ms        816
-//   DD90       560 / 415 / 560  (tự nhiên 569)     288 ms        793
-//   SS90_WIDE  820 / 529 / 820  (tự nhiên 829)     339 ms        872
-// So với chạy 1 tốc độ hằng cả cung (= chỗ chậm nhất), mỗi cua bớt ~65-220 ms hãm + tăng tốc lại. Hạ khóa một loại nếu
-// loại đó văng / trượt trên xe thật; nâng quá mức tự nhiên không có tác dụng (bảng tự chặn theo bám)
+// KHÓA TỐC ĐỘ RIÊNG TỪNG LOẠI CUA MODE 2 — TẦNG 1 ỔN ĐỊNH (MPROF_RUN)
 #ifndef MP_RUN_VMAX_SS90
 #define MP_RUN_VMAX_SS90          630.0f
 #endif
@@ -1060,24 +1057,98 @@ float   Robot_Heading(void);              // Hướng xe (độ), dương = trá
 #define MP_RUN_VMAX_DS135         MP_RUN_VMAX_SD135
 #endif
 #ifndef MP_RUN_VMAX_DD90
-#define MP_RUN_VMAX_DD90          560.0f
+#define MP_RUN_VMAX_DD90          520.0f      // 16/12/2026 (Tầng 1 Ổn định): 560 -> 520 mm/s (cung khe hẹp nhất R=43 mm)
 #endif
 #ifndef MP_RUN_VMAX_WIDE
 #define MP_RUN_VMAX_WIDE          820.0f
 #endif
-// CUNG RỘNG CHỈ CHO CHẠY NHANH TỚI ĐÍCH (01/12/2026, người dùng: "tách biệt cua lúc dò map với cua lúc đi nhanh, tăng tốc độ
-// cua cho phù hợp 2 m/s"). Cùng dạng sin^2 nhưng dài CURVE_WIDE_LEN_MM: bán kính nhỏ nhất 70 mm (cung 130: 41.4), đầu cung
-// cách tâm ô góc D 128.6 mm (cung 130: 76.0). Tốc độ từ 11/12/2026: xem bảng KHÓA TỐC ĐỘ RIÊNG TỪNG LOẠI CUA ở trên
-// (cũ, A_LAT = A_WHEEL = 7000: cung rộng 1000 / 700 / 1000, cung hẹp 130 mm 676 / 538 / 676 mm/s)
-// Khe hở thân - tường / cột trong ô góc đủ tường 27.5 mm (cung nhỏ 20.4). Bộ giải chỉ dùng khi chạy nhanh, ô góc là ô thứ
-// >= 2 của đoạn thẳng và sau góc còn >= 2 ô thẳng (zíc-zắc / ô góc ngay sau cua trước: cung nhỏ)
 #define CURVE_WIDE_LEN_MM         220.0f
 #ifndef MP_WIDE_A_WHEEL_MMS2
-#define MP_WIDE_A_WHEEL_MMS2      4500.0f     // 7000 -> 4500 ngày 11/12/2026, cùng MP_RUN_A_WHEEL_MMS2 (bám lốp ~5000)
+#define MP_WIDE_A_WHEEL_MMS2      4200.0f     // Khớp MP_RUN_A_WHEEL_MMS2 Tầng 1
 #endif
 #ifndef MP_RUN_EXIT_ACCEL_MMS2
-#define MP_RUN_EXIT_ACCEL_MMS2    4500.0f     // Bằng MP_RUN_DECEL_MMS2 để bảng cung đối xứng: v_entry == v_exit
+#define MP_RUN_EXIT_ACCEL_MMS2    3600.0f     // Bằng MP_RUN_DECEL_MMS2 để bảng cung đối xứng: v_entry == v_exit
 #endif
+
+// ===== MODE 2 TẦNG 2: PHƯƠNG ÁN TỐI ĐA TỐC ĐỘ + BÙ TRƯỢT TIỀN ĐỊNH + RESET OFFSET MẠNH (MPROF_RUN_MAX, 16/12/2026) =====
+#ifndef MP_RUN2_DECEL_MMS2
+#define MP_RUN2_DECEL_MMS2        4200.0f     // Sát dưới ngưỡng khóa phanh (~4400-4500), tránh gai -5500 mm/s^2
+#endif
+#ifndef MP_RUN2_RAMP_MMS2
+#define MP_RUN2_RAMP_MMS2         5200.0f     // 16/12/2026 (Tầng 2): ramp hãm ~1.24x decel (4200); tăng tốc thẳng do Ramp_LimitAtSpeed (4300->3300->1900) giữ riêng
+#endif
+#define MP_RUN2_RAMP_V1_MMS       900.0f
+#define MP_RUN2_RAMP_V2_MMS       1500.0f
+#define MP_RUN2_RAMP_V3_MMS       2200.0f
+#define MP_RUN2_RAMP_A1_MMS2      4300.0f
+#define MP_RUN2_RAMP_A2_MMS2      3300.0f
+#define MP_RUN2_RAMP_A3_MMS2      1900.0f
+#ifndef MP_RUN2_DIFF_RAMP_MMS2
+#define MP_RUN2_DIFF_RAMP_MMS2    8000.0f
+#endif
+#ifndef MP_RUN2_WHEEL_MAX_MMS
+#define MP_RUN2_WHEEL_MAX_MMS     2400.0f
+#endif
+#ifndef MP_RUN2_A_LAT_MMS2
+#define MP_RUN2_A_LAT_MMS2        4400.0f
+#endif
+#ifndef MP_RUN2_A_WHEEL_MMS2
+#define MP_RUN2_A_WHEEL_MMS2      5000.0f
+#endif
+#ifndef MP_RUN2_WIDE_A_WHEEL_MMS2
+#define MP_RUN2_WIDE_A_WHEEL_MMS2 5000.0f
+#endif
+#ifndef MP_RUN2_EXIT_ACCEL_MMS2
+#define MP_RUN2_EXIT_ACCEL_MMS2   4200.0f     // Bằng MP_RUN2_DECEL_MMS2 để bảng cung đối xứng
+#endif
+#ifndef MP_RUN2_CURVE_VMAX_MMS
+#define MP_RUN2_CURVE_VMAX_MMS    1100.0f
+#endif
+// Khóa cua chọn lọc theo khe hở (Tầng 2): nâng +12..15% ở cung khe rộng, giữ thận trọng ở cung khe hẹp (SD45 / SD135 / DD90)
+#ifndef MP_RUN2_VMAX_SS90
+#define MP_RUN2_VMAX_SS90         710.0f
+#endif
+#ifndef MP_RUN2_VMAX_SS180
+#define MP_RUN2_VMAX_SS180        650.0f
+#endif
+#ifndef MP_RUN2_VMAX_SD45
+#define MP_RUN2_VMAX_SD45         900.0f
+#endif
+#ifndef MP_RUN2_VMAX_DS45
+#define MP_RUN2_VMAX_DS45         1000.0f
+#endif
+#ifndef MP_RUN2_VMAX_SD135
+#define MP_RUN2_VMAX_SD135        610.0f
+#endif
+#ifndef MP_RUN2_VMAX_DS135
+#define MP_RUN2_VMAX_DS135        630.0f
+#endif
+#ifndef MP_RUN2_VMAX_DD90
+#define MP_RUN2_VMAX_DD90         570.0f
+#endif
+#ifndef MP_RUN2_VMAX_WIDE
+#define MP_RUN2_VMAX_WIDE         930.0f
+#endif
+// Bù trượt tiền định (chỉ MPROF_RUN_MAX): dịch nhẹ move_start_mm theo gia tốc đặt thực tế vượt ngưỡng bám 3500 mm/s^2
+// để giữ sai số dọc nằm gọn trong cửa sổ reset của PostEdge / DiagPost / FrontFix
+#ifndef MP_RUN2_FF_SLIP_ENABLE
+#define MP_RUN2_FF_SLIP_ENABLE    1
+#endif
+#define MP_RUN2_SLIP_ACC_THR      3500.0f     // Trên mức này lúc tăng tốc bắt đầu có wheelspin (+)
+#define MP_RUN2_SLIP_ACC_K        0.000031f   // ~2.5% tại 4300 mm/s^2 (theo đo Wall_Scan Lần 7/11)
+#define MP_RUN2_SLIP_BRK_THR      3500.0f     // Trên mức này lúc phanh bắt đầu có trượt lê (-)
+#define MP_RUN2_SLIP_BRK_K        0.000035f   // ~2.5% tại -4200 mm/s^2 (kẹp quá mức <= 1000 mm/s^2 -> tối đa 3.5%, tránh bù lố trên sàn bám cao)
+#define MP_RUN2_SLIP_BRK_VMIN     300.0f      // Chỉ bù trượt phanh khi v > mức này
+#define MP_RUN2_SLIP_SEG_MAX_MM   20.0f       // Kẹp tổng lượng bù tiền định mỗi đoạn thẳng (+-20 mm)
+// Ngưỡng reset định kỳ cường độ mạnh (chỉ MPROF_RUN_MAX)
+#define MP_RUN2_PE_V_MIN_MMS      1200.0f     // PostEdge: trên tốc độ này mở cửa sổ 28 mm + tăng sàn Kalman gain >= 0.75
+#define MP_RUN2_PE_MAX_CORR_MM    28.0f
+#define MP_RUN2_PE_MIN_KG         0.75f
+#define MP_RUN2_DP_MAX_CORR_MM    20.0f       // DiagPost: mở cửa sổ 20 mm (yêu cầu 2 đỉnh liên tiếp cùng dấu nếu |err| > 14), gain 0.65
+#define MP_RUN2_DP_GAIN           0.65f
+#define MP_RUN2_FF_WIN_MM         45.0f       // FrontFix: lấy mẫu sớm từ 45 mm trước đầu cung, cửa sổ sửa 28 mm
+#define MP_RUN2_FF_GATE_MM        32.0f
+#define MP_RUN2_FF_MAX_CORR_MM    28.0f
 // BỘ PID & VÒNG NGOÀI RIÊNG CHO MODE 2 (MPROF_RUN, 07/12/2026):
 //   - Kf nâng lên khớp sàn có tải Lần 10 (0.548 / 0.545 thay vì 0.509 / 0.505 -> triệt thiếu ~80 PWM ở 2 m/s)
 //   - Ka giảm nhẹ (~11%) + Ki giảm nhẹ để chuyển tăng tốc <-> phanh gắt không vọt lố PWM / đọng tích phân

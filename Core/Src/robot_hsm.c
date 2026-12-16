@@ -403,12 +403,12 @@ static void Robot_DecideNextState(void)
         }
         break;
     case ST_UI_M2_WAIT_SPEED:
-        /* MODE 2 đã chốt thuật toán: chờ chọn tốc độ trong cửa sổ UI_WINDOW_MS (3 s);
-         * hết cửa sổ không che mắt IR trái -> chạy mặc định 1.0 m/s (MODE2_SPEED_DEFAULT_MMS) */
-        if ((evt & EVT_UI_IR_PRESSED) != 0U) {
+        /* MODE 2 đã chốt thuật toán: chờ chọn tốc độ (IR trái: 0=1.0, 1=1.5, 2=2.0, 3=2.5 m/s)
+         * và phương án (IR phải: 0/1=Ổn định mặc định, 2=Tối đa) trong cửa sổ UI_WINDOW_MS (3 s) */
+        if ((evt & (EVT_UI_IR_PRESSED | EVT_UI_R_IR_PRESSED)) != 0U) {
             g_robot.ui_stage   = 1U;
-            g_robot.ui_count   = 1U;
-            g_robot.ui_r_count = 0U;
+            g_robot.ui_count   = ((evt & EVT_UI_IR_PRESSED)   != 0U) ? 1U : 0U;
+            g_robot.ui_r_count = ((evt & EVT_UI_R_IR_PRESSED) != 0U) ? 1U : 0U;
             HSM_Transition(ST_UI_BEEP_COUNT);
         } else if (t_leaf >= HSM_UI_WINDOW_TICKS) {
             g_robot.ui_stage   = 1U;
@@ -416,7 +416,7 @@ static void Robot_DecideNextState(void)
             g_robot.ui_r_count = 0U;
             HSM_Transition(ST_UI_VALIDATE);
         } else {
-            /* Đang chờ chọn tốc độ */
+            /* Đang chờ chọn tốc độ / phương án */
         }
         break;
     case ST_UI_BEEP_COUNT:
@@ -425,14 +425,14 @@ static void Robot_DecideNextState(void)
             bool got_press = false;
             /* Giai đoạn 0 (chọn mode): sau khi đã bắt đầu che mắt phải (ui_r_count > 0), khóa ui_count để tránh quẹt
              * nhầm mắt trái biến MODE 2 + phải thành MODE 3 xóa map Flash.
-             * Giai đoạn 1 (MODE 2 chọn tốc độ): chỉ đếm mắt trái, bỏ qua mắt phải */
+             * Giai đoạn 1 (MODE 2 chọn tốc độ + phương án): đếm độc lập cả mắt trái (tốc độ) lẫn mắt phải (phương án) */
             if (((evt & EVT_UI_IR_PRESSED) != 0U) && ((g_robot.ui_stage != 0U) || (g_robot.ui_r_count == 0U))) {
                 if (g_robot.ui_count < 0xFFU) {
                     g_robot.ui_count++;
                 }
                 got_press = true;
             }
-            if ((g_robot.ui_stage == 0U) && ((evt & EVT_UI_R_IR_PRESSED) != 0U)) {
+            if ((evt & EVT_UI_R_IR_PRESSED) != 0U) {
                 if (g_robot.ui_r_count < 0xFFU) {
                     g_robot.ui_r_count++;
                 }
@@ -1135,10 +1135,10 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                     g_robot.mode2_algo = algo;
                     if (n == (uint8_t)MODE_2) {
                         snprintf(hsm_msg, sizeof(hsm_msg),
-                                 "Che trai 2, phai %u: CHOT MODE 2 (tang %u: %s) -> cho IR trai chon toc do 3s (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)\r\n",
-                                 (unsigned)nr, (unsigned)algo, MM_Mode2AlgoName(algo));
+                                 "Che T2 P%u: MODE 2 (%s) -> 3s chon toc do (T:0=1.0,1=1.5,2=2.0,3=2.5) + P1/P2 (P:0/1=On dinh,2=Toi da)\r\n",
+                                 (unsigned)nr, MM_Mode2AlgoName(algo));
                         Main_Print(hsm_msg);
-                        MM_Beep_Confirm();         /* Tiếng bíp dài báo chốt cấu hình MODE 2, sau đó chờ chọn tốc độ 3 s */
+                        MM_Beep_Confirm();         /* Tiếng bíp dài báo chốt cấu hình MODE 2, sau đó chờ chọn tốc độ + phương án 3 s */
                     } else if (n == (uint8_t)MODE_3) {
                         snprintf(hsm_msg, sizeof(hsm_msg), "Che trai 3, phai 1: MODE 3 (%s - DA XAC NHAN)\r\n",
                                  MM_ModeName(n));
@@ -1151,12 +1151,14 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                     }
                 }
             } else {
-                /* Giai đoạn 1: MODE 2 chọn tốc độ chạy nhanh bằng mắt IR trái (0 = 1.0 mặc định, 1 = 1.5, 2 = 2.0, 3 = 2.5 m/s) */
+                /* Giai đoạn 1: MODE 2 chọn tốc độ (IR trái: 0=1.0, 1=1.5, 2=2.0, 3=2.5 m/s)
+                 * và phương án chạy (IR phải: 0/1=Ổn định mặc định, 2=Tối đa + Reset Offset, >=3=lỗi) */
                 const uint8_t ns = g_robot.ui_count;
-                if (ns > 3U) {
+                const uint8_t nt = g_robot.ui_r_count;
+                if ((ns > 3U) || (nt > 2U)) {
                     snprintf(hsm_msg, sizeof(hsm_msg),
-                             "MODE 2 chon toc do: che trai %u lan -> KHONG HOP LE (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)\r\n",
-                             (unsigned)ns);
+                             "MODE 2 chon toc do/phuong an: trai %u, phai %u -> KHONG HOP LE (trai 0..3, phai 0/1=On dinh, 2=Toi da)\r\n",
+                             (unsigned)ns, (unsigned)nt);
                     Main_Print(hsm_msg);
                     Robot_RequestError(ERR_UI_INVALID);
                     main_step_sent = true;
@@ -1164,15 +1166,13 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                     const float spd = (ns == 0U) ? MODE2_SPEED_DEFAULT_MMS
                                                  : ((ns == 1U) ? MODE2_SPEED_1_MMS
                                                                : ((ns == 2U) ? MODE2_SPEED_2_MMS : MODE2_SPEED_3_MMS));
+                    const uint8_t tier = (nt == 2U) ? MAZE_M2_TIER_MAX : MAZE_M2_TIER_STABLE;
                     g_robot.mode2_speed_mms = spd;
-                    if (ns == 0U) {
-                        snprintf(hsm_msg, sizeof(hsm_msg),
-                                 "MODE 2 toc do: %.1f m/s (mac dinh, khong chon) -> chuan bi chay\r\n",
-                                 (double)(spd * 0.001f));
-                    } else {
-                        snprintf(hsm_msg, sizeof(hsm_msg), "MODE 2 toc do: %.1f m/s (che trai %u lan) -> chuan bi chay\r\n",
-                                 (double)(spd * 0.001f), (unsigned)ns);
-                    }
+                    g_robot.mode2_tier      = tier;
+                    snprintf(hsm_msg, sizeof(hsm_msg),
+                             "MODE 2: %.1f m/s (trai %u) | %s (phai %u%s) -> chuan bi chay\r\n",
+                             (double)(spd * 0.001f), (unsigned)ns, MM_Mode2TierName(tier), (unsigned)nt,
+                             (nt == 0U) ? " mac dinh" : "");
                     Main_Print(hsm_msg);
                 }
             }
@@ -1210,7 +1210,7 @@ static void Main_State(RobotState_t st, RobotState_t prev, bool entered, uint32_
                     MM_LedCal_FromStart(ledcal_sum_l / n, ledcal_sum_r / n, (uint16_t)((float)ledcal_raw_l / n),
                                         (uint16_t)((float)ledcal_raw_r / n), ledcal_n);
                 }
-                if (MM_Mode_Start(g_robot.run_mode, g_robot.mode2_algo, g_robot.mode2_speed_mms) == 0U) {
+                if (MM_Mode_Start(g_robot.run_mode, g_robot.mode2_algo, g_robot.mode2_speed_mms, g_robot.mode2_tier) == 0U) {
                     Robot_RequestError(ERR_NO_PATH);
                     break;
                 }

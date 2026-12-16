@@ -52,6 +52,10 @@ const char *MM_Mode2AlgoName(uint8_t algo)
     static const char *const names[4] = { "?", "Edge-Graph Dijkstra", "Path_CompileDiagonal", "Flood_Fill 3D (4 huong)" };
     return (algo < 4U) ? names[algo] : "?";
 }
+const char *MM_Mode2TierName(uint8_t tier)
+{
+    return (tier == MAZE_M2_TIER_MAX) ? "Toi da + Reset Offset (P2)" : "On dinh (P1)";
+}
 
 /* =====================================================================================================
  * 1. CÒI: mẫu = mảng thời lượng (ms) xen kẽ KÊU, NGHỈ, KÊU... Mỗi MM_Buzzer_Update: hết bước hiện tại -> mốc bước sau
@@ -258,7 +262,7 @@ void MM_LedCal_FromRecord(void)
     LedCal_PrintActive("tu Flash");
 }
 
-uint8_t MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms)
+uint8_t MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms, uint8_t mode2_tier)
 {
     uint8_t ok = 1U;
     if (mode == (uint8_t)MODE_1) {                 /* MM_Mode_Validate đã chép bản đồ Flash vào RAM */
@@ -279,15 +283,17 @@ uint8_t MM_Mode_Start(uint8_t mode, uint8_t mode2_algo, float mode2_speed_mms)
         const uint8_t req = ((mode2_algo >= MAZE_M2_ALGO_DIJKSTRA) && (mode2_algo <= MAZE_M2_ALGO_FLOOD3D))
                                 ? mode2_algo
                                 : MAZE_M2_ALGO_DIJKSTRA;
+        const uint8_t tier_req = (mode2_tier == MAZE_M2_TIER_MAX) ? MAZE_M2_TIER_MAX : MAZE_M2_TIER_STABLE;
         const float spd = (mode2_speed_mms > 0.0f) ? mode2_speed_mms : MODE2_SPEED_DEFAULT_MMS;
         Maze_SetSpeedRunAlgo(req);
         Maze_SetSpeedRunSpeed(spd);
+        Maze_SetSpeedRunTier(tier_req);
         ok = (uint8_t)Maze_StartSpeedRun();
         if (ok != 0U) {
             const uint8_t used = Maze_GetSpeedRunAlgoUsed();
-            snprintf(mm_msg, sizeof(mm_msg), "MODE 2: chay nhanh %.1f m/s [chon tang %u, chay tang %u: %s, rq=%u]\r\n",
-                     (double)(Maze_GetSpeedRunSpeed() * 0.001f), (unsigned)req, (unsigned)used, MM_Mode2AlgoName(used),
-                     (unsigned)Maze_GetRunQueueLen());
+            snprintf(mm_msg, sizeof(mm_msg), "MODE 2: %.1f m/s | %s [algo %u->%u: %s, rq=%u]\r\n",
+                     (double)(Maze_GetSpeedRunSpeed() * 0.001f), MM_Mode2TierName(Maze_GetSpeedRunTier()),
+                     (unsigned)req, (unsigned)used, MM_Mode2AlgoName(used), (unsigned)Maze_GetRunQueueLen());
             MM_Print(mm_msg);
         } else {
             MM_Print("MODE 2: map khong co duong toi dich\r\n");

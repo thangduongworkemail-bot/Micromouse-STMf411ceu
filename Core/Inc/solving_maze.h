@@ -100,6 +100,15 @@
                                                 tường sau đưa xe về đúng tâm ô; sau quay 90 lệch 10 mm về phía trống, cân
                                                 giữa ô theo tường bên sửa dần. Ô làm tròn theo quãng đã đi nên không đổi */
 #endif
+#ifndef MAZE_GOAL_DEEP_RUN
+#define MAZE_GOAL_DEEP_RUN        1          /* 16/12/2026 (MODE 2 SPEED_RUN): lao xuyên sâu vào ô đích phía trong của vùng đích
+                                                2x2 (+180 mm quãng hãm ngay trong lòng ô đích) thay vì giảm tốc sớm trước cửa đích;
+                                                giữ tốc độ qua cửa đích gần gấp đôi (740 -> 1370-1500 mm/s), cập nhật đúng tâm ô
+                                                đích sâu nhất cho lượt quay về Maze_StartReturn() và lùi ép tường hậu Back_Align */
+#endif
+#ifndef MAZE_GOAL_OPEN_EXTRA_MM
+#define MAZE_GOAL_OPEN_EXTRA_MM   0.0f       /* Quãng chạy lố thêm (mm) khi ô đích cuối KHÔNG có tường hậu (mặc định 0 để giữ tâm ô) */
+#endif
 #ifndef MAZE_EXPLORE_NO_STOP_TURN
 #define MAZE_EXPLORE_NO_STOP_TURN 1          /* 12/12/2026 (người dùng: tắt quay 90 độ tại chỗ khi dò map, "không bao giờ dừng
                                                 để rẽ"): dò map (MODE 1/3) chạm ô đích KHÔNG dừng - đổi giai đoạn ngay lúc đọc
@@ -224,6 +233,11 @@
 #define MAZE_M2_ALGO_DIJKSTRA     1U
 #define MAZE_M2_ALGO_COMPILE      2U
 #define MAZE_M2_ALGO_FLOOD3D      3U
+/* Chọn tầng chạy MODE 2 ở bước chọn tốc độ bằng mắt IR phải (16/12/2026):
+ *   1 (che phải 0 hoặc 1 lần): Phương án 1 — Ổn định (MPROF_RUN: ramp 3 vùng 3800->1600, phanh 3600, trượt < +-7 mm)
+ *   2 (che phải 2 lần)       : Phương án 2 — Tối đa tốc độ + Bù trượt tiền định + Reset Offset mạnh (MPROF_RUN_MAX) */
+#define MAZE_M2_TIER_STABLE       1U
+#define MAZE_M2_TIER_MAX          2U
 #define RUN_QUEUE_MAX             128U
 
 typedef enum
@@ -351,6 +365,8 @@ void      Maze_SetSpeedRunAlgo(uint8_t algo);   /* Chọn thuật toán MODE 2: 
 uint8_t   Maze_GetSpeedRunAlgoUsed(void);       /* Thuật toán MODE 2 thực tế đang dùng sau khi Maze_StartSpeedRun() chạy */
 void      Maze_SetSpeedRunSpeed(float speed_mms); /* Đặt vận tốc thẳng tối đa MODE 2 (vd 1500 / 2000 / 2500 mm/s) */
 float     Maze_GetSpeedRunSpeed(void);
+void      Maze_SetSpeedRunTier(uint8_t tier);   /* Chọn tầng chạy MODE 2: MAZE_M2_TIER_STABLE (1) / MAZE_M2_TIER_MAX (2) */
+uint8_t   Maze_GetSpeedRunTier(void);
 bool      Maze_StartSpeedRun(void);    /* MODE 2: xe ở (0,0) hướng Bắc, chạy nhanh tới đích. false: chưa có đường */
 void      Maze_StartReturn(void);      /* Đang ở đích: quay 180 rồi chạy đường ngắn nhất về (0,0) */
 void      Maze_GetPose(uint8_t *x, uint8_t *y, uint8_t *h);   /* Ô + hướng hiện tại (0 Bắc 1 Đông 2 Nam 3 Tây) */

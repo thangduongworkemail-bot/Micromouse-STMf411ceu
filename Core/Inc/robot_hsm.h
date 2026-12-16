@@ -65,7 +65,7 @@ enum {
     ST_UI_BEEP_COUNT     = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x01),
     ST_UI_WAIT_WINDOW    = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x02),
     ST_UI_VALIDATE       = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x03),
-    ST_UI_M2_WAIT_SPEED  = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x04), /* MODE 2: chốt xong, đợi IR trái chọn tốc độ (1=1.5, 2=2.0, 3=2.5 m/s) */
+    ST_UI_M2_WAIT_SPEED  = HSM_STATE(SUPER_STANDBY, GRP_STBY_UI, 0x04), /* MODE 2: chốt xong, đợi IR trái chọn tốc độ (0..3) + IR phải chọn phương án (0/1=Ổn định, 2=Tối đa) */
     ST_PREP_WAIT_SAFE    = HSM_STATE(SUPER_STANDBY, GRP_STBY_PREPARE, 0x01),
     ST_PREP_ZERO_GYRO    = HSM_STATE(SUPER_STANDBY, GRP_STBY_PREPARE, 0x02),
     /* ACTIVE_RUN: lưới an toàn chung (lỗi an toàn -> ST_PAUSE_SAVE) */
@@ -261,9 +261,10 @@ typedef struct {
     /* Thêm ngoài đặc tả (đều là DỮ LIỆU, không phải trạng thái) */
     volatile uint8_t      ui_count;            /* Số lần che mắt trái (bộ phân xử đếm) */
     volatile uint8_t      ui_r_count;          /* Số lần che mắt phải trong cửa sổ chọn mode */
-    volatile uint8_t      ui_stage;            /* 0: chọn mode (+ tầng/xác nhận), 1: MODE 2 chọn tốc độ bằng mắt trái */
+    volatile uint8_t      ui_stage;            /* 0: chọn mode (+ thuật toán/xác nhận), 1: MODE 2 chọn tốc độ (IR trái) + phương án (IR phải) */
     volatile uint8_t      mode2_algo;          /* Thuật toán MODE 2: 1=Dijkstra, 2=CompileDiag, 3=Flood3D */
-    volatile float        mode2_speed_mms;     /* Vận tốc chạy nhanh MODE 2 (1500 / 2000 / 2500 mm/s) */
+    volatile float        mode2_speed_mms;     /* Vận tốc chạy nhanh MODE 2 (1000 / 1500 / 2000 / 2500 mm/s) */
+    volatile uint8_t      mode2_tier;          /* Phương án MODE 2: 1=Ổn định (mặc định), 2=Tối đa + Reset Offset */
     volatile uint8_t      err_code;            /* ERR_* */
     volatile uint8_t      chain_status;        /* CHAIN_* */
     volatile uint8_t      gyro_zero_result;    /* Kết quả zero gyro gần nhất (HAL_OK / HAL_BUSY / HAL_TIMEOUT) */
