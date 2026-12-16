@@ -1357,8 +1357,9 @@ void Straight_Test(float dist_mm, float v_first_mms, float v_step_mms, uint8_t r
     St_Finish();
 }
 
-// ===== BÀI TEST QUÉT TƯỜNG 4 Ô TỪ SÁT TƯỜNG SAU (03/12/2026) =====
-// Ghi 16 byte / mẫu vào vùng đệm chung hw_tests.c (36 KB -> ~2250 mẫu = 4.5 s ở nhịp 2 ms, không tốn RAM tĩnh).
+// ===== BÀI TEST QUÉT TƯỜNG WALL_SCAN_TEST_CELLS Ô (8 Ô từ 15/12/2026) TỪ SÁT TƯỜNG SAU (03/12/2026) =====
+// Ghi 16 byte / mẫu vào vùng đệm chung hw_tests.c. 15/12/2026: 36 KB (2250 mẫu, 4.5 s) -> WALL_SCAN_MAX_SAMPLES 4500 mẫu
+// (72 KB = 9 s ở nhịp 2 ms) để đủ cho 8 ô ở >= 200 mm/s; không tốn RAM tĩnh.
 typedef struct {
     uint16_t t_flags;    // [14:0] thời điểm ms (0..32767 ms), [15] cờ wall_center_in_cell (1 = giữa ô, 0 = đang kéo)
     int16_t  s_x10;      // Quãng đường đã đi tính từ vị trí xuất phát x 10 (0.1 mm)
@@ -1379,7 +1380,8 @@ static uint8_t           ws_div     = 0U;
 static uint32_t          ws_ticks   = 0U;
 static float             ws_s0      = 0.0f;
 static float             ws_h0      = 0.0f;
-HWT_ASSERT_FITS(WallScanRec, (uint32_t)HWT_SPIN_BYTES / sizeof(WallScanRec));
+#define WALL_SCAN_BUF_BYTES ((uint32_t)WALL_SCAN_MAX_SAMPLES * (uint32_t)sizeof(WallScanRec))
+HWT_ASSERT_FITS(WallScanRec, WALL_SCAN_MAX_SAMPLES);
 // Gỡ con trỏ vùng đệm (tắt ngắt): ngắt không ghi nữa
 static void WallScan_Detach(void)
 {
@@ -1425,12 +1427,12 @@ void Wall_Scan_4Cells_Test(float speed_mms)
         HAL_Delay(1000U);
         return;
     }
-    // Vùng đệm chung, 36000 B như bộ đệm mượn cũ (~2250 mẫu)
-    WallScanRec *buf = (WallScanRec *)HwTest_BufAcquire(HWT_OWNER_WALLSCAN, (uint32_t)HWT_SPIN_BYTES);
+    // Vùng đệm chung, WALL_SCAN_MAX_SAMPLES mẫu (15/12/2026: 72000 B cho 8 ô; trước 36000 B ~2250 mẫu)
+    WallScanRec *buf = (WallScanRec *)HwTest_BufAcquire(HWT_OWNER_WALLSCAN, WALL_SCAN_BUF_BYTES);
     __disable_irq();
     ws_logging = 0U;
     ws_rec_buf = buf;
-    ws_rec_cap = (buf != NULL) ? (uint16_t)((uint32_t)HWT_SPIN_BYTES / (uint32_t)sizeof(WallScanRec)) : 0U;
+    ws_rec_cap = (buf != NULL) ? (uint16_t)WALL_SCAN_MAX_SAMPLES : 0U;
     __enable_irq();
     if (ws_rec_cap == 0U) {
         UART_Print("\r\n#WALL_SCAN_ERROR: khong muon duoc bo dem RAM!\r\n");
@@ -1440,9 +1442,9 @@ void Wall_Scan_4Cells_Test(float speed_mms)
 
     while (UART_TryRead() >= 0) {}                        // Xóa ký tự thừa trong bộ đệm nhận USART
     snprintf(line, sizeof(line),
-             "\r\n=== WALL SCAN 4 CELLS (%.0f mm, v=%.0f mm/s, PID=MPROF_RUN/MODE2) ===\r\n"
+             "\r\n=== WALL SCAN %u CELLS (%.0f mm, v=%.0f mm/s, PID=MPROF_RUN/MODE2) ===\r\n"
              "Dat duoi xe ap sat tuong sau -> gui 1 ky tu USART (hoac che mat IR trai) de chay...\r\n",
-             (double)WALL_SCAN_TEST_DIST_MM, (double)v_cmd);
+             (unsigned)WALL_SCAN_TEST_CELLS, (double)WALL_SCAN_TEST_DIST_MM, (double)v_cmd);
     UART_Print(line);
 
     // Chờ kích hoạt bằng 1 ký tự USART HOẶC che rồi bỏ tay khỏi mắt IR trái

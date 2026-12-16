@@ -1,0 +1,74 @@
+LED CAL (tu Flash): moc giua o trai 43.2 mm (IR 956), phai 37.6 mm (IR 1765)
+Che trai 2, phai 0: CHOT MODE 2 (tang 1: Edge-Graph Dijkstra) -> cho IR trai chon toc do 3s (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)
+MODE 2 toc do: 1.0 m/s (mac dinh, khong chon) -> chuan bi chay
+Flash: co map (lan luu #283, co duong toi dich, do xong)
+LED CAL (tu Flash): moc giua o trai 43.2 mm (IR 956), phai 37.6 mm (IR 1765)
+[HSM] st=0x1001 prev=0x0003 flt=0x00 feat=0x1FBB
+SAN SANG: IR trai 1=MODE1, 2=MODE2 (+IR phai 0/1=T1, 2=T2, 3=T3), 3=MODE3 (+IR phai 1 lan xac nhan)
+LED CAL (tu Flash): moc giua o trai 43.2 mm (IR 956), phai 37.6 mm (IR 1765)
+Che trai 2, phai 1: CHOT MODE 2 (tang 1: Edge-Graph Dijkstra) -> cho IR trai chon toc do 3s (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)
+MODE 2 toc do: 1.0 m/s (mac dinh, khong chon) -> chuan bi chay
+[HSM] st=0x2001 prev=0x1202 flt=0x00 feat=0x1FBB
+[RQ] S49,SD45R,D65,DS45L,S985,SS90R,SS90L,S85,SD45R,D65,DS45L,S265,SS90R,S85,SD45L,D65,DS45R,S1345,SS90R,SS90R,S265,SD45L,D336,DD90R,D351,DD90L,D208,DS45L,S625,...
+MODE 2: chay nhanh 1.0 m/s [chon tang 1, chay tang 1: Edge-Graph Dijkstra, rq=31]
+[HSM] st=0x4001 prev=0x2202 flt=0x40 feat=0x1FBB
+LOI: chuyen dong qua gio (ket banh?)
+ODO LOI o(0,0) Bac: x 1118.9 y 2062.0 th -106.1 | lech dx +1118.9 dy +2062.0 dth +163.9 | tho dx +1163.7 dy +2049.4
+ODO sig 6.6/6.1 ty le 0.9999 (D banh ~29.15 mm) | sua doc 2 truoc 1 sau 0 ngang 1243 bo 17
+[HSM] st=0x1001 prev=0x4002 flt=0x00 feat=0x1FBB
+SAN SANG: IR trai 1=MODE1, 2=MODE2 (+IR phai 0/1=T1, 2=T2, 3=T3), 3=MODE3 (+IR phai 1 lan xac nhan)
+LED CAL (tu Flash): moc giua o trai 43.2 mm (IR 956), phai 37.6 mm (IR 1765)
+Che trai 2, phai 0: CHOT MODE 2 (tang 1: Edge-Graph Dijkstra) -> cho IR trai chon toc do 3s (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)
+MODE 2 toc do: 1.0 m/s (mac dinh, khong chon) -> chuan bi chay
+[HSM] st=0x2001 prev=0x1202 flt=0x00 feat=0x1FBB
+[RQ] S49,SD45R,D65,DS45L,S985,SS90R,SS90L,S85,SD45R,D65,DS45L,S265,SS90R,S85,SD45L,D65,DS45R,S1345,SS90R,SS90R,S265,SD45L,D336,DD90R,D351,DD90L,D208,DS45L,S625,...
+MODE 2: chay nhanh 1.0 m/s [chon tang 1, chay tang 1: Edge-Graph Dijkstra, rq=31]
+ODO DICH o(7,7) Dong: x 1219.2 y 1279.7 th -0.4 | lech dx -40.8 dy +19.7 dth -0.4 | tho dx -37.7 dy +24.2
+ODO sig 3.8/7.6 ty le 0.9998 (D banh ~29.14 mm) | sua doc 4 truoc 2 sau 0 ngang 2471 bo 313
+[RQ] S90,SS90R,S625,SD45R,D208,DD90R,D351,DD90L,D336,DS45R,S265,SS90L,SS90L,S1345,SD45L,D65,DS45R,S85,SS90L,S360,SS90R,SS90L,S85,SD45R,D65,DS45L,S985,SS90R,SS90L,...
+MODE 2 QUAY VE: Edge-Graph Dijkstra
+Xong luot: da ve o xuat phat
+ODO VE NHA o(0,0) Bac: x -11.4 y 0.5 th 87.2 | lech dx -11.4 dy +0.5 dth -2.8 | tho dx -34.3 dy +33.2
+ODO sig 3.0/1.4 ty le 0.9999 (D banh ~29.15 mm) | sua doc 6 truoc 3 sau 1 ngang 4073 bo 724
+[HSM] st=0x1001 prev=0x2004 flt=0x00 feat=0x1FBB
+SAN SANG: IR trai 1=MODE1, 2=MODE2 (+IR phai 0/1=T1, 2=T2, 3=T3), 3=MODE3 (+IR phai 1 lan xac nhan)
+LED CAL (tu Flash): moc giua o trai 43.2 mm (IR 956), phai 37.6 mm (IR 1765)
+Che trai 2, phai 0: CHOT MODE 2 (tang 1: Edge-Graph Dijkstra) -> cho IR trai chon toc do 3s (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)
+MODE 2 toc do: 1.0 m/s (mac dinh, khong chon) -> chuan bi chay
+[HSM] st=0x2001 prev=0x1202 flt=0x00 feat=0x1FBB
+[RQ] S49,SD45R,D65,DS45L,S985,SS90R,SS90L,S85,SD45R,D65,DS45L,S265,SS90R,S85,SD45L,D65,DS45R,S1345,SS90R,SS90R,S265,SD45L,D336,DD90R,D351,DD90L,D208,DS45L,S625,...
+MODE 2: chay nhanh 1.0 m/s [chon tang 1, chay tang 1: Edge-Graph Dijkstra, rq=31]
+[HSM] st=0x4001 prev=0x2101 flt=0x40 feat=0x1FBB
+LOI: chuyen dong qua gio (ket banh?)
+ODO LOI o(0,0) Bac: x 1298.2 y 2279.9 th -94.9 | lech dx +1298.2 dy +2279.9 dth +175.1 | tho dx +1313.8 dy +2274.0
+ODO sig 6.2/5.7 ty le 0.9999 (D banh ~29.15 mm) | sua doc 8 truoc 4 sau 1 ngang 5345 bo 724
+[HSM] st=0x1001 prev=0x4002 flt=0x00 feat=0x1FBB
+SAN SANG: IR trai 1=MODE1, 2=MODE2 (+IR phai 0/1=T1, 2=T2, 3=T3), 3=MODE3 (+IR phai 1 lan xac nhan)
+LED CAL (tu Flash): moc giua o trai 43.2 mm (IR 956), phai 37.6 mm (IR 1765)
+Che trai 1: MODE 1 (do tiep map cu)
+CHO CHAY: xe chua nam yen tren san (den PB15 tat)
+CHO CHAY: xe chua nam yen tren san (den PB15 tat)
+CHO CHAY: xe chua nam yen tren san (den PB15 tat)
+[HSM] st=0x2001 prev=0x1202 flt=0x00 feat=0x1FBB
+MODE 1: do tiep map cu (lan luu #283) tu o (0,0) huong Bac, map da du: di kiem tra lai
+ODO CHECKPT o(7,7) Dong: x 1259.4 y 1256.2 th 0.5 | lech dx -0.6 dy -3.8 dth +0.5 | tho dx +27.7 dy -20.0
+ODO sig 3.8/3.0 ty le 1.0004 (D banh ~29.16 mm) | sua doc 17 truoc 4 sau 1 ngang 8194 bo 724
+LUU FLASH (cham dich) lan #284: o (7,7) huong Dong, co duong toi dich (do xong) -> OK
+LUU FLASH (do xong) lan #285: o (0,0) huong Bac, co duong toi dich (do xong) -> OK
+Xong luot: da ve o xuat phat
+ODO VE NHA o(0,0) Bac: x -8.8 y 35.7 th 87.1 | lech dx -8.8 dy +35.7 dth -2.9 | tho dx +31.3 dy +18.8
+ODO sig 3.0/8.8 ty le 0.9967 (D banh ~29.05 mm) | sua doc 28 truoc 4 sau 1 ngang 11047 bo 725
+[HSM] st=0x1001 prev=0x2004 flt=0x00 feat=0x1FBB
+SAN SANG: IR trai 1=MODE1, 2=MODE2 (+IR phai 0/1=T1, 2=T2, 3=T3), 3=MODE3 (+IR phai 1 lan xac nhan)
+LED CAL (tu Flash): moc giua o trai 43.2 mm (IR 956), phai 37.6 mm (IR 1765)
+Che trai 2, phai 2: CHOT MODE 2 (tang 2: Path_CompileDiagonal) -> cho IR trai chon toc do 3s (0=1.0 mac dinh, 1=1.5, 2=2.0, 3=2.5 m/s)
+MODE 2 toc do: 1.0 m/s (mac dinh, khong chon) -> chuan bi chay
+[HSM] st=0x2001 prev=0x1202 flt=0x00 feat=0x1FBB
+[RQ] S49,SD45R,D65,DS45L,S891,SD45R,D65,DS45L,S85,SS90R,SS90L,S321,SS90WR,S141,SS90L,SS90R,S1440,SS180R,S265,SD45L,D336,DD90R,D97,DD90L,D97,DD90R,D124,DS135L,S721,...
+MODE 2: chay nhanh 1.0 m/s [chon tang 2, chay tang 2: Path_CompileDiagonal, rq=31]
+[HSM] st=0x4001 prev=0x2202 flt=0x80 feat=0x1FBB
+LOI: lech huong qua 30 do (sai YAW_SIGN? bi va?)
+ODO LOI o(0,0) Bac: x 1383.9 y 2018.5 th 164.1 | lech dx +1383.9 dy +2018.5 dth +74.1 | tho dx +1402.0 dy +2005.0
+ODO sig 6.1/5.6 ty le 0.9966 (D banh ~29.05 mm) | sua doc 29 truoc 6 sau 1 ngang 12346 bo 726
+[HSM] st=0x1001 prev=0x4002 flt=0x00 feat=0x1FBB
+SAN SANG: IR trai 1=MODE1, 2=MODE2 (+IR phai 0/1=T1, 2=T2, 3=T3), 3=MODE3 (+IR phai 1 lan xac nhan)

@@ -497,8 +497,11 @@ extern volatile uint8_t test_override_isr;
 // DMA trong 2 ms, trễ ~1.0 ms) -> tổng trễ LED/ADC + OVS giảm từ 4.0 ms xuống 2.0 ms; đổi lọc nền ir_base/d_base sang
 // theo quãng đường (12 mm); giữ d_ref theo LED CAL (wall_ctr_l/r_mm) để bù sai lệch quang học LED 2 bên; bù góc lệch
 // hướng thân xe (cổng +-4 độ); tách done_cell riêng 2 bên + trộn Kalman 1D (R_L = 30, R_R = 8 mm^2).
-#define POST_EDGE_OFFSET_L_MM     18.7f       // Trục bánh sau tâm ô k lúc tia TRÁI rời mép cột (d = 44 mm, đã trừ trễ LED)
-#define POST_EDGE_OFFSET_R_MM     26.4f       // Trục bánh sau tâm ô k lúc tia PHẢI rời mép cột (d = 44 mm, đã trừ trễ LED)
+// 16/12/2026 (Wall_Scan Lần 6 & Lần 8 với D=29.15 mm + OVS 2 ms, yaw ~0 độ, giữa ô dL=40/dR=44 mm): sườn xuống 50%
+// của tường dọc thật nằm ở +11.1 mm (Lần 6: +11.09, Lần 8: +11.11) bên trái và +14.7..+18.0 mm bên phải (cũ 18.7/26.4
+// bị dư +7..+11 mm do đo ở Lần 4 còn D=28.30 + IIR 0.3 trễ 8.7 ms + tường ngang Lượt 2).
+#define POST_EDGE_OFFSET_L_MM     11.5f       // Trục bánh sau tâm ô k lúc tia TRÁI rời mép cột (d = 44 mm, đã trừ trễ LED)
+#define POST_EDGE_OFFSET_R_MM     16.5f       // Trục bánh sau tâm ô k lúc tia PHẢI rời mép cột (d = 44 mm, đã trừ trễ LED)
 #define POST_EDGE_TAN_L           0.445f      // tan(góc chếch thực mắt TRÁI ~24.0 độ, đo từ Lần 4)
 #define POST_EDGE_TAN_R           0.130f      // tan(góc chếch thực mắt PHẢI ~7.4 độ, đo từ Lần 4)
 #define POST_EDGE_IR_DELAY_S      0.0020f     // Tổng trễ LED/ADC + khối trung bình 10 mẫu DMA 2 ms (2.0 ms, không còn trung vị 3)
@@ -1238,18 +1241,20 @@ typedef struct {
 #define DIAG_FRONT_KP_DEG_MM      0.08f         // Giữ tương thích macro cũ
 #define DIAG_FRONT_MAX_DEG        4.0f          // Giữ tương thích macro cũ
 #ifndef DIAG_POST_DETECT_MM
-#define DIAG_POST_DETECT_MM       28.0f         // Ngưỡng nhận diện đỉnh trụ góc đi ngang qua mắt bên khi chạy chéo (mm)
+#define DIAG_POST_DETECT_MM       44.0f         // 16/12/2026: 28 -> 44 mm (Wall_Scan Lần 7 chéo 2 m/s: đỉnh trái đọc 19-37 mm,
+                                                // phải 13-31 mm; 28 mm bỏ sót 50 % cột trái, nền trống 110-192 mm)
 #endif
 #ifndef DIAG_POST_RELEASE_MM
-#define DIAG_POST_RELEASE_MM      38.0f         // Ra khỏi vùng đỉnh trụ (mm) -> chốt vị trí cực tiểu đã qua
+#define DIAG_POST_RELEASE_MM      60.0f         // 16/12/2026: 38 -> 60 mm (ra khỏi vùng đỉnh trụ chéo -> chốt cực tiểu, nền > 110 mm)
 #endif
 #ifndef DIAG_POST_LOOK_L_MM
-// 13/12/2026: tính riêng cho 2 mắt từ đo thực tế Lần 4 (tầm nhìn ở d=44 mm: trái 66.4 mm với tan 0.445, phải 68.8 mm
-// với tan 0.130; chuyển về khe chéo chuẩn d=15.2 mm -> trái 66.4 - 0.445*28.8 = 53.6 mm, phải 68.8 - 0.130*28.8 = 65.1 mm).
-#define DIAG_POST_LOOK_L_MM       53.6f       // Tầm nhìn trước trục của mắt TRÁI tại đỉnh trụ chéo (d = 15.2 mm)
+// 16/12/2026: sửa lỗi đảo dấu & thiếu ~30 mm của bản 13/12 (53.6 / 65.1 bị nhiễm bẩn bởi tường ngang Lần 4 Lượt 2).
+// Khớp đồng thời hình học LED (SIDE_EYE_FWD 70 + (40 - 25 + 15.2)*tan) với Lần 4 Lượt 1, Lần 5, Lần 7 chéo 2 m/s (+12.4 mm)
+// và Lần 8: trái 70 + 30.2*0.445 = 83.4 mm, phải 70 + 30.2*0.130 = 73.9 mm (tại khe chuẩn d = 15.2 mm).
+#define DIAG_POST_LOOK_L_MM       83.4f       // Tầm nhìn trước trục của mắt TRÁI tại đỉnh trụ chéo (d = 15.2 mm)
 #endif
 #ifndef DIAG_POST_LOOK_R_MM
-#define DIAG_POST_LOOK_R_MM       65.1f       // Tầm nhìn trước trục của mắt PHẢI tại đỉnh trụ chéo (d = 15.2 mm)
+#define DIAG_POST_LOOK_R_MM       73.9f       // Tầm nhìn trước trục của mắt PHẢI tại đỉnh trụ chéo (d = 15.2 mm)
 #endif
 #ifndef DIAG_POST_REF_MM
 #define DIAG_POST_REF_MM          15.2f       // Khe mép thân - đỉnh trụ chuẩn ở giữa kênh chéo 45 độ (mm)
@@ -1377,13 +1382,18 @@ void Rectangle_Test(float length_mm, float width_mm);
 void Straight_Test(float dist_mm, float v_first_mms, float v_step_mms, uint8_t runs);
 void Straight_Test_Poll(void);            // Gọi trong while(1): máy tính gửi ký tự bất kỳ -> in lại
 
-// BÀI TEST QUÉT TƯỜNG 4 Ô TỪ VỊ TRÍ ĐUÔI ÁP SÁT TƯỜNG SAU (03/12/2026; 07/12/2026: dùng bộ PID MODE 2 / MPROF_RUN):
+// BÀI TEST QUÉT TƯỜNG 8 Ô TỪ VỊ TRÍ ĐUÔI ÁP SÁT TƯỜNG SAU (03/12/2026; 07/12/2026: dùng bộ PID MODE 2 / MPROF_RUN):
 // Đặt đuôi xe áp sát vào tường sau, gọi Wall_Scan_4Cells_Test(speed_mms) (truyền <= 0 dùng mặc định 400 mm/s).
 // Chờ nhận 1 ký tự qua USART (hoặc che mắt IR trái rồi bỏ tay) -> đứng yên 0.8 s -> nạp hồ sơ & PID MODE 2 (MPROF_RUN) ->
-// zero gyro 0.5 s -> còi 1 tiếng -> đi thẳng đúng 4 ô (720.0 mm), ghi RAM mỗi 2 ms -> dừng hẳn -> khôi phục hồ sơ cũ ->
-// còi 2 tiếng -> gửi toàn bộ bảng số liệu CSV qua USART (UART_Print). Chạy được ở cả APP_MAZE = 1 và APP_MAZE = 0.
-#define WALL_SCAN_TEST_CELLS       4U
-#define WALL_SCAN_TEST_DIST_MM     ((float)WALL_SCAN_TEST_CELLS * CURVE_CELL_MM)   // 720.0 mm
+// zero gyro 0.5 s -> còi 1 tiếng -> đi thẳng đúng WALL_SCAN_TEST_CELLS ô, ghi RAM mỗi 2 ms -> dừng hẳn -> khôi phục hồ sơ
+// cũ -> còi 2 tiếng -> gửi toàn bộ bảng số liệu CSV qua USART (UART_Print). Chạy được ở cả APP_MAZE = 1 và APP_MAZE = 0.
+// 15/12/2026: 4 -> 8 ô (1440 mm) để có gấp đôi số cột / cạnh vách mỗi lượt. Tên hàm giữ nguyên (main.c đang gọi).
+//   Vùng đệm 16 B / mẫu: 36000 B (2250 mẫu = 4.5 s) không đủ cho 8 ô (300 mm/s ~5.3 s, 200 mm/s ~7.6 s) -> mượn
+//   WALL_SCAN_MAX_SAMPLES mẫu (72000 B, vùng đệm chung nhóm APP_TEST_MOTION ~81.9 KB): 9 s ở 2 ms/mẫu, 18 s ở 4 ms/mẫu.
+//   In CSV qua HC-05 9600 baud ~1 ms/ký tự: 8 ô ở 300 mm/s ~2650 dòng x ~60 ký tự -> ~2.7 phút.
+#define WALL_SCAN_TEST_CELLS       8U
+#define WALL_SCAN_TEST_DIST_MM     ((float)WALL_SCAN_TEST_CELLS * CURVE_CELL_MM)   // 1440.0 mm
+#define WALL_SCAN_MAX_SAMPLES      4500U
 #define WALL_SCAN_DEFAULT_MMS      400.0f
 void Wall_Scan_4Cells_Test(float speed_mms);
 

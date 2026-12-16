@@ -306,7 +306,7 @@ int main(void)
 #else
 	 // IR_Settle_Test(0, 0, 0);    // mặc định: quét 0..300 us, bước 5 us, 32 lần/điểm, mất ~15 s
 	////  Maze_FullExplore_Loop_Test(0.0f);  // 0 = mặc định 800 mm/s (vào/ra cua 400 mm/s, 15 lần rẽ áp tường như MODE 1)
-	//  Wall_Scan_4Cells_Test(300.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
+	  Wall_Scan_4Cells_Test(2000.0f);    // Đi 4 ô (720 mm) dùng PID MODE 2 (MPROF_RUN, đổi số tốc độ tùy ý)
 	// Max_Accel_Brake_Test();            // 5 ô tăng tốc lên 4 m/s (900 mm) + 3 ô phanh về 0 (540 mm), PID MODE 2 + MPU6500
 	  // print_mpu6500();
 	  // Test lần lượt từng cung (đổi type / dir / scale theo từng bài)

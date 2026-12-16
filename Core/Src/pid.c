@@ -1549,6 +1549,18 @@ static float Wall_CenterOffset(float v, float front_mm, float s_grid, uint8_t us
 #if POST_CENTER_ENABLE
     pc_lat_err_mm = 0.0f;                                // Đã có tường dọc chắc -> tắt lệnh chỉnh tâm theo cột
     pc_rem_mm     = 0.0f;
+    // 16/12/2026 (Wall_Scan Lần 8): khóa luôn cột biên của ô hiện tại để khi vừa thoát WALL -> OPEN (wc_active 1 -> 0)
+    // trong cửa sổ cột, PostCenter không bắt nhầm sườn tụt của tường dọc rồi bẻ lệch suốt ô mở kế tiếp.
+    if (use_phase_gate != 0U) {
+        const int16_t k_wall = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_CENTER_PEAK_MM) / CURVE_CELL_MM);
+        if (k_wall >= 0) {
+            pc_done_cell = k_wall;
+            pc_cell      = k_wall;
+        }
+    }
+    pc_dmin[0] = pc_dmin[1] = 999.0f;
+    pc_seen[0] = pc_seen[1] = 0U;
+    pc_s_init  = 0U;
 #endif
     lat_est_mm = wall_center_e;                          // 12/12/2026: ước lượng lệch ngang cho lúc dừng (quay đầu)
     lat_est_ok = 1U;
@@ -1591,7 +1603,7 @@ static float PostCenter_Update(float v, float front_mm, float s_grid)
 
     // Xác định ô k có cột gần nhất quanh s_grid (15/12/2026: đặt tâm quanh đỉnh cột POST_CENTER_PEAK_L/R_MM thay vì sườn xuống)
     const int16_t k = (int16_t)floorf((s_grid + 0.5f * CURVE_CELL_MM - POST_CENTER_PEAK_MM) / CURVE_CELL_MM);
-    if (k >= 0) {
+    if ((k >= 0) && (k != pc_done_cell)) {
         const float s_ref_l = (float)k * CURVE_CELL_MM + POST_CENTER_PEAK_L_MM;
         const float s_ref_r = (float)k * CURVE_CELL_MM + POST_CENTER_PEAK_R_MM;
         const float win_end = fmaxf(s_ref_l, s_ref_r) + POST_CENTER_WIN_HALF_MM;

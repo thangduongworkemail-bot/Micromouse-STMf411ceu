@@ -21,7 +21,7 @@
    0: bản test: 4 file đó dịch thành rỗng, ngắt TIM9 chạy Motor_Speed_Tick + MPU6500_Tick, API chặn (Move_Straight...)
       dùng được. Header (.h) vẫn giữ: pid.c dùng BUZZER_* / UI_IR_* của mode_manager.h */
 #ifndef APP_MAZE
-#define APP_MAZE          1
+#define APP_MAZE          0
 #endif
 
 /* 1: có các bài test phần cứng (hw_tests.c, hw_tests_motion.inc, motor_char.c, MPU6500_Test) + móc ghi log trong
